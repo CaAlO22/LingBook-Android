@@ -1,18 +1,30 @@
+
 import React, { useState } from 'react';
 import ReactMarkdown from 'react-markdown';
-import { Edit2, Eye, List, Play } from 'lucide-react';
+import { Edit2, Eye, List, Play, Wand2 } from 'lucide-react';
 import { useStore } from '../store/useStore';
 import { LLMService } from '../services/llmService';
+import { Subject } from '../types';
 
 interface Props {
-  content: string;
+  subject: Subject;
 }
 
-const NoteView: React.FC<Props> = ({ content }) => {
+const NoteView: React.FC<Props> = ({ subject }) => {
+  const content = subject.aggregatedNote;
   const [isEditing, setIsEditing] = useState(false);
   const [localContent, setLocalContent] = useState(content);
   const [isTocOpen, setIsTocOpen] = useState(false);
-  const { updateAggregatedNote, updateStudyPlan, settings, setIsProcessing } = useStore();
+  
+  const { 
+    updateAggregatedNote, 
+    updateStudyPlan, 
+    settings, 
+    setIsProcessing,
+    completeBatchMerge
+  } = useStore();
+
+  const unmergedCount = subject.unmergedFragments?.length || 0;
 
   // Sync props to state if not editing
   React.useEffect(() => {
@@ -25,18 +37,54 @@ const NoteView: React.FC<Props> = ({ content }) => {
   };
 
   const handleGeneratePlan = async () => {
-    if (!confirm("AI 将根据当前笔记内容为您生成一份专属学习计划，确定吗？")) return;
-    setIsProcessing(true);
+    // 移除 confirm 以防止在某些环境中被阻塞
+    setIsProcessing(true, "正在为您生成专属学习计划");
     try {
       const plan = await LLMService.generateStudyPlan(content, settings);
       updateStudyPlan(plan);
       // Append the plan to the note for visibility
       updateAggregatedNote(content + "\n\n---\n\n# 📅 智能学习计划\n" + plan);
-      alert("学习计划已生成并添加到笔记末尾！");
     } catch (e) {
       alert("生成计划失败: " + (e instanceof Error ? e.message : String(e)));
     } finally {
       setIsProcessing(false);
+    }
+  };
+
+  const handleOrganize = async () => {
+    if (!subject) {
+      alert("错误：未找到当前主题数据");
+      return;
+    }
+    
+    try {
+        if (unmergedCount > 0) {
+             // Merge pending fragments
+             setIsProcessing(true, "正在整理并合并新碎片");
+             // Capture fragments BEFORE async call
+             const fragmentsToMerge = subject.unmergedFragments;
+             const updatedNote = await LLMService.mergeFragment(
+                subject.aggregatedNote,
+                fragmentsToMerge,
+                settings
+             );
+             updateAggregatedNote(updatedNote);
+             // Use completeBatchMerge to safely remove only the processed fragments
+             completeBatchMerge(subject.id, fragmentsToMerge.map(f => f.id));
+        } else {
+             // Refine existing note structure using ALL fragments
+             setIsProcessing(true, "正在基于全量碎片重构笔记");
+             const refinedNote = await LLMService.refineNote(
+                 subject.fragments, 
+                 subject.aggregatedNote, 
+                 settings
+             );
+             updateAggregatedNote(refinedNote);
+        }
+    } catch (e) {
+        alert("整理失败: " + (e instanceof Error ? e.message : String(e)));
+    } finally {
+        setIsProcessing(false);
     }
   };
 
@@ -47,10 +95,10 @@ const NoteView: React.FC<Props> = ({ content }) => {
     <div className="relative h-full pb-32">
       {/* Toolbar */}
       <div className="sticky top-0 z-30 bg-paper/95 backdrop-blur-sm border-b border-stone-100 px-4 py-3 flex justify-between items-center shadow-sm">
-        <div className="flex gap-3">
+        <div className="flex gap-3 overflow-x-auto no-scrollbar">
            <button 
             onClick={() => setIsTocOpen(!isTocOpen)}
-            className="flex items-center gap-1.5 px-3 py-1.5 text-stone-600 hover:bg-stone-100 rounded-lg transition-colors relative"
+            className="flex items-center gap-1.5 px-3 py-1.5 text-stone-600 hover:bg-stone-100 rounded-lg transition-colors relative flex-shrink-0"
             title="查看目录"
            >
              <List size={16} />
@@ -59,8 +107,19 @@ const NoteView: React.FC<Props> = ({ content }) => {
            </button>
            
            <button 
+             onClick={handleOrganize}
+             className="flex items-center gap-1.5 px-3 py-1.5 text-stone-600 hover:bg-stone-100 rounded-lg transition-colors flex-shrink-0"
+             title={unmergedCount > 0 ? `合并 ${unmergedCount} 个新片段` : "基于所有碎片重构笔记"}
+           >
+             <Wand2 size={16} className={unmergedCount > 0 ? "text-purple-600 animate-pulse" : ""} />
+             <span className={`text-sm font-medium ${unmergedCount > 0 ? "text-purple-600" : ""}`}>
+                {unmergedCount > 0 ? `整理 (${unmergedCount})` : "优化"}
+             </span>
+           </button>
+
+           <button 
             onClick={handleGeneratePlan}
-            className="flex items-center gap-1.5 px-3 py-1.5 text-stone-600 hover:bg-stone-100 rounded-lg transition-colors"
+            className="flex items-center gap-1.5 px-3 py-1.5 text-stone-600 hover:bg-stone-100 rounded-lg transition-colors flex-shrink-0"
             title="AI 生成学习计划"
            >
              <Play size={16} />
@@ -70,7 +129,7 @@ const NoteView: React.FC<Props> = ({ content }) => {
 
         <button
           onClick={() => isEditing ? handleSave() : setIsEditing(true)}
-          className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg transition-colors shadow-sm font-medium text-sm ${
+          className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg transition-colors shadow-sm font-medium text-sm flex-shrink-0 ${
             isEditing 
               ? 'bg-stone-800 text-white hover:bg-stone-700' 
               : 'bg-white border border-stone-200 text-stone-600 hover:bg-stone-50'

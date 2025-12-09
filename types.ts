@@ -34,17 +34,19 @@ export interface AppState {
   currentSubjectId: string | null;
   addSubject: (title: string) => void;
   deleteSubject: (id: string) => void;
+  importSubject: (subject: Subject) => void; // New method
   setCurrentSubject: (id: string | null) => void;
   
   // Active Subject Operations
   addFragment: (content: string) => boolean; // 返回是否应该触发批处理聚合
   updateAggregatedNote: (content: string) => void;
   updateStudyPlan: (content: string) => void;
-  resetUnmergedFragmentsAndSetNewThreshold: (subjectId: string) => void; // 新增：聚合后重置未聚合片段并设置新阈值
+  completeBatchMerge: (subjectId: string, mergedFragmentIds: string[]) => void; // 修复：只移除已合并的片段，避免竞态条件导致的新片段丢失
   
   // UI State
   isSidebarOpen: boolean;
   toggleSidebar: () => void;
   isProcessing: boolean;
-  setIsProcessing: (loading: boolean) => void;
+  processingMessage: string | null; // 新增：具体的处理消息
+  setIsProcessing: (loading: boolean, message?: string) => void; // 更新：支持传入消息
 }

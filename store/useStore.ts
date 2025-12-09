@@ -1,12 +1,43 @@
 import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
 import { AppState, Subject, Fragment } from '../types';
-import { v4 as uuidv4 } from 'uuid'; // Assumption: using a simple generator logic if uuid not avail, but for this generic prompt we'll use a simple random string generator
+import { v4 as uuidv4 } from 'uuid'; 
+import * as db from '../services/db';
 
 const generateId = () => Math.random().toString(36).substring(2, 9);
 
 // 生成 5 到 10 之间的随机数
 const generateRandomMergeThreshold = () => Math.floor(Math.random() * 6) + 5;
+
+// Custom storage adapter that uses IndexedDB but falls back to localStorage for migration
+const idbStorage = {
+  getItem: async (name: string): Promise<string | null> => {
+    // 1. Try to get data from IndexedDB
+    const value = await db.getItem(name);
+    if (value) {
+      return value;
+    }
+    
+    // 2. Migration: If not in IDB, check localStorage
+    const localValue = localStorage.getItem(name);
+    if (localValue) {
+      // If found in localStorage, migrate it to IDB immediately
+      await db.setItem(name, localValue);
+      // We don't delete from localStorage immediately to be safe, 
+      // but the next write will go to IDB.
+      return localValue;
+    }
+    
+    return null;
+  },
+  setItem: async (name: string, value: string): Promise<void> => {
+    await db.setItem(name, value);
+  },
+  removeItem: async (name: string): Promise<void> => {
+    await db.removeItem(name);
+    localStorage.removeItem(name); // Clean up both
+  },
+};
 
 export const useStore = create<AppState>()(
   persist(
@@ -23,8 +54,12 @@ export const useStore = create<AppState>()(
       currentSubjectId: null,
       isSidebarOpen: false,
       isProcessing: false,
+      processingMessage: null,
 
-      setIsProcessing: (loading) => set({ isProcessing: loading }),
+      setIsProcessing: (loading, message = null) => set({ 
+        isProcessing: loading,
+        processingMessage: loading ? message : null
+      }),
 
       addSubject: (title) => {
         const newSubject: Subject = {
@@ -42,6 +77,24 @@ export const useStore = create<AppState>()(
           currentSubjectId: newSubject.id,
           isSidebarOpen: false // Auto close on mobile
         }));
+      },
+
+      importSubject: (importedSubject) => {
+        set((state) => {
+          // Regenerate ID to ensure uniqueness, but keep other data
+          const newSubject: Subject = {
+            ...importedSubject,
+            id: generateId(),
+            // Optionally we could append "(Imported)" to the title, but keeping it as is 
+            // is usually better for backups.
+          };
+          
+          return {
+            subjects: [newSubject, ...state.subjects],
+            currentSubjectId: newSubject.id,
+            isSidebarOpen: false
+          };
+        });
       },
 
       deleteSubject: (id) => {
@@ -104,19 +157,29 @@ export const useStore = create<AppState>()(
         }));
       },
 
-      resetUnmergedFragmentsAndSetNewThreshold: (subjectId) => {
+      completeBatchMerge: (subjectId, mergedFragmentIds) => {
         set((state) => ({
-          subjects: state.subjects.map((s) => 
-            s.id === subjectId 
-              ? { ...s, unmergedFragments: [], nextMergeThreshold: generateRandomMergeThreshold() } 
-              : s
-          )
+          subjects: state.subjects.map((s) => {
+            if (s.id === subjectId) {
+              // 关键修复：只移除那些已经成功合并的片段 ID
+              // 这样如果在 AI 思考期间用户添加了新片段，新片段会被保留下来
+              const remainingFragments = s.unmergedFragments.filter(f => !mergedFragmentIds.includes(f.id));
+              
+              return { 
+                ...s, 
+                unmergedFragments: remainingFragments, 
+                // 每次合并完成后重置阈值，保持节奏的随机性
+                nextMergeThreshold: generateRandomMergeThreshold() 
+              };
+            }
+            return s;
+          })
         }));
       }
     }),
     {
       name: 'lingji-storage',
-      storage: createJSONStorage(() => localStorage),
+      storage: createJSONStorage(() => idbStorage),
     }
   )
 );

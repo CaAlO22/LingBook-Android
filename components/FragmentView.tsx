@@ -23,7 +23,7 @@ const FragmentView: React.FC<Props> = ({ fragments }) => {
   }
 
   return (
-    <div className="px-4 py-6 space-y-4 pb-32">
+    <div className="px-4 py-6 space-y-4 pb-48">
       {fragments.map((f) => (
         <div key={f.id} className="flex justify-start">
           <div className="bg-white border border-stone-200 rounded-2xl rounded-tl-sm px-4 py-3 max-w-[85%] shadow-sm">
