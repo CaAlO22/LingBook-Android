@@ -130,31 +130,27 @@ const InputCapsule: React.FC<Props> = ({ activeTab, currentSubject }) => {
              </div>
            </div>
         )}
-
-        {/* 
-           Liquid Glass Input 
-           Design Principles:
-           1. Reduced Blur (12px): Makes it look like clear, thick glass rather than frosted glass.
-           2. High Saturation (200%): Simulates the way thick glass/liquid intensifies light passing through.
-           3. Sharp Edge Highlight: The `inset 0 1px 1px` white shadow creates a sharp specular reflection on the top edge.
-           4. Volume: The combination of top inner light and bottom subtle shadow creates a 3D bulging effect.
-        */}
         <form 
           onSubmit={handleSubmit}
           className="relative transition-all duration-300 ease-out group"
-          style={{
-            borderRadius: '9999px',
-            background: 'rgba(255, 255, 255, 0.1)', 
-            backdropFilter: 'blur(12px) saturate(200%)',
-            WebkitBackdropFilter: 'blur(12px) saturate(200%)',
-            border: '1px solid rgba(255, 255, 255, 0.4)',
-            boxShadow: `
-              0 12px 32px -4px rgba(0, 0, 0, 0.1),
-              inset 0 1px 1px 0 rgba(255, 255, 255, 0.9),
-              inset 0 -2px 8px rgba(0, 0, 0, 0.05),
-              inset 0 10px 20px rgba(255, 255, 255, 0.25)
-            `
-          }}
+          // 在原有基础上增强扭曲效果
+        style={{
+          borderRadius: '9999px', 
+          backgroundColor: 'rgba(255, 255, 255, 0.25)', 
+          backdropFilter: 'blur(15px) saturate(250%)',
+          WebkitBackdropFilter: 'blur(2px) saturate(250%) brightness(1.1)',
+          border: '1px solid rgba(255, 255, 255, 0.5)',
+          boxShadow: `
+            0 8px 24px -4px rgba(0, 0, 0, 0.15),
+            inset 0 1px 2px 0 rgba(255, 255, 255, 0.95),
+            inset 0 -1px 4px rgba(0, 0, 0, 0.08),
+            inset 0 8px 16px rgba(255, 255, 255, 0.35),
+            inset -2px 0 8px rgba(255, 255, 255, 0.2),
+            inset 2px 0 8px rgba(255, 255, 255, 0.2)
+          `,
+          // 添加额外的滤镜效果
+          filter: 'saturate(1.5)'
+        }}
         >
           <div className="flex items-center p-2">
             <div className="pl-4 pr-3 text-stone-500/80 group-focus-within:text-stone-700 transition-colors">
