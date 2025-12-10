@@ -1,64 +1,152 @@
-import { GoogleGenAI } from "@google/genai";
 import { AISettings, Fragment } from '../types';
 
 export const LLMService = {
+  extractResponsesText(d: any): string | null {
+    if (!d) return null;
+    if (typeof d.output_text === 'string') return d.output_text;
+    if (Array.isArray(d.content) && typeof d.content[0]?.text === 'string') return d.content[0].text;
+    if (d.response?.output_text && typeof d.response.output_text === 'string') return d.response.output_text;
+    if (typeof d.text === 'string') return d.text;
+    if (Array.isArray(d.output)) {
+      for (const item of d.output) {
+        if (item?.type === 'message') {
+          if (Array.isArray(item.content)) {
+            for (const c of item.content) {
+              if (c?.type === 'output_text' && typeof c.text === 'string') return c.text;
+              if (typeof c?.text === 'string') return c.text;
+              if (typeof c?.content === 'string') return c.content;
+            }
+          }
+          if (typeof item.text === 'string') return item.text;
+          if (typeof item.output_text === 'string') return item.output_text;
+        }
+      }
+      for (const item of d.output) {
+        if (item?.type === 'reasoning') {
+          const sum = item.summary;
+          if (Array.isArray(sum)) {
+            for (const s of sum) {
+              if (typeof s?.text === 'string') return s.text;
+            }
+          }
+        }
+      }
+    }
+    return null;
+  },
+  resolveEndpoint(baseUrl?: string): string {
+    const url = (baseUrl || 'https://api.openai.com/v1').replace(/\/$/, '');
+    if (/\/responses(\/)?$/i.test(url)) return url;
+    if (/\/chat\/completions(\/)?$/i.test(url)) return url;
+    if (/\/v\d+(\/)?$/i.test(url)) return `${url}/chat/completions`;
+    return `${url}/chat/completions`;
+  },
+  sanitizeOutput(text: string): string {
+    if (!text) return "";
+    try {
+      const obj = JSON.parse(text);
+      const keys = [
+        "final_answer",
+        "final",
+        "answer",
+        "output",
+        "output_text",
+        "response",
+        "content",
+        "text"
+      ];
+      for (const k of keys) {
+        if (obj && typeof obj === "object" && k in obj && typeof (obj as any)[k] === "string") {
+          return String((obj as any)[k]).trim();
+        }
+      }
+    } catch {}
+    const capture = [
+      /<final_answer>[\s\S]*?<\/final_answer>/i,
+      /<final>[\s\S]*?<\/final>/i,
+      /<answer>[\s\S]*?<\/answer>/i,
+      /<output>[\s\S]*?<\/output>/i
+    ];
+    for (const re of capture) {
+      const m = text.match(re);
+      if (m) {
+        return m[0].replace(/<\/?[^>]+>/g, "").trim();
+      }
+    }
+    const prefer = [
+      /(?:最终答案|答案)[:：]\s*([\s\S]*)/i,
+      /Final\s*Answer[:：]?\s*([\s\S]*)/i,
+      /Answer[:：]?\s*([\s\S]*)/i,
+      /Output[:：]?\s*([\s\S]*)/i
+    ];
+    for (const re of prefer) {
+      const m = text.match(re);
+      if (m && m[1]) return m[1].trim();
+    }
+    const removeBlocks = [
+      /<thinking>[\s\S]*?<\/thinking>/gi,
+      /<thought>[\s\S]*?<\/thought>/gi,
+      /<analysis>[\s\S]*?<\/analysis>/gi,
+      /<reasoning>[\s\S]*?<\/reasoning>/gi,
+      /<scratchpad>[\s\S]*?<\/scratchpad>/gi
+    ];
+    let cleaned = text;
+    for (const re of removeBlocks) cleaned = cleaned.replace(re, "");
+    cleaned = cleaned.replace(/^(?:\s*(?:思考|分析|推理|理由|思维链)[:：][\s\S]*?)(?:\n{2,}|$)/mi, "");
+    return cleaned.trim();
+  },
   async callOpenAI(prompt: string, settings: AISettings, systemPrompt?: string): Promise<string> {
     if (!settings.apiKey) throw new Error("API Key is required for OpenAI provider");
+    const endpoint = this.resolveEndpoint(settings.baseUrl);
+    const isResponses = /\/responses(\/)?$/i.test(endpoint);
     
     const messages = [
       { role: "system", content: systemPrompt || "你是一个有用的助手。" },
       { role: "user", content: prompt }
     ];
 
-    const response = await fetch(`${settings.baseUrl}/chat/completions`, {
+    const response = await fetch(endpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${settings.apiKey}`
       },
-      body: JSON.stringify({
-        model: settings.modelName || 'gpt-4o',
-        messages: messages,
-        temperature: 0.7
-      })
+      body: JSON.stringify(
+        isResponses
+          ? {
+              model: settings.modelName || 'gpt-4o',
+              input: systemPrompt
+                ? `System: ${systemPrompt}\n\nUser: ${prompt}`
+                : prompt,
+            }
+          : {
+              model: settings.modelName || 'gpt-4o',
+              messages: messages,
+              temperature: 0.7,
+            }
+      )
     });
 
     if (!response.ok) {
-      const error = await response.json();
-      throw new Error(error.error?.message || "OpenAI API request failed");
+      let msg = "OpenAI API request failed";
+      try {
+        const error = await response.json();
+        msg = error.error?.message || error.message || msg;
+      } catch {
+        msg = await response.text();
+      }
+      throw new Error(msg);
     }
 
     const data = await response.json();
-    return data.choices[0]?.message?.content || "";
-  },
-
-  async callGemini(prompt: string, settings: AISettings, systemPrompt?: string): Promise<string> {
-    // Initialize Gemini with the environment variable API key exclusively.
-    const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
-    
-    // Use the model name from settings or fallback to a default recommendation
-    const modelId = settings.modelName || 'gemini-2.5-flash';
-    
-    try {
-      const response = await ai.models.generateContent({
-        model: modelId,
-        contents: prompt,
-        config: {
-          systemInstruction: systemPrompt,
-        }
-      });
-      return response.text || "";
-    } catch (e: any) {
-      throw new Error(`Gemini API Error: ${e.message}`);
-    }
+    const raw = isResponses
+      ? (this.extractResponsesText(data) ?? JSON.stringify(data))
+      : (data.choices[0]?.message?.content || "");
+    return this.sanitizeOutput(raw);
   },
 
   async generate(prompt: string, settings: AISettings, systemPrompt?: string): Promise<string> {
-    if (settings.provider === 'gemini') {
-      return this.callGemini(prompt, settings, systemPrompt);
-    } else {
-      return this.callOpenAI(prompt, settings, systemPrompt);
-    }
+    return this.callOpenAI(prompt, settings, systemPrompt);
   },
 
   async mergeFragment(currentNote: string, newFragments: Fragment[], settings: AISettings): Promise<string> {

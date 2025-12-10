@@ -1,4 +1,4 @@
-export type APIProvider = 'gemini' | 'openai';
+export type APIProvider = 'openai';
 
 export interface AISettings {
   provider: APIProvider;

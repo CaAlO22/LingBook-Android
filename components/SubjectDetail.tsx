@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Sparkles, BookOpen, Edit2, Eye, List, Play, Wand2, Calendar } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import { Subject } from '../types';
 import Header from './Header';
 import FragmentView from './FragmentView';
@@ -309,10 +310,11 @@ const SubjectDetail: React.FC<Props> = ({ subject, onBack, onOpenSettings }) => 
               opacity: { duration: 0.2 }
             }}
             className="absolute inset-0 overflow-y-auto no-scrollbar"
-            drag="x"
+            drag={activeTab === 'note' && isEditing ? false : "x"}
             dragConstraints={{ left: 0, right: 0 }}
             dragElastic={1}
             onDragEnd={(e, { offset, velocity }) => {
+              if (activeTab === 'note' && isEditing) return;
               const swipe = swipePower(offset.x, velocity.x);
               if (swipe < -swipeConfidenceThreshold) {
                 paginate(1);
@@ -413,6 +415,7 @@ const SubjectDetail: React.FC<Props> = ({ subject, onBack, onOpenSettings }) => 
                   ) : (
                     <article className="prose prose-stone prose-sm sm:prose-base max-w-none prose-headings:font-serif prose-headings:font-bold prose-p:leading-relaxed prose-li:marker:text-stone-400">
                       <ReactMarkdown
+                        remarkPlugins={[remarkGfm]}
                         components={{
                           h2: ({ children, ...props }) => {
                             const id = generateId(getTextFromChildren(children));
@@ -463,7 +466,7 @@ const SubjectDetail: React.FC<Props> = ({ subject, onBack, onOpenSettings }) => 
                        </div>
                     ) : (
                       <article className="prose prose-stone prose-sm sm:prose-base max-w-none prose-headings:font-serif prose-headings:font-bold prose-p:leading-relaxed prose-li:marker:text-stone-400">
-                        <ReactMarkdown>{displayPlanContent}</ReactMarkdown>
+                        <ReactMarkdown remarkPlugins={[remarkGfm]}>{displayPlanContent}</ReactMarkdown>
                       </article>
                     )}
                  </div>

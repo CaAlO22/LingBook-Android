@@ -17,12 +17,11 @@ const App: React.FC = () => {
 
   const currentSubject = subjects.find(s => s.id === currentSubjectId);
 
-  // Auto-open settings if api key is missing AND we are using OpenAI
   useEffect(() => {
-    if (settings.provider === 'openai' && !settings.apiKey) {
+    if (!settings.apiKey) {
       setIsSettingsOpen(true);
     }
-  }, [settings.apiKey, settings.provider]);
+  }, [settings.apiKey]);
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-paper text-ink font-sans">

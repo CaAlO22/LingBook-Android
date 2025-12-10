@@ -2,12 +2,32 @@ import React, { useState, useRef } from 'react';
 import { Plus, BookOpen, Trash2, Clock, FileText, Upload } from 'lucide-react';
 import { useStore } from '../store/useStore';
 import { motion } from 'framer-motion';
+import ConfirmDialog from './ConfirmDialog';
+import { pickFileTextViaPlus } from '../services/nativeFile';
 
 const SubjectGallery: React.FC = () => {
   const { subjects, addSubject, setCurrentSubject, deleteSubject, importSubject } = useStore();
   const [isCreating, setIsCreating] = useState(false);
   const [newTitle, setNewTitle] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  const processFile = (file: File) => {
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      try {
+        const content = event.target?.result as string;
+        const data = JSON.parse(content);
+        if (!data.title || !Array.isArray(data.fragments)) {
+          throw new Error('无效的 .ling 文件格式');
+        }
+        importSubject(data);
+      } catch (err) {
+        alert('导入失败: ' + (err instanceof Error ? err.message : String(err)));
+      }
+    };
+    reader.readAsText(file);
+  };
 
   const handleCreate = (e: React.FormEvent) => {
     e.preventDefault();
@@ -23,44 +43,85 @@ const SubjectGallery: React.FC = () => {
     setNewTitle('');
   };
 
-  // Prevent click propagation for delete button
   const handleDelete = (e: React.MouseEvent, id: string) => {
     e.stopPropagation();
-    if (window.confirm('确定要删除这个主题吗？此操作不可恢复。')) {
-      deleteSubject(id);
-    }
+    setConfirmDeleteId(id);
   };
 
-  const handleImportClick = () => {
+  const handleImportClick = async () => {
+    // Prefer the modern file picker on mobile to avoid photo-only picker
+    const anyWindow = window as any;
+    // HBuilderX (HTML5+) native environment
+    if (anyWindow.plus) {
+      try {
+        const text = await pickFileTextViaPlus();
+        const data = JSON.parse(text);
+        if (!data.title || !Array.isArray(data.fragments)) throw new Error('无效的 .ling 文件格式');
+        importSubject(data);
+        return;
+      } catch (e: any) {
+        if (e && /not available/i.test(e.message || '')) {
+          // fall through to other pickers
+        } else {
+          // Abort silently on user cancel; otherwise show error
+          const msg = String(e?.message || e);
+          if (!/Abort/i.test(msg)) alert('导入失败: ' + msg);
+          return;
+        }
+      }
+    }
+    if (typeof anyWindow.showOpenFilePicker === 'function') {
+      try {
+        const [handle] = await anyWindow.showOpenFilePicker({
+          multiple: false,
+          types: [
+            {
+              description: 'Ling Notes',
+              accept: {
+                'application/json': ['.ling', '.json'],
+                'text/plain': ['.ling', '.txt'],
+                'application/octet-stream': ['.ling']
+              }
+            }
+          ]
+        });
+        const file = await handle.getFile();
+        processFile(file);
+        return;
+      } catch (err: any) {
+        // AbortError means user cancelled; fallback only on other errors
+        if (err && err.name === 'AbortError') return;
+      }
+    }
+    // Fallback for Android WebView which often shows camera picker unless accept is * / *
+    const ua = navigator.userAgent || '';
+    const isAndroid = /Android/i.test(ua);
+    const isWebView = /wv/i.test(ua) || (!('chrome' in (window as any)) && !('showOpenFilePicker' in anyWindow));
+    if (isAndroid && isWebView) {
+      const temp = document.createElement('input');
+      temp.type = 'file';
+      temp.accept = '*/*';
+      temp.onchange = (e: Event) => {
+        const target = e.target as HTMLInputElement;
+        const file = target.files?.[0];
+        if (file) processFile(file);
+      };
+      temp.click();
+      return;
+    }
+    // Default fallback to hidden input
     fileInputRef.current?.click();
   };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      try {
-        const content = event.target?.result as string;
-        const data = JSON.parse(content);
-        
-        // Simple validation
-        if (!data.title || !Array.isArray(data.fragments)) {
-           throw new Error("无效的 .ling 文件格式");
-        }
-
-        importSubject(data);
-        // Reset input
-        if (fileInputRef.current) fileInputRef.current.value = '';
-      } catch (err) {
-        alert("导入失败: " + (err instanceof Error ? err.message : String(err)));
-      }
-    };
-    reader.readAsText(file);
+    processFile(file);
+    if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
   return (
+    <>
     <div className="min-h-screen bg-paper p-6 md:p-8 overflow-y-auto">
       <div className="max-w-6xl mx-auto">
         <header className="mb-8 mt-4 md:mt-6">
@@ -76,7 +137,7 @@ const SubjectGallery: React.FC = () => {
           <div className="flex justify-start">
             <input 
               type="file" 
-              accept=".ling" 
+              accept=".ling,application/json,text/plain,application/octet-stream" 
               ref={fileInputRef} 
               className="hidden" 
               onChange={handleFileChange}
@@ -166,6 +227,19 @@ const SubjectGallery: React.FC = () => {
         </div>
       </div>
     </div>
+    <ConfirmDialog
+      isOpen={!!confirmDeleteId}
+      title="删除主题"
+      message="确定要删除这个主题吗？此操作不可恢复。"
+      confirmText="删除"
+      cancelText="取消"
+      onConfirm={() => {
+        if (confirmDeleteId) deleteSubject(confirmDeleteId);
+        setConfirmDeleteId(null);
+      }}
+      onCancel={() => setConfirmDeleteId(null)}
+    />
+    </>
   );
 };
 

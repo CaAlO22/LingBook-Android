@@ -1,10 +1,12 @@
 import React, { useState } from 'react';
 import { Plus, Trash2, BookOpen, ChevronLeft } from 'lucide-react';
 import { useStore } from '../store/useStore';
+import ConfirmDialog from './ConfirmDialog';
 
 const Sidebar: React.FC = () => {
   const { subjects, currentSubjectId, addSubject, deleteSubject, setCurrentSubject, isSidebarOpen, toggleSidebar } = useStore();
   const [newTitle, setNewTitle] = useState('');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const handleCreate = (e: React.FormEvent) => {
     e.preventDefault();
@@ -71,7 +73,10 @@ const Sidebar: React.FC = () => {
                   <span className="truncate text-sm">{subject.title}</span>
                 </div>
                 <button
-                  onClick={(e) => { e.stopPropagation(); deleteSubject(subject.id); }}
+                  onClick={(e) => { 
+                    e.stopPropagation(); 
+                    setConfirmDeleteId(subject.id);
+                  }}
                   className="opacity-0 group-hover:opacity-100 p-1 hover:text-red-500 transition-opacity"
                 >
                   <Trash2 size={12} />
@@ -85,6 +90,18 @@ const Sidebar: React.FC = () => {
           </div>
         </div>
       </div>
+      <ConfirmDialog
+        isOpen={!!confirmDeleteId}
+        title="删除主题"
+        message="确定要删除这个主题吗？此操作不可恢复。"
+        confirmText="删除"
+        cancelText="取消"
+        onConfirm={() => {
+          if (confirmDeleteId) deleteSubject(confirmDeleteId);
+          setConfirmDeleteId(null);
+        }}
+        onCancel={() => setConfirmDeleteId(null)}
+      />
     </>
   );
 };

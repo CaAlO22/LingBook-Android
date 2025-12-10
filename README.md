@@ -1,19 +1,13 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
-</div>
+# 灵记 LingJI ——整理碎片化知识
 
-# Run and deploy your AI Studio app
+> 故不积跬步，无以至千里。
 
-This contains everything you need to run your app locally.
+灵记是一款可以随意记录知识碎片的笔记，它由大模型驱动，因此解决了传统笔记软件“记哪里”的问题。你只需要把遇到了那条碎片之时输入进来，大模型会自动地帮你整理。
 
+要使用灵记，我们需要一个大模型服务商提供的地址与api-key。
 
-## Run Locally
+在主页面新建一个学科，然后学科内部具有输入框，可以直接输入需要记忆的知识，AI会在适当的时候来合并知识碎片。
 
-**Prerequisites:**  Node.js
+进一步的，AI笔记页中还有手动合并和重写笔记的按钮，可以手动触发AI执行合并笔记。
 
-
-1. Install dependencies:
-   `npm install`
-2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
-3. Run the app:
-   `npm run dev`
+使用生成学习计划来根据笔记内容生成学习建议。

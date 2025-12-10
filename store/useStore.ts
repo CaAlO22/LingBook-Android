@@ -43,10 +43,10 @@ export const useStore = create<AppState>()(
   persist(
     (set, get) => ({
       settings: {
-        provider: 'gemini',
-        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        provider: 'openai',
+        baseUrl: '',
         apiKey: '',
-        modelName: 'gemini-2.5-flash',
+        modelName: 'gpt-4o',
       },
       setSettings: (settings) => set({ settings }),
 

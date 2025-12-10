@@ -9,14 +9,15 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "react-dom": "^19.2.1",
-    "framer-motion": "^12.23.25",
-    "react": "^19.2.1",
-    "zustand": "^5.0.9",
-    "react-markdown": "^10.1.0",
     "@google/genai": "^1.31.0",
+    "framer-motion": "^12.23.25",
     "lucide-react": "^0.556.0",
-    "uuid": "^13.0.0"
+    "react": "^19.2.1",
+    "react-dom": "^19.2.1",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1",
+    "uuid": "^13.0.0",
+    "zustand": "^5.0.9"
   },
   "devDependencies": {
     "@types/node": "^22.14.0",
