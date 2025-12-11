@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { ChevronLeft, Search, Download, Settings as SettingsIcon } from 'lucide-react';
 
 interface Props {
@@ -18,6 +18,11 @@ const Header: React.FC<Props> = ({
   searchQuery, 
   setSearchQuery 
 }) => {
+  const [now, setNow] = useState(new Date());
+  useEffect(() => {
+    const id = setInterval(() => setNow(new Date()), 1000);
+    return () => clearInterval(id);
+  }, []);
   return (
     <header className="h-14 flex items-center justify-between px-4 border-b border-stone-100 bg-paper/50 backdrop-blur z-20">
       <div className="flex items-center gap-3 min-w-0">
@@ -35,6 +40,9 @@ const Header: React.FC<Props> = ({
       </div>
 
       <div className="flex items-center gap-2 flex-shrink-0">
+        <div className="hidden sm:block text-xs text-stone-500 font-mono pr-2" title="当前时间">
+          {now.toLocaleString()}
+        </div>
         <div className="relative">
            <Search size={16} className="absolute left-2 top-2 text-stone-400" />
            <input 

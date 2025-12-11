@@ -18,10 +18,33 @@ const App: React.FC = () => {
   const currentSubject = subjects.find(s => s.id === currentSubjectId);
 
   useEffect(() => {
-    if (!settings.apiKey) {
-      setIsSettingsOpen(true);
+    const ready = [settings.apiKey, settings.baseUrl, settings.modelName]
+      .every((v) => typeof v === 'string' && v.trim().length > 0);
+    setIsSettingsOpen(!ready);
+  }, [settings.apiKey, settings.baseUrl, settings.modelName]);
+
+  useEffect(() => {
+    const win: any = window as any;
+    const plus = win.plus;
+    if (plus && plus.key) {
+      const handler = () => { try { plus.runtime.quit(); } catch {} };
+      plus.key.addEventListener('backbutton', handler);
+      return () => { try { plus.key.removeEventListener('backbutton', handler); } catch {} };
     }
-  }, [settings.apiKey]);
+    const ua = navigator.userAgent || '';
+    const isStandalone = (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || (navigator as any).standalone === true;
+    const isAndroidWV = /Android/i.test(ua) && /wv/i.test(ua);
+    if (isStandalone || isAndroidWV) {
+      const onPop = (e: PopStateEvent) => {
+        e.preventDefault();
+        if (win.plus && win.plus.runtime) { try { win.plus.runtime.quit(); } catch {} }
+        else { try { window.close(); } catch {} }
+      };
+      try { history.pushState(null, document.title, location.href); } catch {}
+      window.addEventListener('popstate', onPop);
+      return () => { window.removeEventListener('popstate', onPop); };
+    }
+  }, []);
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-paper text-ink font-sans">

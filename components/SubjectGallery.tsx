@@ -1,16 +1,24 @@
-import React, { useState, useRef } from 'react';
-import { Plus, BookOpen, Trash2, Clock, FileText, Upload } from 'lucide-react';
+import React, { useState, useRef, useEffect } from 'react';
+import { Plus, BookOpen, Trash2, Clock, FileText, Upload, Edit2 } from 'lucide-react';
 import { useStore } from '../store/useStore';
 import { motion } from 'framer-motion';
 import ConfirmDialog from './ConfirmDialog';
+import InputDialog from './InputDialog';
 import { pickFileTextViaPlus } from '../services/nativeFile';
 
 const SubjectGallery: React.FC = () => {
-  const { subjects, addSubject, setCurrentSubject, deleteSubject, importSubject } = useStore();
+  const { subjects, addSubject, setCurrentSubject, deleteSubject, renameSubject, importSubject } = useStore();
   const [isCreating, setIsCreating] = useState(false);
   const [newTitle, setNewTitle] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [renameId, setRenameId] = useState<string | null>(null);
+  const [renameDefault, setRenameDefault] = useState<string>('');
+  const [now, setNow] = useState(new Date());
+  useEffect(() => {
+    const id = setInterval(() => setNow(new Date()), 1000);
+    return () => clearInterval(id);
+  }, []);
 
   const processFile = (file: File) => {
     const reader = new FileReader();
@@ -124,6 +132,9 @@ const SubjectGallery: React.FC = () => {
     <>
     <div className="min-h-screen bg-paper p-6 md:p-8 overflow-y-auto">
       <div className="max-w-6xl mx-auto">
+        <div className="sticky top-0 z-20 bg-paper/50 backdrop-blur flex justify-end px-2 py-1">
+          <span className="text-xs text-stone-500 font-mono" title="当前时间">{now.toLocaleString()}</span>
+        </div>
         <header className="mb-8 mt-4 md:mt-6">
           <div className="flex flex-col md:flex-row md:items-end gap-2 md:gap-4 mb-3">
             <h1 className="text-3xl md:text-4xl font-serif font-bold text-stone-800 tracking-tight leading-none">灵记 Lingji</h1>
@@ -203,7 +214,7 @@ const SubjectGallery: React.FC = () => {
                 </div>
               </div>
 
-              <div className="flex justify-between items-end">
+              <div className="flex justify-between items-center">
                 <div className="flex gap-3 text-stone-400">
                    <div className="flex items-center gap-1" title="碎片">
                      <FileText size={14} />
@@ -214,13 +225,20 @@ const SubjectGallery: React.FC = () => {
                      <span className="text-xs">{subject.aggregatedNote.length}</span>
                    </div>
                 </div>
-                
-                <button
-                  onClick={(e) => handleDelete(e, subject.id)}
-                  className="p-2 -mr-2 -mb-2 text-stone-300 hover:text-red-500 hover:bg-red-50 rounded-full transition-all opacity-0 group-hover:opacity-100 md:opacity-0 focus:opacity-100"
-                >
-                  <Trash2 size={16} />
-                </button>
+                <div className="flex items-center gap-1">
+                  <button
+                    onClick={(e) => handleDelete(e, subject.id)}
+                    className="p-2 text-stone-300 hover:text-red-500 hover:bg-red-50 rounded-full transition-all opacity-100"
+                  >
+                    <Trash2 size={16} />
+                  </button>
+                  <button
+                    onClick={(e) => { e.stopPropagation(); setRenameId(subject.id); setRenameDefault(subject.title); }}
+                    className="p-2 text-stone-300 hover:text-stone-700 hover:bg-stone-50 rounded-full transition-all opacity-100"
+                  >
+                    <Edit2 size={16} />
+                  </button>
+                </div>
               </div>
             </motion.div>
           ))}
@@ -231,6 +249,8 @@ const SubjectGallery: React.FC = () => {
       isOpen={!!confirmDeleteId}
       title="删除主题"
       message="确定要删除这个主题吗？此操作不可恢复。"
+      description="删除后不可恢复，请谨慎操作"
+      danger
       confirmText="删除"
       cancelText="取消"
       onConfirm={() => {
@@ -238,6 +258,17 @@ const SubjectGallery: React.FC = () => {
         setConfirmDeleteId(null);
       }}
       onCancel={() => setConfirmDeleteId(null)}
+    />
+    <InputDialog
+      isOpen={!!renameId}
+      title="重命名学科"
+      label="新名称"
+      defaultValue={renameDefault}
+      placeholder="请输入新的学科名称"
+      confirmText="保存"
+      cancelText="取消"
+      onConfirm={(val) => { if (renameId && val) renameSubject(renameId, val); setRenameId(null); }}
+      onCancel={() => setRenameId(null)}
     />
     </>
   );

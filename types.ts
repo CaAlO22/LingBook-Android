@@ -20,6 +20,7 @@ export interface Subject {
   unmergedFragments: Fragment[]; // 等待批处理聚合的片段
   nextMergeThreshold: number; // unmergedFragments 达到此长度时触发聚合
   aggregatedNote: string;
+  prevAggregatedNote?: string;
   studyPlan: string;
   createdAt: number;
 }
@@ -34,14 +35,18 @@ export interface AppState {
   currentSubjectId: string | null;
   addSubject: (title: string) => void;
   deleteSubject: (id: string) => void;
+  renameSubject: (id: string, title: string) => void;
   importSubject: (subject: Subject) => void; // New method
   setCurrentSubject: (id: string | null) => void;
   
   // Active Subject Operations
   addFragment: (content: string) => boolean; // 返回是否应该触发批处理聚合
   updateAggregatedNote: (content: string) => void;
+  rollbackAggregatedNote: () => void;
   updateStudyPlan: (content: string) => void;
   completeBatchMerge: (subjectId: string, mergedFragmentIds: string[]) => void; // 修复：只移除已合并的片段，避免竞态条件导致的新片段丢失
+  updateFragment: (subjectId: string, fragmentId: string, content: string) => void;
+  deleteFragment: (subjectId: string, fragmentId: string) => void;
   
   // UI State
   isSidebarOpen: boolean;
@@ -49,4 +54,6 @@ export interface AppState {
   isProcessing: boolean;
   processingMessage: string | null; // 新增：具体的处理消息
   setIsProcessing: (loading: boolean, message?: string) => void; // 更新：支持传入消息
+  processingStreamLine: string | null;
+  setProcessingStream: (text: string | null) => void;
 }

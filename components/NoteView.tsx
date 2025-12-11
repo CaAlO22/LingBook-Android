@@ -10,6 +10,25 @@ interface Props {
   subject: Subject;
 }
 
+const generateId = (text: string) => {
+  return text
+    .toString()
+    .replace(/\*\*/g, '')
+    .replace(/[^\w\u4e00-\u9fa5\s-]/g, '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, '-');
+};
+
+const getTextFromChildren = (children: React.ReactNode): string => {
+  if (typeof children === 'string') return children;
+  if (Array.isArray(children)) return children.map(getTextFromChildren).join('');
+  if (typeof children === 'object' && children !== null && 'props' in children) {
+    return getTextFromChildren((children as any).props.children);
+  }
+  return '';
+};
+
 const NoteView: React.FC<Props> = ({ subject }) => {
   const content = subject.aggregatedNote;
   const [isEditing, setIsEditing] = useState(false);
@@ -73,7 +92,7 @@ const NoteView: React.FC<Props> = ({ subject }) => {
              completeBatchMerge(subject.id, fragmentsToMerge.map(f => f.id));
         } else {
              // Refine existing note structure using ALL fragments
-             setIsProcessing(true, "正在基于全量碎片重构笔记");
+             setIsProcessing(true, "正在基于全量碎片编织知识");
              const refinedNote = await LLMService.refineNote(
                  subject.fragments, 
                  subject.aggregatedNote, 
@@ -88,8 +107,25 @@ const NoteView: React.FC<Props> = ({ subject }) => {
     }
   };
 
-  // Extract H2 headers for TOC
-  const headings = content.match(/^##\s.+/gm)?.map(h => h.replace('## ', '')) || [];
+  const headings = React.useMemo(() => {
+    const regex = /^(#{2,3})\s+(.+)$/gm;
+    const results: { level: number; text: string; id: string }[] = [];
+    let match;
+    while ((match = regex.exec(content)) !== null) {
+      const level = match[1].length;
+      const text = match[2];
+      results.push({ level, text, id: generateId(text) });
+    }
+    return results;
+  }, [content]);
+
+  const scrollToHeading = (id: string) => {
+    const el = document.getElementById(id);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      setIsTocOpen(false);
+    }
+  };
 
   return (
     <div className="relative h-full pb-32">
@@ -161,14 +197,11 @@ const NoteView: React.FC<Props> = ({ subject }) => {
             <ul className="space-y-2 max-h-60 overflow-y-auto no-scrollbar">
               {headings.map((h, i) => (
                 <li key={i}>
-                  <button 
-                    onClick={() => {
-                        // In a real implementation, we would scroll to the element
-                        setIsTocOpen(false);
-                    }} 
-                    className="text-sm text-stone-700 hover:text-stone-900 hover:bg-stone-50 p-1 rounded block w-full text-left truncate"
+                  <button
+                    onClick={() => scrollToHeading(h.id)}
+                    className={`text-sm hover:text-stone-900 hover:bg-stone-50 p-1 rounded block w-full text-left truncate ${h.level === 2 ? 'text-stone-700 font-medium' : 'text-stone-500 pl-4'}`}
                   >
-                    {h}
+                    {h.text}
                   </button>
                 </li>
               ))}
@@ -188,7 +221,20 @@ const NoteView: React.FC<Props> = ({ subject }) => {
           />
         ) : (
           <article className="prose prose-stone prose-sm sm:prose-base max-w-none prose-headings:font-serif prose-headings:font-bold prose-p:leading-relaxed prose-li:marker:text-stone-400">
-            <ReactMarkdown>{content}</ReactMarkdown>
+            <ReactMarkdown
+              components={{
+                h2: ({ children, ...props }) => {
+                  const id = generateId(getTextFromChildren(children));
+                  return <h2 id={id} className="scroll-mt-[20vh]" {...props}>{children}</h2>;
+                },
+                h3: ({ children, ...props }) => {
+                  const id = generateId(getTextFromChildren(children));
+                  return <h3 id={id} className="scroll-mt-[20vh]" {...props}>{children}</h3>;
+                }
+              }}
+            >
+              {content}
+            </ReactMarkdown>
           </article>
         )}
       </div>

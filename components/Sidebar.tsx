@@ -1,12 +1,15 @@
 import React, { useState } from 'react';
-import { Plus, Trash2, BookOpen, ChevronLeft } from 'lucide-react';
+import { Plus, Trash2, BookOpen, ChevronLeft, Edit2 } from 'lucide-react';
 import { useStore } from '../store/useStore';
 import ConfirmDialog from './ConfirmDialog';
+import InputDialog from './InputDialog';
 
 const Sidebar: React.FC = () => {
-  const { subjects, currentSubjectId, addSubject, deleteSubject, setCurrentSubject, isSidebarOpen, toggleSidebar } = useStore();
+  const { subjects, currentSubjectId, addSubject, deleteSubject, renameSubject, setCurrentSubject, isSidebarOpen, toggleSidebar } = useStore();
   const [newTitle, setNewTitle] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [renameId, setRenameId] = useState<string | null>(null);
+  const [renameDefault, setRenameDefault] = useState<string>('');
 
   const handleCreate = (e: React.FormEvent) => {
     e.preventDefault();
@@ -77,9 +80,19 @@ const Sidebar: React.FC = () => {
                     e.stopPropagation(); 
                     setConfirmDeleteId(subject.id);
                   }}
-                  className="opacity-0 group-hover:opacity-100 p-1 hover:text-red-500 transition-opacity"
+                  className="opacity-100 p-1 hover:text-red-500 transition-opacity"
                 >
                   <Trash2 size={12} />
+                </button>
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setRenameId(subject.id);
+                    setRenameDefault(subject.title);
+                  }}
+                  className="opacity-100 p-1 hover:text-stone-800 transition-opacity"
+                >
+                  <Edit2 size={12} />
                 </button>
               </div>
             ))}
@@ -94,6 +107,8 @@ const Sidebar: React.FC = () => {
         isOpen={!!confirmDeleteId}
         title="删除主题"
         message="确定要删除这个主题吗？此操作不可恢复。"
+        description="删除后不可恢复，请谨慎操作"
+        danger
         confirmText="删除"
         cancelText="取消"
         onConfirm={() => {
@@ -101,6 +116,17 @@ const Sidebar: React.FC = () => {
           setConfirmDeleteId(null);
         }}
         onCancel={() => setConfirmDeleteId(null)}
+      />
+      <InputDialog
+        isOpen={!!renameId}
+        title="重命名学科"
+        label="新名称"
+        defaultValue={renameDefault}
+        placeholder="请输入新的学科名称"
+        confirmText="保存"
+        cancelText="取消"
+        onConfirm={(val) => { if (renameId && val) renameSubject(renameId, val); setRenameId(null); }}
+        onCancel={() => setRenameId(null)}
       />
     </>
   );

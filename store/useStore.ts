@@ -55,11 +55,15 @@ export const useStore = create<AppState>()(
       isSidebarOpen: false,
       isProcessing: false,
       processingMessage: null,
+      processingStreamLine: null,
 
       setIsProcessing: (loading, message = null) => set({ 
         isProcessing: loading,
-        processingMessage: loading ? message : null
+        processingMessage: loading ? message : null,
+        processingStreamLine: loading ? '' : null
       }),
+
+      setProcessingStream: (text) => set({ processingStreamLine: text }),
 
       addSubject: (title) => {
         const newSubject: Subject = {
@@ -69,6 +73,7 @@ export const useStore = create<AppState>()(
           unmergedFragments: [], // 初始化未聚合片段数组
           nextMergeThreshold: generateRandomMergeThreshold(), // 初始化下次聚合阈值
           aggregatedNote: `# ${title}\n\n*创建于: ${new Date().toLocaleDateString()}*\n\n欢迎来到您的新笔记本。开始在左侧添加片段以构建此笔记！`,
+          prevAggregatedNote: undefined,
           studyPlan: '',
           createdAt: Date.now(),
         };
@@ -110,6 +115,12 @@ export const useStore = create<AppState>()(
         });
       },
 
+      renameSubject: (id, title) => {
+        set((state) => ({
+          subjects: state.subjects.map((s) => s.id === id ? { ...s, title } : s)
+        }));
+      },
+
       setCurrentSubject: (id) => set({ currentSubjectId: id, isSidebarOpen: false }),
       toggleSidebar: () => set((state) => ({ isSidebarOpen: !state.isSidebarOpen })),
 
@@ -142,8 +153,22 @@ export const useStore = create<AppState>()(
         if (!currentSubjectId) return;
         set((state) => ({
           subjects: state.subjects.map((s) => 
-            s.id === currentSubjectId ? { ...s, aggregatedNote: content } : s
+            s.id === currentSubjectId 
+              ? { ...s, prevAggregatedNote: s.aggregatedNote, aggregatedNote: content } 
+              : s
           )
+        }));
+      },
+
+      rollbackAggregatedNote: () => {
+        const { currentSubjectId } = get();
+        if (!currentSubjectId) return;
+        set((state) => ({
+          subjects: state.subjects.map((s) => {
+            if (s.id !== currentSubjectId) return s;
+            if (!s.prevAggregatedNote) return s;
+            return { ...s, aggregatedNote: s.prevAggregatedNote, prevAggregatedNote: undefined };
+          })
         }));
       },
 
@@ -173,6 +198,32 @@ export const useStore = create<AppState>()(
               };
             }
             return s;
+          })
+        }));
+      },
+
+      updateFragment: (subjectId, fragmentId, content) => {
+        set((state) => ({
+          subjects: state.subjects.map((s) => {
+            if (s.id !== subjectId) return s;
+            return {
+              ...s,
+              fragments: s.fragments.map(f => f.id === fragmentId ? { ...f, content } : f),
+              unmergedFragments: s.unmergedFragments.map(f => f.id === fragmentId ? { ...f, content } : f),
+            };
+          })
+        }));
+      },
+
+      deleteFragment: (subjectId, fragmentId) => {
+        set((state) => ({
+          subjects: state.subjects.map((s) => {
+            if (s.id !== subjectId) return s;
+            return {
+              ...s,
+              fragments: s.fragments.filter(f => f.id !== fragmentId),
+              unmergedFragments: s.unmergedFragments.filter(f => f.id !== fragmentId),
+            };
           })
         }));
       }

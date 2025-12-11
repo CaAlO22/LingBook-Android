@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { X, Settings as SettingsIcon } from 'lucide-react';
 import { useStore } from '../store/useStore';
+import { LLMService } from '../services/llmService';
 
 interface Props {
   isOpen: boolean;
@@ -10,6 +11,8 @@ interface Props {
 const SettingsModal: React.FC<Props> = ({ isOpen, onClose }) => {
   const { settings, setSettings } = useStore();
   const [formData, setFormData] = useState(settings);
+  const [testing, setTesting] = useState(false);
+  const [testMsg, setTestMsg] = useState<string | null>(null);
 
   // Sync state when opening
   useEffect(() => {
@@ -23,6 +26,17 @@ const SettingsModal: React.FC<Props> = ({ isOpen, onClose }) => {
   const handleSave = () => {
     setSettings(formData);
     onClose();
+  };
+
+  const handleTest = async () => {
+    setTesting(true);
+    setTestMsg(null);
+    try {
+      const res = await LLMService.testConnection(formData);
+      setTestMsg(res.message);
+    } finally {
+      setTesting(false);
+    }
   };
 
   return (
@@ -74,13 +88,23 @@ const SettingsModal: React.FC<Props> = ({ isOpen, onClose }) => {
           </div>
         </div>
 
-        <div className="mt-8 flex justify-end">
-          <button
-            onClick={handleSave}
-            className="px-4 py-2 bg-stone-800 text-white rounded-lg hover:bg-stone-700 transition-colors font-medium"
-          >
-            保存配置
-          </button>
+        <div className="mt-8 flex justify-between items-center">
+          <div className="text-sm text-stone-500 h-6">{testMsg}</div>
+          <div className="flex gap-2">
+            <button
+              onClick={handleTest}
+              disabled={testing}
+              className={`px-3 py-2 rounded-lg border ${testing ? 'bg-stone-200 text-stone-500' : 'bg-white text-stone-700 hover:bg-stone-50 border-stone-200'}`}
+            >
+              {testing ? '测试中...' : '测试连接'}
+            </button>
+            <button
+              onClick={handleSave}
+              className="px-4 py-2 bg-stone-800 text-white rounded-lg hover:bg-stone-700 transition-colors font-medium"
+            >
+              保存配置
+            </button>
+          </div>
         </div>
       </div>
     </div>
