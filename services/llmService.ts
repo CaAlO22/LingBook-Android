@@ -121,7 +121,31 @@ export const LLMService = {
       const other = s.slice(s.length / 2).trim();
       if (half && half === other) return half;
     }
-    return cleaned;
+    // Strip outer fenced code/markdown block if the whole content is wrapped
+    const stripFence = (input: string): string => {
+      let out = input.trim();
+      const tryStrip = (startFence: RegExp, endFence: RegExp) => {
+        if (startFence.test(out) && endFence.test(out)) {
+          const firstNl = out.indexOf('\n');
+          if (firstNl !== -1) {
+            const endMatch = out.match(/(\n)?(```|~~~)\s*$/);
+            if (endMatch) {
+              const endIdx = out.lastIndexOf(endMatch[0]);
+              if (endIdx > firstNl) {
+                out = out.slice(firstNl + 1, endIdx).trim();
+              }
+            }
+          } else {
+            // Single-line fenced block like ```text``` -> strip backticks
+            out = out.replace(/^(```|~~~)\s*[a-zA-Z0-9_-]*\s*/,'').replace(/(```|~~~)\s*$/,'').trim();
+          }
+        }
+      };
+      tryStrip(/^```[a-zA-Z0-9_-]*\s*$/m, /```\s*$/m);
+      tryStrip(/^~~~[a-zA-Z0-9_-]*\s*$/m, /~~~\s*$/m);
+      return out;
+    };
+    return stripFence(cleaned);
   },
   async callOpenAI(prompt: string, settings: AISettings, systemPrompt?: string): Promise<string> {
     if (!settings.apiKey) throw new Error("API Key is required for OpenAI provider");
@@ -153,6 +177,9 @@ export const LLMService = {
               model: settings.modelName || 'gpt-4o',
               messages: messages,
               temperature: 0.7,
+              ...(settings.provider === 'xiaomi' ? { 
+                 thinking: { type: settings.enableThinking ? "enabled" : "disabled" } 
+              } : {})
             }
       )
     });
@@ -200,20 +227,23 @@ export const LLMService = {
           input: systemPrompt ? `System: ${systemPrompt}\n\nUser: ${prompt}` : prompt,
           stream: true,
           // 规则：要求模型提供思考过程；若模型支持 responses reasoning，将返回 reasoning 流
-          reasoning: { effort: 'medium' }
+          ...(settings.provider !== 'doubao' ? { reasoning: { effort: 'medium' } } : {})
         }
       : {
           model: settings.modelName || 'gpt-4o',
           messages,
           temperature: 0.7,
-          stream: true
+          stream: true,
+          ...(settings.provider === 'xiaomi' ? { 
+             thinking: { type: settings.enableThinking ? "enabled" : "disabled" } 
+          } : {})
         };
 
     const resp = await fetch(endpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${settings.apiKey}`
+        'Authorization': `Bearer ${settings.apiKey}`
       },
       body: JSON.stringify(body)
     });
@@ -320,9 +350,11 @@ export const LLMService = {
               }
             }
           } else {
-            const t = String(obj.choices?.[0]?.delta?.content || '');
-            displayToken = t;
-            finalToken = t;
+            const delta = obj.choices?.[0]?.delta || {};
+            const rc = typeof delta?.reasoning_content === 'string' ? String(delta.reasoning_content) : '';
+            const ct = typeof delta?.content === 'string' ? String(delta.content) : '';
+            displayToken = rc || ct;
+            finalToken = ct;
           }
           if (displayToken) onToken(displayToken);
           if (finalToken) acc += finalToken;
@@ -334,8 +366,11 @@ export const LLMService = {
 
   async testConnection(settings: AISettings): Promise<{ ok: boolean; message: string }> {
     try {
-      const output = await this.generate('PING', settings, '只回复OK');
-      const ok = /\bok\b/i.test(output || '');
+      // Force disable thinking for connection test to avoid verbose responses
+      const testSettings = { ...settings, enableThinking: false };
+      const output = await this.generate('PING', testSettings, '只回复OK');
+      // 兼容更多模型的回复习惯，PING -> PONG 是常见逻辑
+      const ok = /\b(ok|pong)\b/i.test(output || '');
       return { ok, message: ok ? '连接正常' : `返回异常: ${output}` };
     } catch (e: any) {
       return { ok: false, message: e?.message || String(e) };
@@ -343,10 +378,10 @@ export const LLMService = {
   },
 
   async mergeFragment(currentNote: string, newFragments: Fragment[], settings: AISettings, instruction?: string): Promise<string> {
-    const systemPrompt = "你是一个知识聚合专家。你的任务是将一系列新的信息片段无缝地整合到现有的结构化笔记（Markdown格式）中。保持结构、清晰度和语气。如果新的片段重复了现有信息，则进行合并或丢弃。如果是新的信息，请找到最佳插入位置或创建新部分。不要添加对话式填充,只能输出更新后的完整Markdown笔记。你的输出内容也不要包含你的“注：。。。”之类的说明。";
-    const newFragmentsContent = newFragments.map(f => f.content).join('\n\n---\n\n'); // 拼接所有新片段
+    const systemPrompt = "你是一个知识聚合专家。你的任务是将一系列新的信息片段无缝地整合到现有的结构化笔记（Markdown格式）中。保持结构、清晰度和语气。如果新的片段重复了现有信息，则进行合并或丢弃。如果是新的信息，请找到最佳插入位置或创建新部分。不要添加对话式填充，只输出更新后的完整Markdown笔记。并且：对于由“本次新片段”产生或修改的知识点，请在该句子或列表项末尾添加来源标注，格式为【#编号】或【#编号1,#编号2】（编号为下方新片段列表的序号）。不要在无关句子添加标注。";
+    const newFragmentsContent = newFragments.map((f, i) => `碎片 ${i + 1}: ${f.content}`).join('\n\n---\n\n');
     const userPref = instruction ? `\n\n用户整理偏好:\n${instruction}\n` : '';
-    const prompt = `现有笔记:\n${currentNote}\n\n新的片段（多条）:\n${newFragmentsContent}${userPref}\n输出更新后的完整Markdown笔记（仅限笔记内容）：`;
+    const prompt = `现有笔记:\n${currentNote}\n\n新的片段（多条，含序号）:\n${newFragmentsContent}${userPref}\n请输出更新后的完整 Markdown 笔记（仅限笔记内容）。注意：对由本次新片段支撑的新增或修改的知识点，按【#编号】在句末标注来源；多个来源用逗号分隔。`;
     return this.generate(prompt, settings, systemPrompt);
   },
 
@@ -357,21 +392,21 @@ export const LLMService = {
     onToken: (t: string) => void,
     instruction?: string
   ): Promise<string> {
-    const systemPrompt = "你是一个知识聚合专家。你的任务是将一系列新的信息片段无缝地整合到现有的结构化笔记（Markdown格式）中。保持结构、清晰度和语气。如果新的片段重复了现有信息，则进行合并或丢弃。如果是新的信息，请找到最佳插入位置或创建新部分。不要添加对话式填充，只输出更新后的完整Markdown笔记。你的输出内容也不要包含你的“（注：。。。”之类的说明。";
-    const newFragmentsContent = newFragments.map(f => f.content).join('\n\n---\n\n');
+    const systemPrompt = "你是一个知识聚合专家。你的任务是将一系列新的信息片段无缝地整合到现有的结构化笔记（Markdown格式）中。保持结构、清晰度和语气。如果新的片段重复了现有信息，则进行合并或丢弃。如果是新的信息，请找到最佳插入位置或创建新部分。不要添加对话式填充，只输出更新后的完整Markdown笔记。并且：对于由“本次新片段”产生或修改的知识点，请在该句子或列表项末尾添加来源标注，格式为【#编号】或【#编号1,#编号2】（编号为下方新片段列表的序号）。不要在无关句子添加标注。";
+    const newFragmentsContent = newFragments.map((f, i) => `碎片 ${i + 1}: ${f.content}`).join('\n\n---\n\n');
     const userPref = instruction ? `\n\n用户整理偏好:\n${instruction}\n` : '';
-    const prompt = `现有笔记:\n${currentNote}\n\n新的片段（多条）:\n${newFragmentsContent}${userPref}\n输出更新后的完整Markdown笔记（仅限笔记内容）：`;
+    const prompt = `现有笔记:\n${currentNote}\n\n新的片段（多条，含序号）:\n${newFragmentsContent}${userPref}\n请输出更新后的完整 Markdown 笔记（仅限笔记内容）。注意：对由本次新片段支撑的新增或修改的知识点，按【#编号】在句末标注来源；多个来源用逗号分隔。`;
     return this.callOpenAIStream(prompt, settings, systemPrompt, onToken);
   },
 
   async refineNote(fragments: Fragment[], currentNote: string, settings: AISettings, instruction?: string): Promise<string> {
-    const systemPrompt = "你是一个专业的知识架构师。你的任务是基于用户收集的所有原始碎片信息，重新构建一份逻辑严密、结构清晰的完整笔记。";
+    const systemPrompt = "你是一个专业的知识架构师。你的任务是基于用户收集的所有原始碎片信息，重新构建一份逻辑严密、结构清晰的完整笔记。并且：为每个知识点或关键句在句末添加来源碎片编号，格式为【#编号】或【#编号1,#编号2】（编号为下方碎片列表的序号）。标题可以不标注。";
     
     // 拼接所有碎片内容
-    const allFragmentsContent = fragments.map((f, index) => `碎片 ${index + 1} (${new Date(f.timestamp).toLocaleDateString()}): ${f.content}`).join('\n---\n');
+    const allFragmentsContent = fragments.map((f, index) => `碎片 ${index + 1}: ${f.content}`).join('\n---\n');
     
     const pref = instruction ? `\n6. 用户整理偏好：${instruction}\n` : '';
-    const prompt = `以下是该主题下收集的【全部原始碎片流】：\n\n${allFragmentsContent}\n\n----------------\n\n 【任务要求】：\n1. 请基于“全部原始碎片流”重新整理这份笔记。\n2. 你可以完全打散旧的结构，根据碎片之间的逻辑关系重新组织大纲。\n3. 合并重复的观点，将零散的信息点串联成通顺的段落。\n4. 使用 Markdown 格式输出（包含一级标题、二级标题、列表等）。\n5. 确保没有遗漏重要的碎片信息。${pref}\n请直接输出重构后的 Markdown 内容：`;
+    const prompt = `以下是该主题下收集的【全部原始碎片流】（带编号）：\n\n${allFragmentsContent}\n\n----------------\n\n【任务要求】：\n1. 请基于“全部原始碎片流”重新整理这份笔记。\n2. 你可以完全打散旧的结构，根据碎片之间的逻辑关系重新组织大纲。\n3. 合并重复的观点，将零散的信息点串联成通顺的段落。\n4. 使用 Markdown 格式输出（包含一级标题、二级标题、列表等）。\n5. 确保没有遗漏重要的碎片信息。\n6. 在每个知识点或关键句末尾标注来源碎片编号，格式【#编号】或【#编号1,#编号2】。${pref}\n请直接输出重构后的 Markdown 内容：`;
     
     return this.generate(prompt, settings, systemPrompt);
   },
@@ -383,10 +418,10 @@ export const LLMService = {
     onToken: (t: string) => void,
     instruction?: string
   ): Promise<string> {
-    const systemPrompt = '你是一个专业的知识架构师。你的任务是基于用户收集的所有原始碎片信息，重新构建一份逻辑严密、结构清晰的完整笔记。';
-    const allFragmentsContent = fragments.map((f, index) => `碎片 ${index + 1} (${new Date(f.timestamp).toLocaleDateString()}): ${f.content}`).join('\n---\n');
+    const systemPrompt = '你是一个专业的知识架构师。你的任务是基于用户收集的所有原始碎片信息，重新构建一份逻辑严密、结构清晰的完整笔记。并且：为每个知识点或关键句在句末添加来源碎片编号，格式为【#编号】或【#编号1,#编号2】（编号为下方碎片列表的序号）。标题可以不标注。';
+    const allFragmentsContent = fragments.map((f, index) => `碎片 ${index + 1}: ${f.content}`).join('\n---\n');
     const pref = instruction ? `\n6. 用户整理偏好：${instruction}\n` : '';
-    const prompt = `以下是该主题下收集的【全部原始碎片流】：\n\n${allFragmentsContent}\n\n----------------\n\n【任务要求】：\n1. 请基于“全部原始碎片流”重新整理这份笔记。\n2. 你可以完全打散旧的结构，根据碎片之间的逻辑关系重新组织大纲。\n3. 合并重复的观点，将零散的信息点串联成通顺的段落。\n4. 使用 Markdown 格式输出（包含一级标题、二级标题、列表等）。\n5. 确保没有遗漏重要的碎片信息。${pref}\n请直接输出重构后的 Markdown 内容：`;
+    const prompt = `以下是该主题下收集的【全部原始碎片流】（带编号）：\n\n${allFragmentsContent}\n\n----------------\n\n【任务要求】：\n1. 请基于“全部原始碎片流”重新整理这份笔记。\n2. 你可以完全打散旧的结构，根据碎片之间的逻辑关系重新组织大纲。\n3. 合并重复的观点，将零散的信息点串联成通顺的段落。\n4. 使用 Markdown 格式输出（包含一级标题、二级标题、列表等）。\n5. 确保没有遗漏重要的碎片信息。\n6. 在每个知识点或关键句末尾标注来源碎片编号，格式【#编号】或【#编号1,#编号2】。${pref}\n请直接输出重构后的 Markdown 内容：`;
     return this.callOpenAIStream(prompt, settings, systemPrompt, onToken);
   },
 

@@ -1,10 +1,11 @@
-export type APIProvider = 'openai';
+export type APIProvider = 'openai' | 'doubao' | 'xiaomi';
 
 export interface AISettings {
   provider: APIProvider;
   baseUrl: string;
   apiKey: string;
   modelName: string;
+  enableThinking?: boolean;
 }
 
 export interface Fragment {
@@ -18,7 +19,6 @@ export interface Subject {
   title: string;
   fragments: Fragment[]; // 所有片段，包括已聚合和未聚合的，用于显示
   unmergedFragments: Fragment[]; // 等待批处理聚合的片段
-  nextMergeThreshold: number; // unmergedFragments 达到此长度时触发聚合
   aggregatedNote: string;
   prevAggregatedNote?: string;
   studyPlan: string;
@@ -56,4 +56,5 @@ export interface AppState {
   setIsProcessing: (loading: boolean, message?: string) => void; // 更新：支持传入消息
   processingStreamLine: string | null;
   setProcessingStream: (text: string | null) => void;
+  processingLastUpdate: number | null;
 }

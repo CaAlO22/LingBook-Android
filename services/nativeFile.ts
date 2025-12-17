@@ -67,6 +67,7 @@ export async function saveFileTextViaPlus(fileName: string, text: string, mime: 
   const Intent = plusObj.android.importClass('android.content.Intent');
   const JString = plusObj.android.importClass('java.lang.String');
   const BufferedOutputStream = plusObj.android.importClass('java.io.BufferedOutputStream');
+  const JArray = plusObj.android.importClass('java.lang.reflect.Array');
   const activity = plusObj.android.runtimeMainActivity();
   const REQUEST_CODE = 10087;
   return new Promise<void>((resolve, reject) => {
@@ -75,13 +76,14 @@ export async function saveFileTextViaPlus(fileName: string, text: string, mime: 
         if (requestCode !== REQUEST_CODE || !data) return;
         const uri = data.getData();
         const resolver = activity.getContentResolver();
-        const output = plusObj.android.invoke(resolver, 'openOutputStream', uri, 'wt');
+        const output = plusObj.android.invoke(resolver, 'openOutputStream', uri, 'w');
         if (!output) throw new Error('无法打开输出流');
         const bos = new BufferedOutputStream(output);
         const jstr = new JString(text ?? '');
         const bytes = plusObj.android.invoke(jstr, 'getBytes', 'UTF-8');
-        if (bytes) {
-          plusObj.android.invoke(bos, 'write', bytes);
+        const len = bytes ? plusObj.android.invoke(JArray, 'getLength', bytes) ?? text.length : 0;
+        if (bytes && len > 0) {
+          plusObj.android.invoke(bos, 'write', bytes, 0, len);
         }
         bos.flush();
         bos.close();
@@ -100,7 +102,7 @@ export async function saveFileTextViaPlus(fileName: string, text: string, mime: 
     intent.addCategory(Intent.CATEGORY_OPENABLE);
     intent.setType(mime);
     intent.putExtra(Intent.EXTRA_TITLE, fileName);
-    intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+    intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION | 0x00000040 /* FLAG_GRANT_PERSISTABLE_URI_PERMISSION */);
     const chooser = Intent.createChooser(intent, '保存笔记文件');
     activity.startActivityForResult(chooser, REQUEST_CODE);
   });
@@ -113,6 +115,7 @@ export async function saveFileBase64ViaPlus(fileName: string, base64: string, mi
   const Intent = plusObj.android.importClass('android.content.Intent');
   const Base64 = plusObj.android.importClass('android.util.Base64');
   const BufferedOutputStream = plusObj.android.importClass('java.io.BufferedOutputStream');
+  const JArray = plusObj.android.importClass('java.lang.reflect.Array');
   const activity = plusObj.android.runtimeMainActivity();
   const REQUEST_CODE = 10088;
   return new Promise<void>((resolve, reject) => {
@@ -125,9 +128,12 @@ export async function saveFileBase64ViaPlus(fileName: string, base64: string, mi
         if (!output) throw new Error('无法打开输出流');
         const bos = new BufferedOutputStream(output);
         const safe = String(base64 ?? '').trim();
-        const bytes = Base64.decode(safe, Base64.DEFAULT);
-        if (!bytes) throw new Error('无效的PDF数据');
-        plusObj.android.invoke(bos, 'write', bytes);
+        const commaIdx = safe.indexOf(',');
+        const pure = commaIdx >= 0 ? safe.slice(commaIdx + 1) : safe;
+        const bytes = Base64.decode(pure, Base64.DEFAULT);
+        const len = bytes ? plusObj.android.invoke(JArray, 'getLength', bytes) ?? 0 : 0;
+        if (!bytes || len <= 0) throw new Error('无效的PDF数据');
+        plusObj.android.invoke(bos, 'write', bytes, 0, len);
         bos.flush();
         bos.close();
         plusObj.android.invoke(output, 'close');
@@ -145,7 +151,7 @@ export async function saveFileBase64ViaPlus(fileName: string, base64: string, mi
     intent.addCategory(Intent.CATEGORY_OPENABLE);
     intent.setType(mime);
     intent.putExtra(Intent.EXTRA_TITLE, fileName);
-    intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+    intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION | 0x00000040 /* FLAG_GRANT_PERSISTABLE_URI_PERMISSION */);
     const chooser = Intent.createChooser(intent, '保存PDF文件');
     activity.startActivityForResult(chooser, REQUEST_CODE);
   });

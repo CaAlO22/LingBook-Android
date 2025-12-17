@@ -73,36 +73,7 @@ const InputCapsule: React.FC<Props> = ({ activeTab, currentSubject }) => {
     setSimilarityWarning(null);
 
     if (activeTab === 'stream') {
-      const shouldPerformBatchMerge = addFragment(text);
-      
-      if (shouldPerformBatchMerge) {
-        if (useStore.getState().isProcessing) {
-          return;
-        }
-        const freshSubjects = useStore.getState().subjects;
-        const latestCurrentSubject = freshSubjects.find(s => s.id === currentSubject.id);
-        
-        if (!latestCurrentSubject) return;
-
-        const fragmentsToMerge = latestCurrentSubject.unmergedFragments;
-
-        setIsProcessing(true, "正在将新碎片织入笔记");
-        try {
-          let acc = '';
-          const updatedNote = await LLMService.streamMergeFragment(
-            latestCurrentSubject.aggregatedNote,
-            fragmentsToMerge,
-            settings,
-            (t) => { acc += t; useStore.getState().setProcessingStream(acc); }
-          );
-          updateAggregatedNote(updatedNote);
-          completeBatchMerge(currentSubject.id, fragmentsToMerge.map(f => f.id)); 
-        } catch (error) {
-          alert("AI 处理失败：" + (error instanceof Error ? error.message : "未知错误"));
-        } finally {
-          setIsProcessing(false);
-        }
-      }
+      addFragment(text);
     } else {
       if (isProcessing) return;
       setIsProcessing(true, "正在思考");
@@ -123,35 +94,7 @@ const InputCapsule: React.FC<Props> = ({ activeTab, currentSubject }) => {
     }
   };
 
-  // Auto-trigger batch merge once processing finishes and threshold met
-  useEffect(() => {
-    if (!isProcessing && activeTab === 'stream' && currentSubject) {
-      const freshSubjects = useStore.getState().subjects;
-      const latestCurrentSubject = freshSubjects.find(s => s.id === currentSubject.id);
-      if (!latestCurrentSubject) return;
-      if (latestCurrentSubject.unmergedFragments.length >= latestCurrentSubject.nextMergeThreshold) {
-        const fragmentsToMerge = latestCurrentSubject.unmergedFragments;
-        setIsProcessing(true, "正在将新碎片织入笔记");
-        (async () => {
-          try {
-            let acc = '';
-            const updatedNote = await LLMService.streamMergeFragment(
-              latestCurrentSubject.aggregatedNote,
-              fragmentsToMerge,
-              settings,
-              (t) => { acc += t; useStore.getState().setProcessingStream(acc); }
-            );
-            updateAggregatedNote(updatedNote);
-            completeBatchMerge(latestCurrentSubject.id, fragmentsToMerge.map(f => f.id));
-          } catch (error) {
-            alert("AI 处理失败：" + (error instanceof Error ? error.message : "未知错误"));
-          } finally {
-            setIsProcessing(false);
-          }
-        })();
-      }
-    }
-  }, [isProcessing, activeTab, currentSubject]);
+  // 已移除自动合并副作用逻辑
 
   const getPlaceholder = () => {
     if (activeTab === 'stream') return "输入知识碎片...";
@@ -179,6 +122,7 @@ const InputCapsule: React.FC<Props> = ({ activeTab, currentSubject }) => {
 
         {/* 规则：AI 的工作提示弹窗必须完整展示模型的思考/推理内容，禁止屏蔽或裁剪。
             说明：processingStreamLine 直接承载流式 reasoning/thinking/analysis 文本，不做过滤。 */}
+        {/* 灵记工作窗：AI正在工作的提示窗口（输入胶囊内联提示） */}
         {/* Processing Status - Liquid Glass Style */}
         {isProcessing && (
            <div className="absolute bottom-full mb-2 left-0 right-0 flex justify-center pointer-events-none">

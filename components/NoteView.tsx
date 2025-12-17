@@ -1,6 +1,9 @@
 
 import React, { useState } from 'react';
 import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import rehypeRaw from 'rehype-raw';
+import rehypeSanitize from 'rehype-sanitize';
 import { Edit2, Eye, List, Play, Wand2 } from 'lucide-react';
 import { useStore } from '../store/useStore';
 import { LLMService } from '../services/llmService';
@@ -211,7 +214,7 @@ const NoteView: React.FC<Props> = ({ subject }) => {
       )}
 
       {/* Editor / Preview */}
-      <div className="px-6 py-6 max-w-2xl mx-auto min-h-[50vh]">
+      <div className="px-6 py-6 mx-auto min-h-[50vh] max-w-[92vw] sm:max-w-[88vw] md:max-w-3xl lg:max-w-4xl xl:max-w-5xl">
         {isEditing ? (
           <textarea
             value={localContent}
@@ -222,6 +225,8 @@ const NoteView: React.FC<Props> = ({ subject }) => {
         ) : (
           <article className="prose prose-stone prose-sm sm:prose-base max-w-none prose-headings:font-serif prose-headings:font-bold prose-p:leading-relaxed prose-li:marker:text-stone-400">
             <ReactMarkdown
+              remarkPlugins={[remarkGfm]}
+              rehypePlugins={[rehypeRaw, rehypeSanitize]}
               components={{
                 h2: ({ children, ...props }) => {
                   const id = generateId(getTextFromChildren(children));

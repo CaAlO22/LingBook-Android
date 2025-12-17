@@ -6,9 +6,6 @@ import * as db from '../services/db';
 
 const generateId = () => Math.random().toString(36).substring(2, 9);
 
-// 生成 5 到 10 之间的随机数
-const generateRandomMergeThreshold = () => Math.floor(Math.random() * 6) + 5;
-
 // Custom storage adapter that uses IndexedDB but falls back to localStorage for migration
 const idbStorage = {
   getItem: async (name: string): Promise<string | null> => {
@@ -56,14 +53,31 @@ export const useStore = create<AppState>()(
       isProcessing: false,
       processingMessage: null,
       processingStreamLine: null,
+      processingLastUpdate: null,
 
       setIsProcessing: (loading, message = null) => set({ 
         isProcessing: loading,
         processingMessage: loading ? message : null,
-        processingStreamLine: loading ? '' : null
+        processingStreamLine: loading ? '' : null,
+        processingLastUpdate: loading ? Date.now() : null
       }),
 
-      setProcessingStream: (text) => set({ processingStreamLine: text }),
+      setProcessingStream: (text) => set({ processingStreamLine: text, processingLastUpdate: Date.now() }),
+      
+      clearCache: () => {
+        const { subjects } = get();
+        const cleaned = subjects.map((s) => ({
+          ...s,
+          prevAggregatedNote: undefined
+        }));
+        set({
+          subjects: cleaned,
+          isProcessing: false,
+          processingMessage: null,
+          processingStreamLine: null,
+          processingLastUpdate: null,
+        });
+      },
 
       addSubject: (title) => {
         const newSubject: Subject = {
@@ -71,7 +85,6 @@ export const useStore = create<AppState>()(
           title,
           fragments: [],
           unmergedFragments: [], // 初始化未聚合片段数组
-          nextMergeThreshold: generateRandomMergeThreshold(), // 初始化下次聚合阈值
           aggregatedNote: `# ${title}\n\n*创建于: ${new Date().toLocaleDateString()}*\n\n欢迎来到您的新笔记本。开始在左侧添加片段以构建此笔记！`,
           prevAggregatedNote: undefined,
           studyPlan: '',
@@ -128,24 +141,21 @@ export const useStore = create<AppState>()(
         const { currentSubjectId } = get();
         if (!currentSubjectId) return false;
 
-        let shouldPerformBatchMerge = false;
         const newFragment: Fragment = { id: generateId(), content, timestamp: Date.now() };
 
         set((state) => ({
           subjects: state.subjects.map((s) => {
             if (s.id === currentSubjectId) {
-              const updatedUnmergedFragments = [...s.unmergedFragments, newFragment];
-              shouldPerformBatchMerge = updatedUnmergedFragments.length >= s.nextMergeThreshold;
               return {
                 ...s,
                 fragments: [...s.fragments, newFragment], // 添加到所有片段以供显示
-                unmergedFragments: updatedUnmergedFragments, // 添加到未聚合片段以供批处理
+                unmergedFragments: [...s.unmergedFragments, newFragment], // 添加到未聚合片段以供批处理
               };
             }
             return s;
           })
         }));
-        return shouldPerformBatchMerge; // 返回是否应该触发批处理聚合
+        return false; // 不再自动触发批处理聚合
       },
 
       updateAggregatedNote: (content) => {
@@ -192,9 +202,7 @@ export const useStore = create<AppState>()(
               
               return { 
                 ...s, 
-                unmergedFragments: remainingFragments, 
-                // 每次合并完成后重置阈值，保持节奏的随机性
-                nextMergeThreshold: generateRandomMergeThreshold() 
+                unmergedFragments: remainingFragments
               };
             }
             return s;

@@ -50,14 +50,14 @@ const Header: React.FC<Props> = ({
              placeholder="搜索..." 
              value={searchQuery}
              onChange={(e) => setSearchQuery(e.target.value)}
-             className="pl-8 pr-4 py-1.5 bg-stone-100 rounded-full text-sm focus:outline-none focus:ring-1 focus:ring-stone-300 w-24 focus:w-32 sm:w-32 sm:focus:w-48 transition-all"
+             className="pl-8 pr-4 py-1.5 bg-stone-100 rounded-full text-sm focus:outline-none focus:ring-1 focus:ring-stone-300 w-32 focus:w-48 sm:w-48 sm:focus:w-64 lg:w-64 lg:focus:w-80 transition-all"
            />
         </div>
         
         <button 
           onClick={onExport} 
           className="p-2 hover:bg-stone-100 rounded-full text-stone-500"
-          title="导出 .ling 文件"
+          title="导出"
         >
           <Download size={20} />
         </button>

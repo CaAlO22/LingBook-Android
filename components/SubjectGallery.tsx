@@ -1,10 +1,11 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Plus, BookOpen, Trash2, Clock, FileText, Upload, Edit2 } from 'lucide-react';
+import { Plus, BookOpen, Trash2, Clock, FileText, Upload, Edit2, ClipboardPaste } from 'lucide-react';
 import { useStore } from '../store/useStore';
 import { motion } from 'framer-motion';
 import ConfirmDialog from './ConfirmDialog';
 import InputDialog from './InputDialog';
 import { pickFileTextViaPlus } from '../services/nativeFile';
+import { decodeLing82 } from '../services/codec82';
 
 const SubjectGallery: React.FC = () => {
   const { subjects, addSubject, setCurrentSubject, deleteSubject, renameSubject, importSubject } = useStore();
@@ -15,6 +16,8 @@ const SubjectGallery: React.FC = () => {
   const [renameId, setRenameId] = useState<string | null>(null);
   const [renameDefault, setRenameDefault] = useState<string>('');
   const [now, setNow] = useState(new Date());
+  const [clipboardInputOpen, setClipboardInputOpen] = useState(false);
+  const [clipboardInputValue, setClipboardInputValue] = useState('');
   useEffect(() => {
     const id = setInterval(() => setNow(new Date()), 1000);
     return () => clearInterval(id);
@@ -127,6 +130,23 @@ const SubjectGallery: React.FC = () => {
     processFile(file);
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
+  const handleImportClipboard = async () => {
+    try {
+      if (!navigator.clipboard || !navigator.clipboard.readText) throw new Error('clipboard API unavailable');
+      const text = await navigator.clipboard.readText();
+      let data: any;
+      try {
+        data = await decodeLing82(text);
+      } catch {
+        data = JSON.parse(text);
+      }
+      if (!data.title || !Array.isArray(data.fragments)) throw new Error('无效的 .ling 文件格式');
+      importSubject(data);
+    } catch (e: any) {
+      setClipboardInputValue('');
+      setClipboardInputOpen(true);
+    }
+  };
 
   return (
     <>
@@ -161,6 +181,16 @@ const SubjectGallery: React.FC = () => {
                 <Upload size={12} />
               </div>
               <span>导入笔记</span>
+            </button>
+            <button 
+              onClick={handleImportClipboard}
+              className="group flex items-center gap-2 px-2 py-1.5 text-stone-400 hover:text-stone-600 transition-colors text-xs"
+              title="从剪贴板导入 .ling"
+            >
+              <div className="flex items-center justify-center w-6 h-6 rounded-full bg-stone-100 group-hover:bg-stone-200 transition-colors">
+                <ClipboardPaste size={12} />
+              </div>
+              <span>剪贴板导入</span>
             </button>
           </div>
         </header>
@@ -269,6 +299,36 @@ const SubjectGallery: React.FC = () => {
       cancelText="取消"
       onConfirm={(val) => { if (renameId && val) renameSubject(renameId, val); setRenameId(null); }}
       onCancel={() => setRenameId(null)}
+    />
+    <InputDialog
+      isOpen={clipboardInputOpen}
+      title="剪贴板导入"
+      label="粘贴 .ling 原文或 LING82 编码"
+      defaultValue={clipboardInputValue}
+      placeholder="粘贴内容后点击“导入”"
+      confirmText="导入"
+      cancelText="取消"
+      multiline
+      onConfirm={async (val) => {
+        try {
+          const data = await decodeLing82(val);
+          if (!data.title || !Array.isArray(data.fragments)) throw new Error('无效的 .ling 文件格式');
+          importSubject(data);
+          setClipboardInputOpen(false);
+          setClipboardInputValue('');
+        } catch (err: any) {
+          try {
+            const data = JSON.parse(val);
+            if (!data.title || !Array.isArray(data.fragments)) throw new Error('无效的 .ling 文件格式');
+            importSubject(data);
+            setClipboardInputOpen(false);
+            setClipboardInputValue('');
+          } catch (e2: any) {
+            alert('导入失败: ' + (e2?.message || String(e2)));
+          }
+        }
+      }}
+      onCancel={() => { setClipboardInputOpen(false); setClipboardInputValue(''); }}
     />
     </>
   );

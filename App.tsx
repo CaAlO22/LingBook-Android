@@ -3,6 +3,7 @@ import { Settings as SettingsIcon } from 'lucide-react';
 import { useStore } from './store/useStore';
 import SubjectGallery from './components/SubjectGallery';
 import SettingsModal from './components/SettingsModal';
+import SettingsPage from './components/SettingsPage';
 import SubjectDetail from './components/SubjectDetail';
 
 const App: React.FC = () => {
@@ -48,10 +49,14 @@ const App: React.FC = () => {
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-paper text-ink font-sans">
-      <SettingsModal isOpen={isSettingsOpen} onClose={() => setIsSettingsOpen(false)} />
+      {/* 当需要强制配置时，仍可弹出一次性模态以提醒用户 */}
+      {/* 但常规交互改为一级目录页面 */}
+      {false && <SettingsModal isOpen={isSettingsOpen} onClose={() => setIsSettingsOpen(false)} />}
 
       {/* Router Logic: Gallery vs Detail */}
-      {!currentSubjectId || !currentSubject ? (
+      {isSettingsOpen ? (
+        <SettingsPage onBack={() => setIsSettingsOpen(false)} />
+      ) : !currentSubjectId || !currentSubject ? (
         <>
           <SubjectGallery />
           {/* Global FAB for Settings in Gallery Mode */}

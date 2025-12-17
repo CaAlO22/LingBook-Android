@@ -1,15 +1,14 @@
 import React from 'react';
-import { Edit2, Eye, Download, RotateCcw } from 'lucide-react';
+import { Edit2, Eye, RotateCcw } from 'lucide-react';
 
 interface Props {
   isEditing: boolean;
   onPrimaryClick: () => void;
-  onExportPDF: () => void;
   canRollback: boolean;
   onRollback: () => void;
 }
 
-const NoteActions: React.FC<Props> = ({ isEditing, onPrimaryClick, onExportPDF, canRollback, onRollback }) => {
+const NoteActions: React.FC<Props> = ({ isEditing, onPrimaryClick, canRollback, onRollback }) => {
   return (
     <div className="flex items-center gap-2">
       <button
@@ -44,13 +43,6 @@ const NoteActions: React.FC<Props> = ({ isEditing, onPrimaryClick, onExportPDF, 
       >
         <RotateCcw size={16} />
         <span>回档</span>
-      </button>
-      <button
-        onClick={onExportPDF}
-        className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg transition-colors shadow-sm font-medium text-sm flex-shrink-0 bg-white border border-stone-200 text-stone-600 hover:bg-stone-50"
-      >
-        <Download size={16} />
-        <span>导出PDF</span>
       </button>
     </div>
   );

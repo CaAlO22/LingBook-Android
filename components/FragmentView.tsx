@@ -180,7 +180,7 @@ const FragmentView: React.FC<Props> = ({ fragments, subjectId, onModalOpenChange
         scrollElRef.current = null;
       }}
     >
-      {fragments.map((f) => {
+      {fragments.map((f, idx) => {
         const isRecent = Date.now() - f.timestamp < 1000 * 60 * 5;
         const bubbleClass = isRecent
           ? "bg-white border border-stone-200 ring-1 ring-stone-100"
@@ -197,6 +197,7 @@ const FragmentView: React.FC<Props> = ({ fragments, subjectId, onModalOpenChange
               className={`${bubbleClass} rounded-2xl rounded-tr-sm px-4 py-3 max-w-[85%] shadow-sm hover:shadow-md transition-shadow border-r-4 border-r-stone-200`
               }
             >
+              <div className="text-[10px] text-stone-400 mb-1">#{idx + 1}</div>
               <p className="text-stone-800 text-sm whitespace-pre-wrap leading-relaxed">{f.content}</p>
               <div className="mt-2 flex items-center justify-end gap-1">
                 {isRecent && (

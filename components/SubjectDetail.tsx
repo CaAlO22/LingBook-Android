@@ -1,10 +1,12 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { motion, AnimatePresence } from 'framer-motion';
+import { motion, AnimatePresence, useDragControls } from 'framer-motion';
 import html2canvas from 'html2canvas';
 import { jsPDF } from 'jspdf';
 import { Sparkles, BookOpen, List, Play, Wand2, Calendar } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import rehypeRaw from 'rehype-raw';
+import rehypeSanitize from 'rehype-sanitize';
 import { Subject } from '../types';
 import Header from './Header';
 import FragmentView from './FragmentView';
@@ -14,6 +16,7 @@ import NoteActions from './NoteActions';
 import { useStore } from '../store/useStore';
 import { LLMService } from '../services/llmService';
 import { saveFileTextViaPlus, saveFileBase64ViaPlus } from '../services/nativeFile';
+import { encodeLing82 } from '../services/codec82';
 
 interface Props {
   subject: Subject;
@@ -61,6 +64,14 @@ const SubjectDetail: React.FC<Props> = ({ subject, onBack, onOpenSettings }) => 
   const [localContent, setLocalContent] = useState(subject.aggregatedNote);
   const [isTocOpen, setIsTocOpen] = useState(false);
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const [copyDialogOpen, setCopyDialogOpen] = useState(false);
+  const [copyDialogText, setCopyDialogText] = useState('');
+  const [exportChoiceOpen, setExportChoiceOpen] = useState(false);
+  const dragStartXRef = useRef<number | null>(null);
+  const dragStartYRef = useRef<number | null>(null);
+  const dragIntentLockedRef = useRef<boolean>(false);
+  const dragStartedRef = useRef<boolean>(false);
+  const dragControls = useDragControls();
 
   const { 
     updateAggregatedNote, 
@@ -78,6 +89,7 @@ const SubjectDetail: React.FC<Props> = ({ subject, onBack, onOpenSettings }) => 
   const noteArticleRef = useRef<HTMLDivElement>(null);
   const editorRef = useRef<HTMLTextAreaElement>(null);
   const [pendingScrollId, setPendingScrollId] = useState<string | null>(null);
+  const [deadline, setDeadline] = useState<string>('');
 
   // Sync local content when subject changes and not editing
   useEffect(() => {
@@ -107,6 +119,26 @@ const SubjectDetail: React.FC<Props> = ({ subject, onBack, onOpenSettings }) => 
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
   };
+  const handleCopyExport = async () => {
+    try {
+      const encoded = await encodeLing82(subject);
+      const text = encoded;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        alert('已复制到剪贴板，同时提供原文以便手动复制');
+      }
+      setCopyDialogText(text);
+      setCopyDialogOpen(true);
+    } catch (e: any) {
+      const msg = (e?.message || String(e));
+      alert('复制失败: ' + msg + '，将提供原文以便手动复制');
+      try {
+        const encoded = await encodeLing82(subject);
+        setCopyDialogText(encoded);
+        setCopyDialogOpen(true);
+      } catch {}
+    }
+  };
 
   const handleSaveNote = () => {
     let caret = 0;
@@ -132,53 +164,72 @@ const SubjectDetail: React.FC<Props> = ({ subject, onBack, onOpenSettings }) => 
   };
 
   const handleExportPDF = () => {
-    if (isEditing) {
-      alert('请先点击“完成”退出编辑再导出 PDF');
-      return;
-    }
-    const el = noteArticleRef.current;
-    if (!el) return;
-    const scale = Math.min(2, Math.max(1.5, window.devicePixelRatio || 1));
-    html2canvas(el, { scale, useCORS: true, backgroundColor: '#ffffff' }).then(async (canvas) => {
-      const imgData = canvas.toDataURL('image/png');
-      const pdf = new jsPDF('p', 'mm', 'a4');
-      const pageWidth = 210;
-      const pageHeight = 297;
-      const imgWidth = pageWidth;
-      const imgHeight = canvas.height * imgWidth / canvas.width;
-      let heightLeft = imgHeight;
-      let position = 0;
-      pdf.addImage(imgData, 'PNG', 0, position, imgWidth, imgHeight);
-      heightLeft -= pageHeight;
-      while (heightLeft > 0) {
-        position = position - pageHeight;
-        pdf.addPage();
+    const run = async () => {
+      if (isEditing) {
+        alert('请先点击“完成”退出编辑再导出 PDF');
+        return;
+      }
+      let el = noteArticleRef.current;
+      if (!el) {
+        setTab('note');
+        await new Promise((r) => setTimeout(r, 120));
+        el = noteArticleRef.current;
+        if (!el) {
+          await new Promise((r) => requestAnimationFrame(() => r(null)));
+          el = noteArticleRef.current;
+        }
+        if (!el) {
+          alert('请切换到“AI笔记”后再导出 PDF');
+          return;
+        }
+      }
+      const scale = Math.min(2, Math.max(1.5, window.devicePixelRatio || 1));
+      try {
+        const canvas = await html2canvas(el, { scale, useCORS: true, backgroundColor: '#ffffff' });
+        const imgData = canvas.toDataURL('image/png');
+        const pdf = new jsPDF('p', 'mm', 'a4');
+        const pageWidth = 210;
+        const pageHeight = 297;
+        const imgWidth = pageWidth;
+        const imgHeight = (canvas.height * imgWidth) / canvas.width;
+        let heightLeft = imgHeight;
+        let position = 0;
         pdf.addImage(imgData, 'PNG', 0, position, imgWidth, imgHeight);
         heightLeft -= pageHeight;
-      }
-      const anyWindow = window as any;
-      if (anyWindow.plus) {
-        const dataUri = pdf.output('datauristring');
-        const b64 = String(dataUri).split(',')[1] || '';
-        try {
-          await saveFileBase64ViaPlus(`${subject.title}.pdf`, b64, 'application/pdf');
-          alert('已保存 PDF');
-        } catch (e: any) {
-          alert('保存失败: ' + (e?.message || String(e)));
+        while (heightLeft > 0) {
+          position = position - pageHeight;
+          pdf.addPage();
+          pdf.addImage(imgData, 'PNG', 0, position, imgWidth, imgHeight);
+          heightLeft -= pageHeight;
         }
-      } else {
-        pdf.save(`${subject.title}.pdf`);
+        const anyWindow = window as any;
+        if (anyWindow.plus) {
+          const dataUri = pdf.output('datauristring');
+          const b64 = String(dataUri).split(',')[1] || '';
+          try {
+            await saveFileBase64ViaPlus(`${subject.title}.pdf`, b64, 'application/pdf');
+            alert('已保存 PDF');
+          } catch (e: any) {
+            alert('保存失败: ' + (e?.message || String(e)));
+          }
+        } else {
+          pdf.save(`${subject.title}.pdf`);
+        }
+      } catch {
+        alert('导出失败');
       }
-    }).catch(() => {
-      alert('导出失败');
-    });
+    };
+    run();
   };
 
   const handleGeneratePlan = async () => {
     setIsProcessing(true, "正在为您生成专属学习计划");
     try {
       let acc = '';
-      const plan = await LLMService.streamGenerateStudyPlan(subject.aggregatedNote, settings, (t) => {
+      const extra = (deadline && deadline.trim())
+        ? `\n\n【用户约束】\n- 完成时长：${deadline.trim()}\n- 请按该时长拆分为每日/每周任务，标注里程碑与检查点；输出用 Markdown 表格或列表呈现。`
+        : '';
+      const plan = await LLMService.streamGenerateStudyPlan(subject.aggregatedNote + extra, settings, (t) => {
         acc += t;
         useStore.getState().setProcessingStream(acc);
       });
@@ -395,7 +446,7 @@ const SubjectDetail: React.FC<Props> = ({ subject, onBack, onOpenSettings }) => 
       <Header 
         title={subject.title}
         onBack={onBack}
-        onExport={handleExport}
+        onExport={() => setExportChoiceOpen(true)}
         onOpenSettings={onOpenSettings}
         searchQuery={searchQuery}
         setSearchQuery={setSearchQuery}
@@ -464,41 +515,85 @@ const SubjectDetail: React.FC<Props> = ({ subject, onBack, onOpenSettings }) => 
               opacity: { duration: 0.2 }
             }}
             className="absolute inset-0 overflow-y-auto no-scrollbar"
-            drag={isModalOpen || (activeTab === 'note' && isEditing) ? false : "x"}
-            dragConstraints={{ left: 0, right: 0 }}
-            dragElastic={1}
-            
-            onDragEnd={(e, { offset }) => {
-              if (activeTab === 'note' && isEditing) return;
-              const dx = offset?.x || 0;
-              const dy = offset?.y || 0;
+            style={{ touchAction: 'pan-y', overscrollBehaviorY: 'contain', WebkitOverflowScrolling: 'touch' }}
+            onPointerDown={(e) => {
+              dragStartXRef.current = e.clientX;
+              dragStartYRef.current = e.clientY;
+              dragIntentLockedRef.current = false;
+              dragStartedRef.current = false;
+            }}
+            onPointerUp={(e) => {
+              if (isModalOpen || (activeTab === 'note' && isEditing)) {
+                dragStartXRef.current = null;
+                dragStartYRef.current = null;
+                dragIntentLockedRef.current = false;
+                dragStartedRef.current = false;
+                return;
+              }
+              const sx = dragStartXRef.current;
+              const sy = dragStartYRef.current;
+              dragStartXRef.current = null;
+              dragStartYRef.current = null;
+              dragIntentLockedRef.current = false;
+              dragStartedRef.current = false;
+              if (sx == null || sy == null) return;
+              const dx = e.clientX - sx;
+              const dy = e.clientY - sy;
               const absDx = Math.abs(dx);
               const absDy = Math.abs(dy);
-              const DIST_THRESHOLD = 320;
-              const RATIO_THRESHOLD = 1.6; // require horizontal dominance
-
+              const screenWidth = window.innerWidth;
+              const DIST_THRESHOLD = Math.max(50, screenWidth * 0.2);
+              const RATIO_THRESHOLD = 2.0;
               if (absDx < DIST_THRESHOLD) return;
               if (absDx < absDy * RATIO_THRESHOLD) return;
-
-              const distance = dx;
               if (activeTab === 'stream') {
-                if (distance > 240) {
-                  onBack();
-                  return;
-                }
-                if (distance < -240) {
-                  paginate(1);
-                  return;
-                }
+                if (dx > DIST_THRESHOLD) { onBack(); return; }
+                if (dx < -DIST_THRESHOLD) { paginate(1); return; }
               } else {
-                if (distance > 240) {
-                  paginate(-1);
-                  return;
-                }
-                if (distance < -240) {
-                  paginate(1);
-                  return;
-                }
+                if (dx > DIST_THRESHOLD) { paginate(-1); return; }
+                if (dx < -DIST_THRESHOLD) { paginate(1); return; }
+              }
+            }}
+            onTouchStart={(e) => {
+              const t = e.touches[0];
+              if (!t) return;
+              dragStartXRef.current = t.clientX;
+              dragStartYRef.current = t.clientY;
+              dragIntentLockedRef.current = false;
+              dragStartedRef.current = false;
+            }}
+            onTouchEnd={(e) => {
+              if (isModalOpen || (activeTab === 'note' && isEditing)) {
+                dragStartXRef.current = null;
+                dragStartYRef.current = null;
+                dragIntentLockedRef.current = false;
+                dragStartedRef.current = false;
+                return;
+              }
+              const t = e.changedTouches[0];
+              if (!t) return;
+              const sx = dragStartXRef.current;
+              const sy = dragStartYRef.current;
+              dragStartXRef.current = null;
+              dragStartYRef.current = null;
+              dragIntentLockedRef.current = false;
+              dragStartedRef.current = false;
+              if (sx == null || sy == null) return;
+              const dx = t.clientX - sx;
+              const dy = t.clientY - sy;
+              const absDx = Math.abs(dx);
+              const absDy = Math.abs(dy);
+              const screenWidth = window.innerWidth;
+              const DIST_THRESHOLD = Math.max(50, screenWidth * 0.2);
+              const RATIO_THRESHOLD = 2.0;
+              if (absDx < DIST_THRESHOLD) return;
+              if (absDx < absDy * RATIO_THRESHOLD) return;
+              if (activeTab === 'stream') {
+                if (dx > DIST_THRESHOLD) { onBack(); return; }
+                if (dx < -DIST_THRESHOLD) { paginate(1); return; }
+              } else {
+                if (dx > DIST_THRESHOLD) { paginate(-1); return; }
+                if (dx < -DIST_THRESHOLD) { paginate(1); return; }
               }
             }}
           >
@@ -548,7 +643,6 @@ const SubjectDetail: React.FC<Props> = ({ subject, onBack, onOpenSettings }) => 
                   <NoteActions 
                     isEditing={isEditing}
                     onPrimaryClick={() => isEditing ? handleSaveNote() : setIsEditing(true)}
-                    onExportPDF={handleExportPDF}
                     canRollback={!!subject.prevAggregatedNote}
                     onRollback={() => rollbackAggregatedNote()}
                   />
@@ -597,6 +691,7 @@ const SubjectDetail: React.FC<Props> = ({ subject, onBack, onOpenSettings }) => 
                     <article ref={noteArticleRef} className="prose prose-stone prose-sm sm:prose-base max-w-none prose-headings:font-serif prose-headings:font-bold prose-p:leading-relaxed prose-li:marker:text-stone-400">
                       <ReactMarkdown
                         remarkPlugins={[remarkGfm]}
+                        rehypePlugins={[rehypeRaw, rehypeSanitize]}
                         components={{
                           h2: ({ children, ...props }) => {
                             const id = generateId(getTextFromChildren(children));
@@ -620,6 +715,16 @@ const SubjectDetail: React.FC<Props> = ({ subject, onBack, onOpenSettings }) => 
               <div className="relative min-h-full pb-48">
                  {/* Plan Toolbar */}
                  <div className="sticky top-0 z-30 bg-paper/95 backdrop-blur-sm border-b border-stone-100 px-4 py-3 flex justify-end items-center shadow-sm">
+                    <div className="flex items-center gap-2 mr-3">
+                      <label className="text-xs text-stone-500">完成时长</label>
+                      <input
+                        type="text"
+                        value={deadline}
+                        onChange={(e) => setDeadline(e.target.value)}
+                        placeholder="例如：30天 或 3个月"
+                        className="px-2 py-1 text-sm bg-white border border-stone-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-stone-300"
+                      />
+                    </div>
                     <button 
                       onClick={handleGeneratePlan}
                       className="flex items-center gap-1.5 px-3 py-1.5 bg-white border border-stone-200 text-stone-600 hover:bg-stone-50 rounded-lg transition-colors flex-shrink-0 shadow-sm"
@@ -638,6 +743,16 @@ const SubjectDetail: React.FC<Props> = ({ subject, onBack, onOpenSettings }) => 
                        <div className="flex flex-col items-center justify-center py-20 text-stone-400">
                           <Calendar size={48} className="mb-4 opacity-20" />
                           <p className="mb-4">暂无学习计划</p>
+                          <div className="flex items-center gap-2 mb-3">
+                            <label className="text-xs text-stone-500">完成时长</label>
+                            <input
+                              type="text"
+                              value={deadline}
+                              onChange={(e) => setDeadline(e.target.value)}
+                              placeholder="例如：30天 或 3个月"
+                              className="px-2 py-1 text-sm bg-white border border-stone-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-stone-300"
+                            />
+                          </div>
                           <button 
                             onClick={handleGeneratePlan}
                             className="text-sm bg-stone-800 text-white px-4 py-2 rounded-lg hover:bg-stone-700 transition-colors"
@@ -647,7 +762,9 @@ const SubjectDetail: React.FC<Props> = ({ subject, onBack, onOpenSettings }) => 
                        </div>
                     ) : (
                       <article className="prose prose-stone prose-sm sm:prose-base max-w-none prose-headings:font-serif prose-headings:font-bold prose-p:leading-relaxed prose-li:marker:text-stone-400">
-                        <ReactMarkdown remarkPlugins={[remarkGfm]}>{displayPlanContent}</ReactMarkdown>
+                        <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeRaw, rehypeSanitize]}>
+                          {displayPlanContent}
+                        </ReactMarkdown>
                       </article>
                     )}
                  </NoteContentBounce>
@@ -664,14 +781,59 @@ const SubjectDetail: React.FC<Props> = ({ subject, onBack, onOpenSettings }) => 
     isOpen={organizePromptOpen}
     title="整理偏好"
     label="可选提示"
-    defaultValue=""
+    defaultValue={typeof window !== 'undefined' ? (localStorage.getItem('lingji:lastOrganizeHint') || '') : ''}
     placeholder="例如：突出时间线；按主题分组；保留关键引文"
     confirmText="开始整理"
     cancelText="取消"
     allowEmpty
-    onConfirm={(val) => handleOrganizeWithHint(val)}
+    onConfirm={(val) => { try { localStorage.setItem('lingji:lastOrganizeHint', val || ''); } catch {} handleOrganizeWithHint(val); }}
     onCancel={() => { setOrganizePromptOpen(false); longPressTriggeredRef.current = false; }}
   />
+  <InputDialog
+    isOpen={copyDialogOpen}
+    title="复制 .ling 原文"
+    label="手动复制内容"
+    defaultValue={copyDialogText}
+    placeholder="可手动复制到其他应用"
+    confirmText="关闭"
+    cancelText="取消"
+    multiline
+    allowEmpty
+    onConfirm={() => { setCopyDialogOpen(false); setCopyDialogText(''); }}
+    onCancel={() => { setCopyDialogOpen(false); setCopyDialogText(''); }}
+  />
+  {exportChoiceOpen && (
+    <div className="fixed inset-0 z-[65] flex items-center justify-center bg-black/30 backdrop-blur-sm p-4">
+      <div className="bg-white rounded-2xl shadow-xl w-full max-w-sm p-6">
+        <div className="flex justify-between items-center mb-4">
+          <h3 className="text-lg font-bold text-gray-800">选择导出方式</h3>
+          <button onClick={() => setExportChoiceOpen(false)} className="p-1 hover:bg-gray-100 rounded-full">
+            <span className="text-gray-500">×</span>
+          </button>
+        </div>
+        <div className="flex flex-col gap-2">
+          <button
+            onClick={async () => { setExportChoiceOpen(false); await handleExport(); }}
+            className="px-3 py-2 bg-stone-800 text-white rounded-lg hover:bg-stone-700"
+          >
+            导出 .ling 文件
+          </button>
+          <button
+            onClick={async () => { setExportChoiceOpen(false); await handleCopyExport(); }}
+            className="px-3 py-2 bg-stone-800 text-white rounded-lg hover:bg-stone-700"
+          >
+            复制 .ling 到剪贴板
+          </button>
+          <button
+            onClick={() => { setExportChoiceOpen(false); handleExportPDF(); }}
+            className="px-3 py-2 bg-stone-800 text-white rounded-lg hover:bg-stone-700"
+          >
+            导出 PDF
+          </button>
+        </div>
+      </div>
+    </div>
+  )}
     </div>
   );
 };
@@ -783,7 +945,7 @@ const NoteContentBounce: React.FC<{ isEditing: boolean; children: React.ReactNod
   return (
     <div
       ref={wrapRef}
-      className="px-6 py-6 max-w-2xl mx-auto min-h-[50vh]"
+      className="px-6 py-6 mx-auto min-h-[50vh] max-w-[92vw] sm:max-w-[88vw] md:max-w-3xl lg:max-w-4xl xl:max-w-5xl"
       style={{ transform: `translateY(${offsetY}px)`, transition: animating ? 'transform 180ms ease-out' : 'none', touchAction: 'pan-y', willChange: 'transform' }}
       onTouchStart={onTouchStart}
       onTouchMove={onTouchMove}
