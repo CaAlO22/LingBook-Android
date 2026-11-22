@@ -8,6 +8,7 @@ import com.lingji.app.data.db.dao.AgentNoticeDao
 import com.lingji.app.data.db.dao.SubjectSummaryDao
 import com.lingji.app.data.db.dao.WorkflowDao
 import com.lingji.app.data.db.dao.WorkflowRunDao
+import com.lingji.app.data.mcp.McpManager
 import com.lingji.app.data.phone.ScreenCaptureManager
 import com.lingji.app.data.remote.IndexService
 import com.lingji.app.data.remote.LLMService
@@ -48,6 +49,7 @@ class ToolRegistry @Inject constructor(
     workflowDao: WorkflowDao,
     workflowRunDao: WorkflowRunDao,
     workflowRunner: Lazy<WorkflowRunner>,
+    private val mcpManager: McpManager,
     @ApplicationContext context: Context
 ) {
     private val tools: Map<String, Tool> = buildList {
@@ -75,9 +77,11 @@ class ToolRegistry @Inject constructor(
      */
     fun toOpenAITools(): JsonArray = JsonArray().apply {
         tools.values.forEach { add(withSubjectTitleAlias(it.toOpenAITool())) }
+        addAll(mcpManager.openAITools())
     }
 
     suspend fun executeTool(name: String, params: JsonObject): String {
+        if (name.startsWith("mcp__")) return mcpManager.execute(name, params)
         val tool = tools[name] ?: return toolError(
             ToolErrorCode.UNKNOWN_TOOL,
             "Unknown tool '$name'",

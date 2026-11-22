@@ -1,0 +1,123 @@
+package com.lingji.app.data.mcp
+
+import com.google.gson.JsonArray
+import com.google.gson.JsonObject
+import com.lingji.app.data.db.dao.McpServerDao
+import com.lingji.app.data.db.entities.McpServerEntity
+import com.lingji.app.domain.tool.ToolErrorCode
+import com.lingji.app.domain.tool.buildJsonObject
+import com.lingji.app.domain.tool.toolError
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.ConcurrentHashMap
+import javax.inject.Inject
+import javax.inject.Singleton
+
+/**
+ * MCP 服务器连接与工具缓存。已连接服务器的工具以 mcp__<服务器>__<工具> 命名
+ * 动态并入 agent 工具集；执行时按命名路由回对应服务器。
+ */
+@Singleton
+class McpManager @Inject constructor(
+    private val serverDao: McpServerDao
+) {
+    data class ServerState(val status: String, val message: String, val toolCount: Int)
+
+    private val clients = ConcurrentHashMap<String, McpClient>()
+    private val toolCache = ConcurrentHashMap<String, List<McpToolDef>>()
+    private val serverNames = ConcurrentHashMap<String, String>()
+    private val connectLock = Mutex()
+
+    private val _states = MutableStateFlow<Map<String, ServerState>>(emptyMap())
+    val states: StateFlow<Map<String, ServerState>> = _states
+
+    private fun setState(serverId: String, state: ServerState) {
+        _states.value = _states.value + (serverId to state)
+    }
+
+    /** 连接并拉取工具列表；失败记录错误状态。 */
+    suspend fun connect(server: McpServerEntity): Boolean = connectLock.withLock {
+        setState(server.id, ServerState("connecting", "", 0))
+        return try {
+            val client = McpClient(server.url, server.token)
+            client.initialize()
+            val tools = client.listTools()
+            clients[server.id] = client
+            toolCache[server.id] = tools
+            serverNames[server.id] = server.name
+            setState(server.id, ServerState("connected", "", tools.size))
+            true
+        } catch (t: Throwable) {
+            clients.remove(server.id)
+            toolCache.remove(server.id)
+            setState(server.id, ServerState("error", t.message ?: "连接失败", 0))
+            false
+        }
+    }
+
+    fun disconnect(serverId: String) {
+        clients.remove(serverId)
+        toolCache.remove(serverId)
+        serverNames.remove(serverId)
+        _states.value = _states.value - serverId
+    }
+
+    /** 应用打开时连接所有启用的服务器。 */
+    suspend fun refreshEnabled() {
+        serverDao.getEnabledOnce().forEach { connect(it) }
+    }
+
+    private fun sanitize(name: String): String =
+        name.map { if (it.isLetterOrDigit() || it == '_' || it == '-') it else '_' }.joinToString("")
+
+    private fun exposedName(serverId: String, toolName: String): String =
+        "mcp__${sanitize(serverNames[serverId] ?: serverId)}__$toolName"
+
+    /** 已连接服务器的工具 schema（OpenAI function-calling 格式）。 */
+    fun openAITools(): JsonArray = JsonArray().apply {
+        toolCache.forEach { (serverId, tools) ->
+            val serverName = serverNames[serverId] ?: serverId
+            tools.forEach { tool ->
+                add(buildJsonObject {
+                    "type" to "function"
+                    "function" to buildJsonObject {
+                        "name" to exposedName(serverId, tool.name)
+                        "description" to "[MCP:$serverName] ${tool.description}"
+                        "parameters" to tool.inputSchema
+                    }
+                })
+            }
+        }
+    }
+
+    fun hasTools(): Boolean = toolCache.isNotEmpty()
+
+    /** 按暴露名路由执行；服务器未连接时返回结构化错误。 */
+    suspend fun execute(exposed: String, params: JsonObject): String {
+        for ((serverId, tools) in toolCache) {
+            val tool = tools.find { exposedName(serverId, it.name) == exposed } ?: continue
+            val client = clients[serverId]
+                ?: return toolError(
+                    ToolErrorCode.MCP_NOT_CONNECTED,
+                    "MCP 服务器已断开",
+                    "suggestion" to "请用户在 设置 → MCP 服务器 中重新连接"
+                )
+            return try {
+                client.callTool(tool.name, params)
+            } catch (t: Throwable) {
+                toolError(
+                    ToolErrorCode.MCP_CALL_FAILED,
+                    "MCP 调用失败：${t.message}",
+                    "suggestion" to "稍后重试；持续失败请用户检查服务器状态"
+                )
+            }
+        }
+        return toolError(
+            ToolErrorCode.MCP_NOT_CONNECTED,
+            "找不到 MCP 工具「$exposed」（服务器可能未连接或已禁用）",
+            "suggestion" to "请用户在 设置 → MCP 服务器 中连接对应服务器后重试"
+        )
+    }
+}

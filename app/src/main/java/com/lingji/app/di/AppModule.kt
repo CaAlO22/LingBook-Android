@@ -50,7 +50,8 @@ object AppModule {
                 LingjiDatabase.MIGRATION_22_23,
                 LingjiDatabase.MIGRATION_23_24,
                 LingjiDatabase.MIGRATION_24_25,
-                LingjiDatabase.MIGRATION_25_26
+                LingjiDatabase.MIGRATION_25_26,
+                LingjiDatabase.MIGRATION_26_27
             )
             .addCallback(
                 object : RoomDatabase.Callback() {
@@ -108,4 +109,7 @@ object AppModule {
 
     @Provides
     fun provideWorkflowRunDao(database: LingjiDatabase) = database.workflowRunDao()
+
+    @Provides
+    fun provideMcpServerDao(database: LingjiDatabase) = database.mcpServerDao()
 }

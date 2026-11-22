@@ -20,12 +20,14 @@ import com.lingji.app.data.db.dao.SyncTombstoneDao
 import com.lingji.app.data.db.dao.TodoItemDao
 import com.lingji.app.data.db.dao.WorkflowDao
 import com.lingji.app.data.db.dao.WorkflowRunDao
+import com.lingji.app.data.db.dao.McpServerDao
 import com.lingji.app.data.db.entities.AgentMemoryEntity
 import com.lingji.app.data.db.entities.AgentNoticeEntity
 import com.lingji.app.data.db.entities.AgentWorkflowEntity
 import com.lingji.app.data.db.entities.WorkflowNodeEntity
 import com.lingji.app.data.db.entities.WorkflowRunEntity
 import com.lingji.app.data.db.entities.WorkflowRunMessageEntity
+import com.lingji.app.data.db.entities.McpServerEntity
 import com.lingji.app.data.db.entities.FragmentEntity
 import com.lingji.app.data.db.entities.FolderEntity
 import com.lingji.app.data.db.entities.HomeConversationEntity
@@ -63,9 +65,10 @@ import org.json.JSONObject
         AgentWorkflowEntity::class,
         WorkflowNodeEntity::class,
         WorkflowRunEntity::class,
-        WorkflowRunMessageEntity::class
+        WorkflowRunMessageEntity::class,
+        McpServerEntity::class
     ],
-    version = 26,
+    version = 27,
     exportSchema = false
 )
 abstract class LingjiDatabase : RoomDatabase() {
@@ -612,6 +615,22 @@ abstract class LingjiDatabase : RoomDatabase() {
                 db.execSQL("ALTER TABLE workflow_runs ADD COLUMN currentNodeName TEXT NOT NULL DEFAULT ''")
             }
         }
+
+        val MIGRATION_26_27 = object : Migration(26, 27) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // 3.0 助理：MCP 服务器配置
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS mcp_servers (" +
+                        "id TEXT NOT NULL PRIMARY KEY, " +
+                        "name TEXT NOT NULL, " +
+                        "url TEXT NOT NULL, " +
+                        "token TEXT NOT NULL, " +
+                        "enabled INTEGER NOT NULL, " +
+                        "createdAt INTEGER NOT NULL, " +
+                        "updatedAt INTEGER NOT NULL)"
+                )
+            }
+        }
     }
     abstract fun subjectDao(): SubjectDao
     abstract fun fragmentDao(): FragmentDao
@@ -628,4 +647,5 @@ abstract class LingjiDatabase : RoomDatabase() {
     abstract fun agentNoticeDao(): AgentNoticeDao
     abstract fun workflowDao(): WorkflowDao
     abstract fun workflowRunDao(): WorkflowRunDao
+    abstract fun mcpServerDao(): McpServerDao
 }

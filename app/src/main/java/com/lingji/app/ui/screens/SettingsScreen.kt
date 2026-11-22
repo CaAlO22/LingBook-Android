@@ -32,6 +32,8 @@ import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -89,7 +91,9 @@ fun SettingsScreen(
     viewModel: SubjectViewModel,
     updateViewModel: UpdateViewModel,
     onBack: () -> Unit,
-    onOpenWorkflows: () -> Unit = {}
+    onOpenWorkflows: () -> Unit = {},
+    onOpenMemories: () -> Unit = {},
+    onOpenMcp: () -> Unit = {}
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val settings = uiState.settings
@@ -493,6 +497,40 @@ fun SettingsScreen(
                     )
                     Text(
                         text = stringResource(R.string.workflow_title),
+                        modifier = Modifier.padding(start = 8.dp)
+                    )
+                }
+                // 3.0 助理：记忆管理入口
+                OutlinedButton(
+                    onClick = onOpenMemories,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Psychology,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = stringResource(R.string.memory_title),
+                        modifier = Modifier.padding(start = 8.dp)
+                    )
+                }
+                // 3.0 助理：MCP 服务器入口
+                OutlinedButton(
+                    onClick = onOpenMcp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Extension,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = stringResource(R.string.mcp_title),
                         modifier = Modifier.padding(start = 8.dp)
                     )
                 }

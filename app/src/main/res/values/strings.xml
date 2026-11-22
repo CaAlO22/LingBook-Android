@@ -530,4 +530,33 @@
     <string name="workflow_send">发送</string>
     <string name="workflow_abort">终止执行</string>
     <string name="workflow_node_progress">节点 %1$d/%2$d：%3$s</string>
+
+    <!-- 3.0 助理：记忆管理 -->
+    <string name="memory_title">记忆管理</string>
+    <string name="memory_empty">还没有记忆。助理会在对话中自动记录稳定信息，也可以点右上角手动添加。</string>
+    <string name="memory_add">新增记忆</string>
+    <string name="memory_edit">编辑记忆</string>
+    <string name="memory_content_hint">记忆内容（第三人称短句，如「用户养了一只叫团子的猫」）</string>
+    <string name="memory_cat_profile">档案</string>
+    <string name="memory_cat_preference">偏好</string>
+    <string name="memory_cat_event">事件</string>
+    <string name="memory_cat_fact">事实</string>
+    <string name="memory_delete_confirm">删除这条记忆？「%1$s」</string>
+
+    <!-- 3.0 助理：MCP 服务器 -->
+    <string name="mcp_title">MCP 服务器</string>
+    <string name="mcp_hint">连接远程 MCP 服务器（Streamable HTTP），其工具会自动并入助理的能力列表。</string>
+    <string name="mcp_empty">还没有配置服务器。点右上角添加名称与 URL。</string>
+    <string name="mcp_add">添加服务器</string>
+    <string name="mcp_edit">编辑服务器</string>
+    <string name="mcp_name_hint">名称（工具前缀，如 weather）</string>
+    <string name="mcp_url_hint">服务器 URL（https://…/mcp）</string>
+    <string name="mcp_token_hint">认证 Token（可选，Bearer）</string>
+    <string name="mcp_connect">连接</string>
+    <string name="mcp_status_disabled">已禁用</string>
+    <string name="mcp_status_idle">未连接</string>
+    <string name="mcp_status_connecting">连接中…</string>
+    <string name="mcp_status_connected">已连接 · %1$d 个工具</string>
+    <string name="mcp_status_error">连接失败：%1$s</string>
+    <string name="mcp_delete_confirm">删除服务器「%1$s」？其工具将不再可用。</string>
 </resources>

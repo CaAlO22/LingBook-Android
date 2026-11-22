@@ -55,6 +55,8 @@ import com.lingji.app.ui.screens.TodoSubjectScreen
 import com.lingji.app.ui.screens.WorkflowEditScreen
 import com.lingji.app.ui.screens.WorkflowListScreen
 import com.lingji.app.ui.screens.WorkflowRunScreen
+import com.lingji.app.ui.screens.MemoryScreen
+import com.lingji.app.ui.screens.McpScreen
 import com.lingji.app.ui.viewmodel.SubjectViewModel
 import kotlin.math.abs
 
@@ -482,8 +484,20 @@ fun LingjiNavigation(updateViewModel: UpdateViewModel) {
                         viewModel = viewModel,
                         updateViewModel = updateViewModel,
                         onBack = { navController.popBackStack() },
-                        onOpenWorkflows = { navController.navigate("workflows") }
+                        onOpenWorkflows = { navController.navigate("workflows") },
+                        onOpenMemories = { navController.navigate("memories") },
+                        onOpenMcp = { navController.navigate("mcp") }
                     )
+                }
+            }
+            composable("memories") {
+                DeviceRoundedPage(deviceCornerRadius) {
+                    MemoryScreen(onBack = { navController.popBackStack() })
+                }
+            }
+            composable("mcp") {
+                DeviceRoundedPage(deviceCornerRadius) {
+                    McpScreen(onBack = { navController.popBackStack() })
                 }
             }
             composable("workflows") {

@@ -17,8 +17,10 @@
 | 手机操控 Tier2 无障碍 | `data/phone/LingjiAccessibilityService.kt`、`domain/tool/phone/ScreenTools.kt` | — |
 | 手机操控 Tier3 截屏视觉 | `data/phone/ScreenCaptureService.kt`、`domain/tool/phone/ScreenshotTool.kt`、`data/remote/ScreenshotInjection.kt` | — |
 | 工作流（Markdown 节点图） | `domain/workflow/WorkflowRunner.kt`、`NodeControlTools.kt`、`WorkflowMarkdown.kt`、`domain/tool/workflow/WorkflowTools.kt`、`ui/screens/WorkflowScreens.kt` | `agent_workflows`、`workflow_nodes`、`workflow_runs`、`workflow_run_messages` |
+| 记忆管理页 | `ui/screens/MemoryScreen.kt`、`ui/viewmodel/MemoryViewModel.kt` | `agent_memories` |
+| MCP 接入（Streamable HTTP） | `data/mcp/McpClient.kt`、`McpManager.kt`、`ui/screens/McpScreen.kt` | `mcp_servers` |
 
-数据库当前版本 **26**（迁移链 23→24 记忆/通知，24→25 工作流，25→26 节点改 Markdown 文档）。
+数据库当前版本 **27**（迁移链 23→24 记忆/通知，24→25 工作流，25→26 节点 Markdown，26→27 MCP 配置）。
 
 ## 1. 环境准备
 
@@ -64,7 +66,7 @@ provider 取值见 `domain/model/Models.kt` 的 APIProvider 枚举。视觉测�
 ### 迁移验证
 
 ```sql
-PRAGMA user_version;  -- 期望 26
+PRAGMA user_version;  -- 期望 27
 SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'agent_%' OR name LIKE 'workflow_%';
 ```
 
@@ -79,6 +81,8 @@ SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'agent_%' OR nam
 5. 边界：profile 上限 20 条，超出时 remember 返回 INVALID_PARAMETER 并建议合并；
    重复 content 返回「已经记过」而非新行。
 6. 单笔记内对话同样可用记忆工具（SINGLE_NOTE_TOOLS 已包含）。
+7. **管理页**：设置 → 记忆管理 → 按类别分组（档案/偏好/事件/事实）；
+   手动新增（选类别+内容）、编辑、删除均即时落库；档案满 20 条时新增被拦截并提示。
 
 ## 3. 定时通知 notice
 
@@ -225,7 +229,30 @@ INSERT INTO workflow_nodes VALUES ('n2', 'wf-test', 1, '询问用户',
 - 运行状态机：running→(paused⇄running)→done/aborted/failed；currentNodeName 落库。
 - 截图经 ScreenshotInjection 注入节点上下文（每运行独立图片编号）。
 
-## 6. 已知边界（非缺陷）
+## 6. MCP 服务器
+
+传输为 Streamable HTTP（stdio 需本地进程，Android 不适用）。客户端见 `data/mcp/McpClient.kt`：
+JSON-RPC 2.0 POST，Accept 双声明，响应兼容普通 JSON 与 SSE 流，`Mcp-Session-Id` 头自动捕获回传。
+
+### 配置与连接
+
+1. 设置 → MCP 服务器 → 添加：名称（工具前缀）、URL（https://…/mcp）、可选 Token（Bearer）。
+2. 保存即尝试连接：initialize（protocolVersion 2025-03-26）→ notifications/initialized → tools/list（翻页上限 5 页）。
+3. 状态显示：已连接·N 个工具 / 连接失败·原因 / 未连接 / 已禁用；启用开关切换即连接/断开。
+4. 应用启动时 MainActivity 自动连接所有启用服务器（`McpManager.refreshEnabled`）。
+5. 无真实服务器时可用 python 起一个最小 Streamable HTTP mock（响应 initialize/tools/list/tools/call 三个方法）验证握手与工具并入。
+
+### 工具并入与调用
+
+1. 已连接服务器的工具以 `mcp__<服务器名>__<工具名>` 命名动态并入 `ToolRegistry.toOpenAITools()`，
+   description 带 `[MCP:服务器名]` 前缀；首页助理与子代理可见，单笔记作用域不含。
+2. 对话触发 MCP 工具 → `executeTool` 按前缀路由 `McpManager.execute` → tools/call。
+3. 结果扁平化为文本（text 拼接；image 占位；structuredContent 附 JSON）；
+   服务器 isError 或 JSON-RPC error → "Error:" 前缀，agent 如实告知。
+4. 断开/禁用后调用 → MCP_NOT_CONNECTED 结构化错误，引导用户去设置重连。
+5. 编辑服务器 URL/Token 后旧连接断开并重连；删除即断开并移除工具。
+
+## 7. 已知边界（非缺陷）
 
 - 国产 ROM 可能杀无障碍/闹钟/FGS：需自启动 + 电池无限制白名单（首次 self 通知有引导弹窗）。
 - FLAG_SECURE 界面（银行类）读不到也截不了。
@@ -233,8 +260,10 @@ INSERT INTO workflow_nodes VALUES ('n2', 'wf-test', 1, '询问用户',
 - notice 第一版不支持重复；工作流节点 pause 后恢复会重建节点上下文（携带用户回答），不保留暂停前的节点内历史。
 - 截屏授权一次对应一个捕获会话；从通知栏停止后需重新授权。
 - 工作流执行页留言图片用 Coil 渲染 data URI；首页聊天气泡目前仍不渲染用户发图（显示「[附N张图片]」占位），属遗留项。
+- MCP 仅支持 Streamable HTTP 传输；不支持 stdio/WebSocket；MCP 返回的图片暂以占位文本表示；
+  服务器需自行处理 CORS 不适用（原生 OkHttp 直连），但 HTTPS 证书需有效。
 
-## 7. 测试后清理
+## 8. 测试后清理
 
 ```sql
 DELETE FROM agent_memories; DELETE FROM agent_notices;
@@ -242,6 +271,7 @@ DELETE FROM workflow_run_messages; DELETE FROM workflow_runs;
 DELETE FROM workflow_nodes; DELETE FROM agent_workflows;
 DELETE FROM home_conversations WHERE id = 'agent-notice-inbox';
 DELETE FROM model_configs WHERE id = 'test-model';
+DELETE FROM mcp_servers;
 UPDATE settings SET primaryModelId = '' WHERE id = 'singleton';
 ```
 

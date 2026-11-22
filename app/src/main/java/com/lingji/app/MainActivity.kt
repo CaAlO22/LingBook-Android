@@ -25,6 +25,7 @@ import com.lingji.app.ui.components.ObserveImeHeight
 import com.lingji.app.ui.viewmodel.NoticePermissionViewModel
 import com.lingji.app.ui.viewmodel.UpdateViewModel
 import com.lingji.app.data.phone.ScreenCaptureManager
+import com.lingji.app.data.mcp.McpManager
 import dagger.hilt.android.AndroidEntryPoint
 import javax.inject.Inject
 
@@ -32,6 +33,7 @@ import javax.inject.Inject
 class MainActivity : ComponentActivity() {
 
     @Inject lateinit var screenCaptureManager: ScreenCaptureManager
+    @Inject lateinit var mcpManager: McpManager
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -63,6 +65,9 @@ class MainActivity : ComponentActivity() {
                     val showNoticeGuidance by noticePermissionViewModel.showGuidance.collectAsState()
                     androidx.compose.runtime.LaunchedEffect(Unit) {
                         noticePermissionViewModel.onAppOpened()
+                    }
+                    androidx.compose.runtime.LaunchedEffect(Unit) {
+                        mcpManager.refreshEnabled()
                     }
                     if (showNoticeGuidance) {
                         AlertDialog(
