@@ -3,24 +3,36 @@ package com.lingji.app
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.hilt.navigation.compose.hiltViewModel
 import com.lingji.app.ui.components.UpdateDialog
 import com.lingji.app.ui.navigation.LingjiNavigation
 import com.lingji.app.ui.theme.LingjiTheme
 import com.lingji.app.ui.components.ObserveImeHeight
+import com.lingji.app.ui.viewmodel.NoticePermissionViewModel
 import com.lingji.app.ui.viewmodel.UpdateViewModel
+import com.lingji.app.data.phone.ScreenCaptureManager
 import dagger.hilt.android.AndroidEntryPoint
+import javax.inject.Inject
 
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
+
+    @Inject lateinit var screenCaptureManager: ScreenCaptureManager
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // 信息岛：底部导航栏使用完全透明样式，让手势小白条悬浮在页面内容之上。
@@ -45,6 +57,65 @@ class MainActivity : ComponentActivity() {
                     // Check for update on first composition
                     androidx.compose.runtime.LaunchedEffect(Unit) {
                         updateViewModel.checkForUpdate()
+                    }
+
+                    val noticePermissionViewModel: NoticePermissionViewModel = hiltViewModel()
+                    val showNoticeGuidance by noticePermissionViewModel.showGuidance.collectAsState()
+                    androidx.compose.runtime.LaunchedEffect(Unit) {
+                        noticePermissionViewModel.onAppOpened()
+                    }
+                    if (showNoticeGuidance) {
+                        AlertDialog(
+                            onDismissRequest = { noticePermissionViewModel.dismissGuidance() },
+                            title = { Text(stringResource(R.string.notice_permission_title)) },
+                            text = { Text(stringResource(R.string.notice_permission_text)) },
+                            confirmButton = {
+                                TextButton(onClick = {
+                                    runCatching {
+                                        startActivity(noticePermissionViewModel.guidanceIntent())
+                                    }
+                                    noticePermissionViewModel.dismissGuidance()
+                                }) {
+                                    Text(stringResource(R.string.notice_permission_go))
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { noticePermissionViewModel.dismissGuidance() }) {
+                                    Text(stringResource(R.string.notice_permission_later))
+                                }
+                            }
+                        )
+                    }
+
+                    val capturePending by screenCaptureManager.requestPending.collectAsState()
+                    val captureLauncher = rememberLauncherForActivityResult(
+                        ActivityResultContracts.StartActivityForResult()
+                    ) { result ->
+                        val data = result.data
+                        if (result.resultCode == android.app.Activity.RESULT_OK && data != null) {
+                            screenCaptureManager.startCapture(result.resultCode, data)
+                        } else {
+                            screenCaptureManager.dismissRequest()
+                        }
+                    }
+                    if (capturePending) {
+                        AlertDialog(
+                            onDismissRequest = { screenCaptureManager.dismissRequest() },
+                            title = { Text(stringResource(R.string.screen_capture_dialog_title)) },
+                            text = { Text(stringResource(R.string.screen_capture_dialog_text)) },
+                            confirmButton = {
+                                TextButton(onClick = {
+                                    captureLauncher.launch(screenCaptureManager.consentIntent())
+                                }) {
+                                    Text(stringResource(R.string.screen_capture_start))
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { screenCaptureManager.dismissRequest() }) {
+                                    Text(stringResource(android.R.string.cancel))
+                                }
+                            }
+                        )
                     }
 
                     LingjiNavigation(updateViewModel = updateViewModel)

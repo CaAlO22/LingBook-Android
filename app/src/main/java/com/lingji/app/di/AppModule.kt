@@ -47,7 +47,10 @@ object AppModule {
                 LingjiDatabase.MIGRATION_19_20,
                 LingjiDatabase.MIGRATION_20_21,
                 LingjiDatabase.MIGRATION_21_22,
-                LingjiDatabase.MIGRATION_22_23
+                LingjiDatabase.MIGRATION_22_23,
+                LingjiDatabase.MIGRATION_23_24,
+                LingjiDatabase.MIGRATION_24_25,
+                LingjiDatabase.MIGRATION_25_26
             )
             .addCallback(
                 object : RoomDatabase.Callback() {
@@ -93,4 +96,16 @@ object AppModule {
 
     @Provides
     fun provideModelConfigDao(database: LingjiDatabase) = database.modelConfigDao()
+
+    @Provides
+    fun provideAgentMemoryDao(database: LingjiDatabase) = database.agentMemoryDao()
+
+    @Provides
+    fun provideAgentNoticeDao(database: LingjiDatabase) = database.agentNoticeDao()
+
+    @Provides
+    fun provideWorkflowDao(database: LingjiDatabase) = database.workflowDao()
+
+    @Provides
+    fun provideWorkflowRunDao(database: LingjiDatabase) = database.workflowRunDao()
 }

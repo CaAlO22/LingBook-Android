@@ -52,6 +52,9 @@ import com.lingji.app.ui.screens.NotebookSubjectScreen
 import com.lingji.app.ui.screens.SettingsScreen
 import com.lingji.app.ui.screens.SubjectGalleryScreen
 import com.lingji.app.ui.screens.TodoSubjectScreen
+import com.lingji.app.ui.screens.WorkflowEditScreen
+import com.lingji.app.ui.screens.WorkflowListScreen
+import com.lingji.app.ui.screens.WorkflowRunScreen
 import com.lingji.app.ui.viewmodel.SubjectViewModel
 import kotlin.math.abs
 
@@ -478,6 +481,40 @@ fun LingjiNavigation(updateViewModel: UpdateViewModel) {
                     SettingsScreen(
                         viewModel = viewModel,
                         updateViewModel = updateViewModel,
+                        onBack = { navController.popBackStack() },
+                        onOpenWorkflows = { navController.navigate("workflows") }
+                    )
+                }
+            }
+            composable("workflows") {
+                DeviceRoundedPage(deviceCornerRadius) {
+                    WorkflowListScreen(
+                        onBack = { navController.popBackStack() },
+                        onEdit = { id -> navController.navigate("workflow_edit/${id ?: "-"}") },
+                        onOpenRun = { runId -> navController.navigate("workflow_run/$runId") }
+                    )
+                }
+            }
+            composable(
+                "workflow_edit/{id}",
+                arguments = listOf(navArgument("id") { type = NavType.StringType })
+            ) { backStackEntry ->
+                val id = backStackEntry.arguments?.getString("id")?.takeIf { it != "-" }
+                DeviceRoundedPage(deviceCornerRadius) {
+                    WorkflowEditScreen(
+                        workflowId = id,
+                        onBack = { navController.popBackStack() }
+                    )
+                }
+            }
+            composable(
+                "workflow_run/{runId}",
+                arguments = listOf(navArgument("runId") { type = NavType.StringType })
+            ) { backStackEntry ->
+                val runId = backStackEntry.arguments?.getString("runId") ?: return@composable
+                DeviceRoundedPage(deviceCornerRadius) {
+                    WorkflowRunScreen(
+                        runId = runId,
                         onBack = { navController.popBackStack() }
                     )
                 }

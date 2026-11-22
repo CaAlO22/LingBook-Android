@@ -474,4 +474,60 @@
     <string name="sync_device_id_invalid">格式不正确：需 4–64 个字母、数字、短横线或下划线</string>
     <string name="sync_device_id_changed">设备 ID 已更新，正在重新拉取数据</string>
     <string name="sync_device_id_unchanged">与当前 ID 相同，未做修改</string>
+
+    <!-- 3.0 助理：定时通知 -->
+    <string name="notice_channel_name">灵记助理提醒</string>
+    <string name="notice_channel_desc">助理设定的定时通知</string>
+    <string name="notice_exec_channel_name">助理定时任务</string>
+    <string name="notice_exec_channel_desc">助理在后台执行到期任务时的临时通知</string>
+    <string name="notice_exec_running">灵记正在处理定时任务…</string>
+    <string name="notice_user_title">灵记助理提醒</string>
+    <string name="notice_self_done_title">灵记助理完成了定时任务</string>
+    <string name="notice_self_failed_title">定时任务未能执行</string>
+    <string name="notice_inbox_title">助理动态</string>
+    <string name="notice_permission_title">让灵记按时替你办事</string>
+    <string name="notice_permission_text">定时自我提醒需要灵记在后台被系统唤醒。请允许灵记「自启动」，并将电池策略设为「无限制」，否则提醒可能延迟到你下次打开应用时才执行。</string>
+    <string name="notice_permission_go">去设置</string>
+    <string name="notice_permission_later">知道了</string>
+
+    <!-- 3.0 助理：手机操控 -->
+    <string name="accessibility_service_desc">让灵记助理读取屏幕内容并代为点击、输入，用于替你操控手机。仅在你对助理下达操控指令时使用。</string>
+    <string name="screen_capture_channel_name">屏幕捕获</string>
+    <string name="screen_capture_channel_desc">助理截屏查看屏幕时的常驻通知</string>
+    <string name="screen_capture_running">灵记屏幕捕获已开启</string>
+    <string name="screen_capture_stop">停止</string>
+    <string name="screen_capture_dialog_title">允许灵记查看屏幕</string>
+    <string name="screen_capture_dialog_text">助理需要截取屏幕才能看懂控件树无法描述的界面（如游戏、画布）。截图会发送给当前 AI 模型，请仅在信任的对话中使用。开始后可随时从通知栏停止。</string>
+    <string name="screen_capture_start">开始捕获</string>
+
+    <!-- 3.0 助理：工作流 -->
+    <string name="workflow_title">工作流</string>
+    <string name="workflow_empty">还没有工作流。让助理帮你完成一次多步手机操作后保存为工作流，或点右上角新建。</string>
+    <string name="workflow_new">新建工作流</string>
+    <string name="workflow_run">运行</string>
+    <string name="workflow_edit">编辑</string>
+    <string name="workflow_delete">删除</string>
+    <string name="workflow_delete_confirm">删除工作流「%1$s」及其全部节点？</string>
+    <string name="workflow_active_runs">进行中的运行</string>
+    <string name="workflow_view">查看</string>
+    <string name="workflow_name_hint">名称（如「XX应用签到」）</string>
+    <string name="workflow_desc_hint">一句话说明何时使用</string>
+    <string name="workflow_nodes">节点</string>
+    <string name="workflow_add_node">添加节点</string>
+    <string name="workflow_node_edit_title">编辑节点</string>
+    <string name="workflow_node_name_hint">节点名称（跳转靠它引用，必填）</string>
+    <string name="workflow_node_markdown_hint">节点 Markdown</string>
+    <string name="workflow_insert_template">插入模板</string>
+    <string name="workflow_markdown_help">四个强制字段：#描述 / #代理者（手机操作）/ #操作与结束条件 / #下个节点名称（多个用英文分号隔开；「结束」表示完成；目标必须是已有节点名）。图示用「添加图示」插入。</string>
+    <string name="workflow_add_image">添加图示</string>
+    <string name="workflow_save">保存</string>
+    <string name="workflow_status_running">执行中</string>
+    <string name="workflow_status_paused">等待回答</string>
+    <string name="workflow_status_done">已完成</string>
+    <string name="workflow_status_aborted">已终止</string>
+    <string name="workflow_status_failed">失败</string>
+    <string name="workflow_answer_hint">输入回答…</string>
+    <string name="workflow_send">发送</string>
+    <string name="workflow_abort">终止执行</string>
+    <string name="workflow_node_progress">节点 %1$d/%2$d：%3$s</string>
 </resources>

@@ -5,6 +5,8 @@ import androidx.room.Database
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import com.lingji.app.data.db.dao.AgentMemoryDao
+import com.lingji.app.data.db.dao.AgentNoticeDao
 import com.lingji.app.data.db.dao.FragmentDao
 import com.lingji.app.data.db.dao.FolderDao
 import com.lingji.app.data.db.dao.HomeChatDao
@@ -16,6 +18,14 @@ import com.lingji.app.data.db.dao.SubjectDao
 import com.lingji.app.data.db.dao.SubjectSummaryDao
 import com.lingji.app.data.db.dao.SyncTombstoneDao
 import com.lingji.app.data.db.dao.TodoItemDao
+import com.lingji.app.data.db.dao.WorkflowDao
+import com.lingji.app.data.db.dao.WorkflowRunDao
+import com.lingji.app.data.db.entities.AgentMemoryEntity
+import com.lingji.app.data.db.entities.AgentNoticeEntity
+import com.lingji.app.data.db.entities.AgentWorkflowEntity
+import com.lingji.app.data.db.entities.WorkflowNodeEntity
+import com.lingji.app.data.db.entities.WorkflowRunEntity
+import com.lingji.app.data.db.entities.WorkflowRunMessageEntity
 import com.lingji.app.data.db.entities.FragmentEntity
 import com.lingji.app.data.db.entities.FolderEntity
 import com.lingji.app.data.db.entities.HomeConversationEntity
@@ -47,9 +57,15 @@ import org.json.JSONObject
         NoteRevisionEntity::class,
         SyncTombstoneEntity::class,
         TodoItemEntity::class,
-        ModelConfigEntity::class
+        ModelConfigEntity::class,
+        AgentMemoryEntity::class,
+        AgentNoticeEntity::class,
+        AgentWorkflowEntity::class,
+        WorkflowNodeEntity::class,
+        WorkflowRunEntity::class,
+        WorkflowRunMessageEntity::class
     ],
-    version = 23,
+    version = 26,
     exportSchema = false
 )
 abstract class LingjiDatabase : RoomDatabase() {
@@ -459,6 +475,143 @@ abstract class LingjiDatabase : RoomDatabase() {
                 db.execSQL("ALTER TABLE subjects ADD COLUMN todoReminderAt INTEGER NOT NULL DEFAULT 0")
             }
         }
+
+        val MIGRATION_23_24 = object : Migration(23, 24) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // 3.0 助理：长期记忆与定时通知
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS agent_memories (" +
+                        "id TEXT NOT NULL PRIMARY KEY, " +
+                        "content TEXT NOT NULL, " +
+                        "category TEXT NOT NULL, " +
+                        "createdAt INTEGER NOT NULL, " +
+                        "updatedAt INTEGER NOT NULL)"
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS agent_notices (" +
+                        "id TEXT NOT NULL PRIMARY KEY, " +
+                        "target TEXT NOT NULL, " +
+                        "content TEXT NOT NULL, " +
+                        "triggerAt INTEGER NOT NULL, " +
+                        "status TEXT NOT NULL, " +
+                        "result TEXT, " +
+                        "createdAt INTEGER NOT NULL, " +
+                        "updatedAt INTEGER NOT NULL)"
+                )
+            }
+        }
+
+        val MIGRATION_24_25 = object : Migration(24, 25) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // 3.0 助理：手机操控工作流（经验沉淀 + 节点状态机执行）
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS agent_workflows (" +
+                        "id TEXT NOT NULL PRIMARY KEY, " +
+                        "name TEXT NOT NULL, " +
+                        "description TEXT NOT NULL, " +
+                        "createdAt INTEGER NOT NULL, " +
+                        "updatedAt INTEGER NOT NULL)"
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS workflow_nodes (" +
+                        "id TEXT NOT NULL PRIMARY KEY, " +
+                        "workflowId TEXT NOT NULL, " +
+                        "orderIndex INTEGER NOT NULL, " +
+                        "title TEXT NOT NULL, " +
+                        "instructions TEXT NOT NULL, " +
+                        "imagesJson TEXT NOT NULL, " +
+                        "exitCondition TEXT NOT NULL, " +
+                        "toolAllowlistJson TEXT NOT NULL, " +
+                        "createdAt INTEGER NOT NULL, " +
+                        "updatedAt INTEGER NOT NULL)"
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_workflow_nodes_workflowId ON workflow_nodes(workflowId)")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS workflow_runs (" +
+                        "id TEXT NOT NULL PRIMARY KEY, " +
+                        "workflowId TEXT NOT NULL, " +
+                        "currentNodeIndex INTEGER NOT NULL, " +
+                        "status TEXT NOT NULL, " +
+                        "handoff TEXT NOT NULL, " +
+                        "pendingQuestion TEXT, " +
+                        "pendingImage TEXT, " +
+                        "createdAt INTEGER NOT NULL, " +
+                        "updatedAt INTEGER NOT NULL)"
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS workflow_run_messages (" +
+                        "id TEXT NOT NULL PRIMARY KEY, " +
+                        "runId TEXT NOT NULL, " +
+                        "nodeIndex INTEGER NOT NULL, " +
+                        "role TEXT NOT NULL, " +
+                        "content TEXT NOT NULL, " +
+                        "imageUri TEXT, " +
+                        "timestamp INTEGER NOT NULL)"
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_workflow_run_messages_runId ON workflow_run_messages(runId)")
+            }
+        }
+
+        val MIGRATION_25_26 = object : Migration(25, 26) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // 节点改为 Markdown 文档（四强制字段 + 命名跳转）；旧结构化节点合成 Markdown 保留
+                db.execSQL("ALTER TABLE workflow_nodes RENAME TO workflow_nodes_old")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS workflow_nodes (" +
+                        "id TEXT NOT NULL PRIMARY KEY, " +
+                        "workflowId TEXT NOT NULL, " +
+                        "orderIndex INTEGER NOT NULL, " +
+                        "name TEXT NOT NULL, " +
+                        "markdown TEXT NOT NULL, " +
+                        "createdAt INTEGER NOT NULL, " +
+                        "updatedAt INTEGER NOT NULL)"
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_workflow_nodes_workflowId ON workflow_nodes(workflowId)")
+                val rows = mutableListOf<Array<Any?>>()
+                db.query("SELECT * FROM workflow_nodes_old ORDER BY workflowId, orderIndex").use { cursor ->
+                    while (cursor.moveToNext()) {
+                        rows.add(
+                            arrayOf(
+                                cursor.getString(0), cursor.getString(1), cursor.getInt(2),
+                                cursor.getString(3), cursor.getString(4), cursor.getString(5),
+                                cursor.getString(6), cursor.getLong(8), cursor.getLong(9)
+                            )
+                        )
+                    }
+                }
+                rows.forEachIndexed { i, row ->
+                    val workflowId = row[1] as String
+                    val title = row[3] as String
+                    val instructions = row[4] as String
+                    val imagesJson = row[5] as String
+                    val exitCondition = row[6] as String
+                    val next = rows.getOrNull(i + 1)
+                        ?.takeIf { it[1] == workflowId }
+                        ?.let { it[3] as String }
+                        ?: "结束"
+                    val markdown = buildString {
+                        append("#描述\n").append(title).append('\n')
+                        append("#代理者\n手机操作\n")
+                        append("#操作与结束条件\n").append(instructions).append('\n')
+                        if (exitCondition.isNotBlank()) append("完成判据：").append(exitCondition).append('\n')
+                        append("#下个节点名称\n").append(next)
+                        runCatching {
+                            org.json.JSONArray(imagesJson).let { arr ->
+                                for (j in 0 until arr.length()) {
+                                    append("\n![图示](").append(arr.getString(j)).append(')')
+                                }
+                            }
+                        }
+                    }
+                    db.execSQL(
+                        "INSERT INTO workflow_nodes (id, workflowId, orderIndex, name, markdown, createdAt, updatedAt) VALUES (?,?,?,?,?,?,?)",
+                        arrayOf(row[0], workflowId, row[2], title, markdown, row[7], row[8])
+                    )
+                }
+                db.execSQL("DROP TABLE workflow_nodes_old")
+                db.execSQL("ALTER TABLE workflow_runs ADD COLUMN currentNodeName TEXT NOT NULL DEFAULT ''")
+            }
+        }
     }
     abstract fun subjectDao(): SubjectDao
     abstract fun fragmentDao(): FragmentDao
@@ -471,4 +624,8 @@ abstract class LingjiDatabase : RoomDatabase() {
     abstract fun syncTombstoneDao(): SyncTombstoneDao
     abstract fun todoItemDao(): TodoItemDao
     abstract fun modelConfigDao(): ModelConfigDao
+    abstract fun agentMemoryDao(): AgentMemoryDao
+    abstract fun agentNoticeDao(): AgentNoticeDao
+    abstract fun workflowDao(): WorkflowDao
+    abstract fun workflowRunDao(): WorkflowRunDao
 }

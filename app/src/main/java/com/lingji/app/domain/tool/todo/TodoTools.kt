@@ -299,7 +299,7 @@ object TodoTools {
         override val name = "update_todo"
         override val description = "修改待办笔记中某条待办项的正文、完成状态或提醒。用 todo_id / todo_index / todo_text 三选一定位。" +
             "提醒：重复列表传 reminder_time（HH:mm）；一次性列表传 reminder_date + reminder_time；clear_reminder=true 清除提醒。" +
-            "待办列表的重复规则在创建时确定，不能用本工具修改。仅 TODO 类型笔记可用。"
+            "待办列表的重复规则在创建时确定、之后不可修改；用户要求改重复规则时，如实说明并建议新建对应重复档位的列表。仅 TODO 类型笔记可用。"
         override val parameters = buildJsonObject {
             "type" to "object"
             "properties" to buildJsonObject {

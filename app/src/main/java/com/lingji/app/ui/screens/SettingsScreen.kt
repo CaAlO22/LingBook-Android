@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -87,7 +88,8 @@ import kotlin.math.roundToInt
 fun SettingsScreen(
     viewModel: SubjectViewModel,
     updateViewModel: UpdateViewModel,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    onOpenWorkflows: () -> Unit = {}
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val settings = uiState.settings
@@ -474,6 +476,23 @@ fun SettingsScreen(
                     )
                     Text(
                         text = stringResource(R.string.changelog_button),
+                        modifier = Modifier.padding(start = 8.dp)
+                    )
+                }
+                // 3.0 助理：手机操控工作流管理入口
+                OutlinedButton(
+                    onClick = onOpenWorkflows,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.PlayArrow,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = stringResource(R.string.workflow_title),
                         modifier = Modifier.padding(start = 8.dp)
                     )
                 }

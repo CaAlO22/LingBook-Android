@@ -19,12 +19,14 @@ import javax.inject.Inject
 class ReminderRestoreReceiver : BroadcastReceiver() {
 
     @Inject lateinit var scheduler: TodoReminderScheduler
+    @Inject lateinit var noticeScheduler: NoticeScheduler
 
     override fun onReceive(context: Context, intent: Intent) {
         val pendingResult = goAsync()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
                 scheduler.refreshAll()
+                noticeScheduler.restoreAll()
             } catch (t: Throwable) {
                 Log.w("TodoReminder", "restore reminders failed", t)
             } finally {

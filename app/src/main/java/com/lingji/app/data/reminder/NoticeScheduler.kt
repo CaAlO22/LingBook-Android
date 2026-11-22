@@ -1,0 +1,176 @@
+package com.lingji.app.data.reminder
+
+import android.Manifest
+import android.app.AlarmManager
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+import com.lingji.app.MainActivity
+import com.lingji.app.R
+import com.lingji.app.data.db.dao.AgentNoticeDao
+import com.lingji.app.data.db.entities.AgentNoticeEntity
+import dagger.hilt.android.qualifiers.ApplicationContext
+import javax.inject.Inject
+import javax.inject.Singleton
+
+/**
+ * 助理定时通知调度，复用待办提醒的 AlarmManager 链路。
+ *
+ * target=user：到点发系统通知，进程无需常驻。
+ * target=self：到点尝试拉起 [NoticeExecutionService] 执行 agent loop；
+ * 系统拒绝后台启动时保持 pending，由 [deliverDueSelfNotices] 在下次打开应用时补执行。
+ */
+@Singleton
+class NoticeScheduler @Inject constructor(
+    @ApplicationContext private val context: Context,
+    private val noticeDao: AgentNoticeDao
+) {
+
+    companion object {
+        const val EXTRA_ID = "notice_id"
+        private const val CHANNEL_ID = "agent_notices"
+        private const val TAG = "AgentNotice"
+    }
+
+    fun schedule(notice: AgentNoticeEntity) {
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+        val pendingIntent = pendingIntent(notice.id, PendingIntent.FLAG_UPDATE_CURRENT)
+        try {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || alarmManager.canScheduleExactAlarms()) {
+                alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, notice.triggerAt, pendingIntent)
+            } else {
+                alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, notice.triggerAt, pendingIntent)
+            }
+        } catch (e: SecurityException) {
+            Log.w(TAG, "exact alarm denied, fallback to inexact", e)
+            alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, notice.triggerAt, pendingIntent)
+        }
+    }
+
+    fun cancel(id: String) {
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+        val pendingIntent = pendingIntent(id, PendingIntent.FLAG_UPDATE_CURRENT)
+        alarmManager.cancel(pendingIntent)
+        pendingIntent.cancel()
+    }
+
+    /** 开机、应用更新或时区变化后重排；已过期的 user 通知立即补发。 */
+    suspend fun restoreAll() {
+        val now = System.currentTimeMillis()
+        noticeDao.getPendingOnce().forEach { notice ->
+            when {
+                notice.triggerAt > now -> schedule(notice)
+                notice.target == "user" -> {
+                    noticeDao.updateStatus(notice.id, "done", null, now)
+                    notifyUser(notice)
+                }
+                // 过期的 self 通知留给应用打开时的 deliverDueSelfNotices
+            }
+        }
+    }
+
+    /** 闹钟触发入口。 */
+    suspend fun handleAlarm(id: String) {
+        val notice = noticeDao.getByIdOnce(id) ?: return
+        if (notice.status != "pending") return
+        val now = System.currentTimeMillis()
+        if (notice.target == "user") {
+            noticeDao.updateStatus(id, "done", null, now)
+            notifyUser(notice)
+        } else {
+            startExecution(notice)
+        }
+    }
+
+    /** 应用回到前台时补执行到期未跑的 self 通知（保底轨）。 */
+    suspend fun deliverDueSelfNotices() {
+        noticeDao.getDueSelfOnce(System.currentTimeMillis()).forEach { startExecution(it) }
+    }
+
+    private suspend fun startExecution(notice: AgentNoticeEntity) {
+        val now = System.currentTimeMillis()
+        noticeDao.updateStatus(notice.id, "running", null, now)
+        try {
+            NoticeExecutionService.start(context, notice.id)
+        } catch (t: Throwable) {
+            // 后台启动被系统拒绝（Doze / ROM 限制）：回退 pending，等下次打开应用补执行
+            Log.w(TAG, "background execution blocked, defer to next app open", t)
+            noticeDao.updateStatus(notice.id, "pending", null, System.currentTimeMillis())
+        }
+    }
+
+    fun notifyUser(notice: AgentNoticeEntity) {
+        notify(
+            notificationId = ("notice:${notice.id}").hashCode(),
+            title = context.getString(R.string.notice_user_title),
+            text = notice.content
+        )
+    }
+
+    fun notifyResult(title: String, text: String) {
+        notify(notificationId = ("notice-result:${System.currentTimeMillis()}").hashCode(), title = title, text = text)
+    }
+
+    private fun notify(notificationId: Int, title: String, text: String) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            Log.w(TAG, "notification permission not granted, skip notify")
+            return
+        }
+        ensureChannel()
+        val tapIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val contentIntent = PendingIntent.getActivity(
+            context,
+            notificationId,
+            tapIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification_todo)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_REMINDER)
+            .setAutoCancel(true)
+            .setContentIntent(contentIntent)
+            .build()
+        NotificationManagerCompat.from(context).notify(notificationId, notification)
+    }
+
+    private fun ensureChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        if (manager.getNotificationChannel(CHANNEL_ID) != null) return
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            context.getString(R.string.notice_channel_name),
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = context.getString(R.string.notice_channel_desc)
+        }
+        manager.createNotificationChannel(channel)
+    }
+
+    private fun pendingIntent(id: String, flags: Int): PendingIntent {
+        val intent = Intent(context, NoticeReceiver::class.java).putExtra(EXTRA_ID, id)
+        return PendingIntent.getBroadcast(
+            context,
+            id.hashCode(),
+            intent,
+            flags or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+}

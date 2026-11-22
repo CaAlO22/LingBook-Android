@@ -1,0 +1,195 @@
+package com.lingji.app.domain.tool.memory
+
+import com.google.gson.JsonObject
+import com.lingji.app.data.db.dao.AgentMemoryDao
+import com.lingji.app.data.db.entities.AgentMemoryEntity
+import com.lingji.app.domain.tool.Tool
+import com.lingji.app.domain.tool.ToolErrorCode
+import com.lingji.app.domain.tool.buildJsonArray
+import com.lingji.app.domain.tool.buildJsonObject
+import com.lingji.app.domain.tool.missingParameter
+import com.lingji.app.domain.tool.objectNotFound
+import com.lingji.app.domain.tool.paramInt
+import com.lingji.app.domain.tool.paramString
+import com.lingji.app.domain.tool.toolError
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+
+/**
+ * 助理长期记忆工具。category=profile 的条目构成用户档案，
+ * 由 SystemPromptBuilder 每次全量注入；其余类别靠 search_memory 检索。
+ */
+object MemoryTools {
+
+    val CATEGORIES = setOf("profile", "preference", "event", "fact")
+    const val PROFILE_CATEGORY = "profile"
+    private const val PROFILE_LIMIT = 20
+
+    fun create(dao: AgentMemoryDao): List<Tool> = listOf(
+        Remember(dao),
+        SearchMemory(dao),
+        ForgetMemory(dao)
+    )
+
+    private fun formatTime(millis: Long): String =
+        SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(millis))
+
+    /** 中文无空格分词，用相邻二字组的重合度做轻量相关性打分。 */
+    private fun bigrams(text: String): Set<String> {
+        val clean = text.filter { !it.isWhitespace() }
+        if (clean.length < 2) return if (clean.isEmpty()) emptySet() else setOf(clean)
+        return (0 until clean.length - 1).map { clean.substring(it, it + 2) }.toSet()
+    }
+
+    private class Remember(private val dao: AgentMemoryDao) : Tool {
+        override val name = "remember"
+        override val description =
+            "记录一条关于用户的长期信息。content 写成第三人称短句（如「用户养了一只叫团子的猫」），" +
+                "category 可选 profile（称呼/生日等档案信息）/ preference（偏好）/ event（重要事件）/ fact（其他事实），默认 fact。" +
+                "只记稳定信息，不记一次性闲聊内容；健康、财务、他人隐私等敏感信息须先征得用户同意再记录。" +
+                "用户说「记住……」或出现明显稳定的信息时主动调用。"
+        override val parameters: JsonObject = buildJsonObject {
+            "type" to "object"
+            "properties" to buildJsonObject {
+                "content" to buildJsonObject {
+                    "type" to "string"
+                    "description" to "要记住的信息，第三人称短句，一次一条"
+                }
+                "category" to buildJsonObject {
+                    "type" to "string"
+                    "enum" to buildJsonArray {
+                        +"profile"; +"preference"; +"event"; +"fact"
+                    }
+                    "description" to "记忆类别，默认 fact；称呼、生日、长期约定等档案信息用 profile"
+                }
+            }
+            "required" to buildJsonArray { +"content" }
+        }
+
+        override suspend fun execute(params: JsonObject): String {
+            val content = params.paramString("content") ?: return missingParameter("content")
+            val category = params.paramString("category") ?: "fact"
+            if (category !in CATEGORIES) {
+                return toolError(
+                    ToolErrorCode.INVALID_PARAMETER,
+                    "category 必须是 ${CATEGORIES.joinToString(" / ")} 之一",
+                    "parameter" to "category",
+                    "suggestion" to "改用合法的 category 重试"
+                )
+            }
+            val all = dao.getAllOnce()
+            all.firstOrNull { it.content == content }?.let { existing ->
+                return buildJsonObject {
+                    "id" to existing.id
+                    "content" to existing.content
+                    "category" to existing.category
+                    "note" to "这条信息已经记过了，无需重复记录"
+                }.toString()
+            }
+            if (category == PROFILE_CATEGORY && dao.countByCategory(PROFILE_CATEGORY) >= PROFILE_LIMIT) {
+                return toolError(
+                    ToolErrorCode.INVALID_PARAMETER,
+                    "用户档案已满（$PROFILE_LIMIT 条），请先合并或更新已有档案条目",
+                    "suggestion" to "用 search_memory 找到相关档案条目，forget_memory 删除旧条目后再记录合并后的新条目"
+                )
+            }
+            val now = System.currentTimeMillis()
+            val entity = AgentMemoryEntity(
+                id = UUID.randomUUID().toString(),
+                content = content,
+                category = category,
+                createdAt = now,
+                updatedAt = now
+            )
+            dao.insert(entity)
+            return buildJsonObject {
+                "id" to entity.id
+                "content" to content
+                "category" to category
+                "created_at" to formatTime(now)
+            }.toString()
+        }
+    }
+
+    private class SearchMemory(private val dao: AgentMemoryDao) : Tool {
+        override val name = "search_memory"
+        override val description =
+            "按关键词检索与用户相关的过往记忆，返回按相关度排序的条目及时间。" +
+                "query 用自然语言描述想回忆的事。用户提到「上次/之前/我说过」，" +
+                "或话题涉及用户的计划、偏好、人际关系时，应先检索再回答；检索不到就坦率说印象不深，不要编造。"
+        override val parameters: JsonObject = buildJsonObject {
+            "type" to "object"
+            "properties" to buildJsonObject {
+                "query" to buildJsonObject {
+                    "type" to "string"
+                    "description" to "想回忆的内容，自然语言描述"
+                }
+                "limit" to buildJsonObject {
+                    "type" to "integer"
+                    "description" to "最多返回条数，默认 5，最大 20"
+                }
+            }
+            "required" to buildJsonArray { +"query" }
+        }
+
+        override suspend fun execute(params: JsonObject): String {
+            val query = params.paramString("query") ?: return missingParameter("query")
+            val limit = (params.paramInt("limit") ?: 5).coerceIn(1, 20)
+            val grams = bigrams(query)
+            val scored = dao.getAllOnce().mapNotNull { memory ->
+                var score = grams.count { it in memory.content }
+                if (query in memory.content) score += 5
+                if (score > 0) memory to score else null
+            }.sortedWith(compareByDescending<Pair<AgentMemoryEntity, Int>> { it.second }.thenByDescending { it.first.updatedAt })
+                .take(limit)
+            if (scored.isEmpty()) {
+                return buildJsonObject {
+                    "results" to buildJsonArray { }
+                    "message" to "没有找到相关记忆"
+                }.toString()
+            }
+            return buildJsonObject {
+                "results" to buildJsonArray {
+                    scored.forEach { (memory, _) ->
+                        +buildJsonObject {
+                            "id" to memory.id
+                            "content" to memory.content
+                            "category" to memory.category
+                            "created_at" to formatTime(memory.createdAt)
+                        }
+                    }
+                }
+            }.toString()
+        }
+    }
+
+    private class ForgetMemory(private val dao: AgentMemoryDao) : Tool {
+        override val name = "forget_memory"
+        override val description =
+            "删除指定记忆。先用 search_memory 定位拿到 id，再调用本工具删除。" +
+                "用户要求「忘掉/别记/删掉那条记忆」时必须实际调用并如实反馈结果。"
+        override val parameters: JsonObject = buildJsonObject {
+            "type" to "object"
+            "properties" to buildJsonObject {
+                "id" to buildJsonObject {
+                    "type" to "string"
+                    "description" to "要删除的记忆 id，来自 search_memory 或 remember 的返回值"
+                }
+            }
+            "required" to buildJsonArray { +"id" }
+        }
+
+        override suspend fun execute(params: JsonObject): String {
+            val id = params.paramString("id") ?: return missingParameter("id")
+            val existing = dao.getByIdOnce(id) ?: return objectNotFound("记忆", id)
+            dao.deleteById(id)
+            return buildJsonObject {
+                "deleted" to true
+                "id" to id
+                "content" to existing.content
+            }.toString()
+        }
+    }
+}

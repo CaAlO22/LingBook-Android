@@ -1,20 +1,34 @@
 package com.lingji.app.domain.tool
 
+import android.content.Context
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
+import com.lingji.app.data.db.dao.AgentMemoryDao
+import com.lingji.app.data.db.dao.AgentNoticeDao
 import com.lingji.app.data.db.dao.SubjectSummaryDao
+import com.lingji.app.data.db.dao.WorkflowDao
+import com.lingji.app.data.db.dao.WorkflowRunDao
+import com.lingji.app.data.phone.ScreenCaptureManager
 import com.lingji.app.data.remote.IndexService
 import com.lingji.app.data.remote.LLMService
+import com.lingji.app.data.reminder.NoticeScheduler
 import com.lingji.app.data.repository.SettingsRepository
 import com.lingji.app.data.repository.SubjectRepository
 import com.lingji.app.domain.tool.fragment.FragmentTools
 import com.lingji.app.domain.tool.image.ConversationImageStore
 import com.lingji.app.domain.tool.image.ImageTools
+import com.lingji.app.domain.tool.memory.MemoryTools
 import com.lingji.app.domain.tool.note.NoteTools
+import com.lingji.app.domain.tool.notice.NoticeTools
 import com.lingji.app.domain.tool.page.PageTools
+import com.lingji.app.domain.tool.phone.PhoneTools
 import com.lingji.app.domain.tool.search.SearchTools
 import com.lingji.app.domain.tool.subject.SubjectTools
 import com.lingji.app.domain.tool.todo.TodoTools
+import com.lingji.app.domain.tool.workflow.WorkflowTools
+import com.lingji.app.domain.workflow.WorkflowRunner
+import dagger.Lazy
+import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.first
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -26,7 +40,15 @@ class ToolRegistry @Inject constructor(
     settingsRepository: SettingsRepository,
     subjectSummaryDao: SubjectSummaryDao,
     indexService: IndexService,
-    conversationImageStore: ConversationImageStore
+    conversationImageStore: ConversationImageStore,
+    agentMemoryDao: AgentMemoryDao,
+    agentNoticeDao: AgentNoticeDao,
+    noticeScheduler: NoticeScheduler,
+    screenCaptureManager: ScreenCaptureManager,
+    workflowDao: WorkflowDao,
+    workflowRunDao: WorkflowRunDao,
+    workflowRunner: Lazy<WorkflowRunner>,
+    @ApplicationContext context: Context
 ) {
     private val tools: Map<String, Tool> = buildList {
         addAll(SubjectTools.create(subjectRepository, subjectSummaryDao))
@@ -36,6 +58,10 @@ class ToolRegistry @Inject constructor(
         addAll(NoteTools.create(subjectRepository))
         addAll(ImageTools.create(subjectRepository, conversationImageStore))
         addAll(SearchTools.create(subjectRepository, llmService, settingsRepository, subjectSummaryDao, indexService))
+        addAll(MemoryTools.create(agentMemoryDao))
+        addAll(NoticeTools.create(agentNoticeDao, noticeScheduler, context))
+        addAll(PhoneTools.create(context, conversationImageStore, settingsRepository, screenCaptureManager))
+        addAll(WorkflowTools.create(workflowDao, workflowRunDao, workflowRunner, conversationImageStore))
     }.associateBy { it.name }
 
     fun getTool(name: String): Tool? = tools[name]

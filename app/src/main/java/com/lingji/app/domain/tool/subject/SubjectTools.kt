@@ -32,7 +32,8 @@ object SubjectTools {
     private class ListSubjects(private val repo: SubjectRepository) : Tool {
         override val name = "list_subjects"
         override val description = "列出所有笔记的 id、标题和类型（NOTEBOOK / FRAGMENT / TODO）。TODO 笔记额外返回 repeat 与 repeat_label（整篇待办列表的重复档位），" +
-            "可据此判断哪篇是每日重置、哪篇是一次性。拿到标题后，其它工具可直接用 subject_title 按标题定位，不必复述长 id。"
+            "可据此判断哪篇是每日重置、哪篇是一次性。拿到标题后，其它工具可直接用 subject_title 按标题定位，不必复述长 id。" +
+            "三种类型存储互不相通：NOTEBOOK 用 page 工具管理页面，FRAGMENT 用 fragment 工具管理碎片/聚合笔记，TODO 用 todo 工具管理待办项；工具与类型不匹配会被拒绝。"
         override val parameters = buildJsonObject {
             "type" to "object"
             "properties" to buildJsonObject {}
@@ -57,7 +58,8 @@ object SubjectTools {
 
     private class GetSubject(private val repo: SubjectRepository) : Tool {
         override val name = "get_subject"
-        override val description = "获取指定笔记的概览信息：标题、类型、页面数、碎片数、待办项数；TODO 笔记还会返回 repeat（整篇重复规则，含是否自动重置、当前周期起点）。也可用 subject_title 按标题定位。"
+        override val description = "获取指定笔记的概览信息：标题、类型、页面数、碎片数、待办项数；TODO 笔记还会返回 repeat（整篇重复规则，含是否自动重置、当前周期起点）。也可用 subject_title 按标题定位。" +
+            "按类型选工具：NOTEBOOK 用 page 工具，FRAGMENT 用 fragment 工具，TODO 用 todo 工具，三类存储互不相通。"
         override val parameters = buildJsonObject {
             "type" to "object"
             "properties" to buildJsonObject {

@@ -52,7 +52,8 @@ class ScopedToolRegistry(
     }
 
     companion object {
-        /** 单笔记 Agent 可用的 22 个工具（排除 list/create/delete_subject + summarize_all_notes + insert_img + update_aggregated_note）。 */
+        /** 单笔记 Agent 可用的工具（排除 list/create/delete_subject + summarize_all_notes + insert_img + update_aggregated_note）。
+         *  记忆是全局能力，单笔记模式下同样可记可回忆。 */
         val SINGLE_NOTE_TOOLS = setOf(
             "get_subject", "rename_subject",
             "list_pages", "get_page", "create_page", "update_page", "delete_page", "edit_replace",
@@ -60,7 +61,9 @@ class ScopedToolRegistry(
             "list_todos", "add_todo", "update_todo", "delete_todo",
             "get_aggregated_note",
             "get_study_plan", "update_study_plan",
-            "get_page_index", "search_pages"
+            "get_page_index", "search_pages",
+            "remember", "search_memory", "forget_memory",
+            "notice", "list_notices", "cancel_notice"
         )
     }
 
@@ -83,12 +86,15 @@ class ScopedToolRegistry(
 
     /** 在单笔记模式下，搜索工具的 subject_id 被自动注入，需在描述中说明搜索范围已限定。 */
     private fun scopedDescription(tool: Tool): String {
-        val base = if (tool.name == "search_fragments" || tool.name == "search_pages") {
-            tool.description + "\n注意：当前为单笔记模式，搜索范围已限定为当前笔记。"
+        if (tool.name == "search_fragments" || tool.name == "search_pages") {
+            return tool.description + "\n注意：当前为单笔记模式，搜索范围已限定为当前笔记。"
+        }
+        // 没有 subject_id 参数的工具（如记忆工具）与笔记作用域无关，不追加注入说明
+        val hasSubjectId = tool.parameters.getAsJsonObject("properties")?.has("subject_id") == true
+        return if (hasSubjectId) {
+            tool.description + "\n注意：当前为单笔记模式，subject_id 自动注入，无需传 subject_id 或 subject_title。"
         } else {
             tool.description
         }
-        return if (tool.name == "search_fragments" || tool.name == "search_pages") base
-        else base + "\n注意：当前为单笔记模式，subject_id 自动注入，无需传 subject_id 或 subject_title。"
     }
 }

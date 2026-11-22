@@ -31,7 +31,8 @@ object NoteTools {
         override val name = "get_aggregated_note"
         override val description = "读取指定笔记的完整内容：NOTEBOOK 为各页拼接，FRAGMENT 为聚合笔记或碎片原文，TODO 为待办项列表（- [ ] / - [x]）。" +
             "TODO 的首行是一条 HTML 注释，写明整篇列表的重复档位、是否自动重置勾选、当前周期起点（用 list_todos 可拿到结构化字段）。" +
-            "TODO 笔记的内容只能用 list_todos / add_todo / update_todo / delete_todo 修改，且改动会立即在这里读回。"
+            "TODO 笔记的内容只能用 list_todos / add_todo / update_todo / delete_todo 修改，且改动会立即在这里读回。" +
+            "需要了解笔记内容时按需调用本工具或 get_page 读取，不要凭空猜测。"
         override val parameters = buildJsonObject {
             "type" to "object"
             "properties" to buildJsonObject {
