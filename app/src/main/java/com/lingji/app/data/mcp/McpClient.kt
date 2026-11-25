@@ -20,6 +20,13 @@ data class McpToolDef(
     val inputSchema: JsonObject
 )
 
+/** MCP 工具调用结果：文本 + 图片（data URI）+ 是否错误。 */
+data class McpCallResult(
+    val text: String,
+    val images: List<String>,
+    val isError: Boolean
+)
+
 /**
  * 单个 MCP 服务器的 JSON-RPC 客户端（Streamable HTTP 传输）。
  * POST 到服务器 URL，Accept 同时声明 json 与 event-stream；
@@ -83,28 +90,35 @@ class McpClient(private val url: String, private val token: String) {
         return tools
     }
 
-    /** 调用工具；返回扁平化文本结果，错误以 "Error:" 前缀返回（与本地工具一致）。 */
-    suspend fun callTool(name: String, arguments: JsonObject): String {
+    /** 调用工具；文本扁平化，图片转 data URI 交由管理器注入模型上下文。 */
+    suspend fun callTool(name: String, arguments: JsonObject): McpCallResult {
         val params = JsonObject().apply {
             addProperty("name", name)
             add("arguments", arguments)
         }
-        val response = rpc("tools/call", params) ?: return "Error: MCP 调用无响应"
-        response.get("error")?.let { return "Error: MCP 调用失败：$it" }
-        val result = response.getAsJsonObject("result") ?: return "Error: MCP 返回缺少 result"
+        val response = rpc("tools/call", params)
+            ?: return McpCallResult("MCP 调用无响应", emptyList(), true)
+        response.get("error")?.let { return McpCallResult("MCP 调用失败：$it", emptyList(), true) }
+        val result = response.getAsJsonObject("result")
+            ?: return McpCallResult("MCP 返回缺少 result", emptyList(), true)
         val texts = mutableListOf<String>()
+        val images = mutableListOf<String>()
         result.getAsJsonArray("content")?.forEach { element ->
             val obj = element.asJsonObject
             when (obj.get("type")?.asString) {
                 "text" -> obj.get("text")?.takeIf { it.isJsonPrimitive }?.asString?.let { texts.add(it) }
-                "image" -> texts.add("[MCP 返回图片，当前对话暂不展示]")
+                "image" -> {
+                    val data = obj.get("data")?.takeIf { it.isJsonPrimitive }?.asString
+                    val mime = obj.get("mimeType")?.takeIf { it.isJsonPrimitive }?.asString ?: "image/png"
+                    if (data != null) images.add("data:$mime;base64,$data")
+                }
                 "resource" -> texts.add(obj.get("resource")?.toString() ?: "[资源]")
             }
         }
         result.get("structuredContent")?.let { texts.add(it.toString()) }
         val body = texts.joinToString("\n").ifBlank { "（空结果）" }
         val isError = result.get("isError")?.takeIf { it.isJsonPrimitive }?.asBoolean == true
-        return if (isError) "Error: $body" else body
+        return McpCallResult(body, images, isError)
     }
 
     private suspend fun rpc(method: String, params: JsonObject?, expectResponse: Boolean = true): JsonObject? =

@@ -25,6 +25,7 @@ import com.lingji.app.ui.components.ObserveImeHeight
 import com.lingji.app.ui.viewmodel.NoticePermissionViewModel
 import com.lingji.app.ui.viewmodel.UpdateViewModel
 import com.lingji.app.data.phone.ScreenCaptureManager
+import com.lingji.app.data.agent.AgentRunStatusStore
 import com.lingji.app.data.mcp.McpManager
 import dagger.hilt.android.AndroidEntryPoint
 import javax.inject.Inject
@@ -34,9 +35,25 @@ class MainActivity : ComponentActivity() {
 
     @Inject lateinit var screenCaptureManager: ScreenCaptureManager
     @Inject lateinit var mcpManager: McpManager
+    @Inject lateinit var agentRunStatusStore: AgentRunStatusStore
+
+    // 信息岛：点助理提醒通知直达首页助理动态
+    private val openNoticeInbox = kotlinx.coroutines.flow.MutableStateFlow(false)
+
+    override fun onStart() {
+        super.onStart()
+        // 前台时由应用内运行岛展示，悬浮岛自动隐藏
+        agentRunStatusStore.setAppForeground(true)
+    }
+
+    override fun onStop() {
+        agentRunStatusStore.setAppForeground(false)
+        super.onStop()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        handleIntent(intent)
         // 信息岛：底部导航栏使用完全透明样式，让手势小白条悬浮在页面内容之上。
         enableEdgeToEdge(
             navigationBarStyle = SystemBarStyle.auto(
@@ -123,7 +140,11 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
-                    LingjiNavigation(updateViewModel = updateViewModel)
+                    LingjiNavigation(
+                        updateViewModel = updateViewModel,
+                        openNoticeInbox = openNoticeInbox.collectAsState().value,
+                        onNoticeInboxConsumed = { openNoticeInbox.value = false }
+                    )
 
                     // Show update dialog if update available
                     updateInfo?.let { info ->
@@ -137,6 +158,19 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
+        }
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIntent(intent)
+    }
+
+    private fun handleIntent(intent: android.content.Intent?) {
+        if (intent?.getBooleanExtra(com.lingji.app.data.reminder.NoticeScheduler.EXTRA_OPEN_INBOX, false) == true) {
+            openNoticeInbox.value = true
+            intent.removeExtra(com.lingji.app.data.reminder.NoticeScheduler.EXTRA_OPEN_INBOX)
         }
     }
 }

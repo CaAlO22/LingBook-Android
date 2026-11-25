@@ -78,4 +78,13 @@ class FileManager @Inject constructor(
             it.write(json.toByteArray(Charsets.UTF_8))
         }
     }
+
+    /** 导出纯文本/Markdown（对话记录等）到用户选择的文件。 */
+    suspend fun exportText(text: String, uri: Uri) = withContext(Dispatchers.IO) {
+        val stream = context.contentResolver.openOutputStream(uri)
+            ?: throw IllegalStateException("无法打开输出流")
+        stream.use {
+            it.write(text.toByteArray(Charsets.UTF_8))
+        }
+    }
 }

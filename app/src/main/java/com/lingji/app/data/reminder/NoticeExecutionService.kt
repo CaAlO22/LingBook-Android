@@ -57,7 +57,7 @@ class NoticeExecutionService : Service() {
         private const val TAG = "AgentNoticeExec"
         private const val EXEC_CHANNEL_ID = "agent_notice_execution"
         private const val EXEC_NOTIFICATION_ID = 0x0CE
-        private const val INBOX_CONVERSATION_ID = "agent-notice-inbox"
+        const val INBOX_CONVERSATION_ID = "agent-notice-inbox"
         private const val EXEC_TIMEOUT_MS = 150_000L
 
         fun start(context: Context, noticeId: String) {

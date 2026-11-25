@@ -5,6 +5,7 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.lingji.app.data.db.dao.AgentMemoryDao
 import com.lingji.app.data.db.dao.AgentNoticeDao
+import com.lingji.app.data.db.dao.HomeChatDao
 import com.lingji.app.data.db.dao.SubjectSummaryDao
 import com.lingji.app.data.db.dao.WorkflowDao
 import com.lingji.app.data.db.dao.WorkflowRunDao
@@ -15,6 +16,7 @@ import com.lingji.app.data.remote.LLMService
 import com.lingji.app.data.reminder.NoticeScheduler
 import com.lingji.app.data.repository.SettingsRepository
 import com.lingji.app.data.repository.SubjectRepository
+import com.lingji.app.domain.tool.conversation.ConversationTools
 import com.lingji.app.domain.tool.fragment.FragmentTools
 import com.lingji.app.domain.tool.image.ConversationImageStore
 import com.lingji.app.domain.tool.image.ImageTools
@@ -49,6 +51,7 @@ class ToolRegistry @Inject constructor(
     workflowDao: WorkflowDao,
     workflowRunDao: WorkflowRunDao,
     workflowRunner: Lazy<WorkflowRunner>,
+    homeChatDao: HomeChatDao,
     private val mcpManager: McpManager,
     @ApplicationContext context: Context
 ) {
@@ -64,6 +67,7 @@ class ToolRegistry @Inject constructor(
         addAll(NoticeTools.create(agentNoticeDao, noticeScheduler, context))
         addAll(PhoneTools.create(context, conversationImageStore, settingsRepository, screenCaptureManager))
         addAll(WorkflowTools.create(workflowDao, workflowRunDao, workflowRunner, conversationImageStore))
+        addAll(ConversationTools.create(homeChatDao))
     }.associateBy { it.name }
 
     fun getTool(name: String): Tool? = tools[name]

@@ -4,6 +4,7 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.Base64
 import android.util.Log
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -40,6 +41,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material3.CircularProgressIndicator
 import com.lingji.app.ui.components.DropdownMenu
@@ -106,6 +108,7 @@ fun HomeChatSheet(
     onDeleteFragment: (Int) -> Unit,
     onOrganizeFragments: () -> Unit,
     onDismiss: () -> Unit,
+    onExportConversation: (Uri, (Boolean) -> Unit) -> Unit = { _, _ -> },
     supportsVision: Boolean = false
 ) {
     val TAG = "HomeChat"
@@ -151,6 +154,21 @@ fun HomeChatSheet(
             val base64 = uriToBase64(context, uri)
             if (base64 != null) {
                 selectedImages.add(base64)
+            }
+        }
+    }
+
+    val exportFileNameFormat = remember { SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()) }
+    val exportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/markdown")
+    ) { uri: Uri? ->
+        if (uri != null) {
+            onExportConversation(uri) { success ->
+                Toast.makeText(
+                    context,
+                    if (success) R.string.export_success else R.string.export_failed,
+                    Toast.LENGTH_SHORT
+                ).show()
             }
         }
     }
@@ -304,6 +322,30 @@ fun HomeChatSheet(
                             }
                         }
                     }
+                }
+
+                IconButton(
+                    onClick = {
+                        if (messages.isEmpty()) {
+                            Toast.makeText(
+                                context,
+                                R.string.home_chat_export_empty,
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        } else {
+                            exportLauncher.launch(
+                                "灵记对话_${exportFileNameFormat.format(Date())}.md"
+                            )
+                        }
+                    },
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.FileDownload,
+                        contentDescription = stringResource(R.string.home_chat_export),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp)
+                    )
                 }
 
                 IconButton(

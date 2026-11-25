@@ -42,6 +42,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import com.lingji.app.ui.viewmodel.AiIslandLine
@@ -60,6 +61,7 @@ fun AiRunningIsland(
     title: String,
     lines: List<AiIslandLine>,
     onStop: () -> Unit = {},
+    showStop: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     AnimatedVisibility(
@@ -71,17 +73,26 @@ fun AiRunningIsland(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 48.dp, start = 24.dp, end = 24.dp),
+                .padding(top = 32.dp, start = 24.dp, end = 24.dp),
             contentAlignment = Alignment.TopCenter
         ) {
-            IslandContent(title = title, lines = lines, onStop = onStop)
+            IslandContent(title = title, lines = lines, onStop = onStop, showStop = showStop)
         }
     }
 }
 
 @Composable
-private fun IslandContent(title: String, lines: List<AiIslandLine>, onStop: () -> Unit) {
+private fun IslandContent(
+    title: String,
+    lines: List<AiIslandLine>,
+    onStop: () -> Unit,
+    showStop: Boolean
+) {
     val listState = rememberLazyListState()
+    // 固定 3 行高度，随系统字号缩放
+    val threeLineHeight = with(LocalDensity.current) {
+        (MaterialTheme.typography.bodySmall.lineHeight * 3).toDp()
+    }
     val pulse = rememberInfiniteTransition(label = "island_pulse")
     val pulseAlpha by pulse.animateFloat(
         initialValue = 0.4f,
@@ -105,45 +116,47 @@ private fun IslandContent(title: String, lines: List<AiIslandLine>, onStop: () -
             .clip(RoundedCornerShape(28.dp))
             .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.96f))
             .widthIn(min = 200.dp, max = 360.dp)
-            .padding(horizontal = 20.dp, vertical = 14.dp)
+            .padding(horizontal = 20.dp, vertical = 8.dp)
     ) {
         Column {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
                     modifier = Modifier
-                        .size(8.dp)
+                        .size(6.dp)
                         .clip(RoundedCornerShape(percent = 50))
                         .background(MaterialTheme.colorScheme.tertiary.copy(alpha = pulseAlpha))
                 )
-                Spacer(modifier = Modifier.width(8.dp))
+                Spacer(modifier = Modifier.width(6.dp))
                 Text(
                     text = title,
-                    style = MaterialTheme.typography.labelLarge,
+                    style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
-                IconButton(
-                    onClick = onStop,
-                    modifier = Modifier.size(28.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Stop,
-                        contentDescription = "停止",
-                        tint = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.size(18.dp)
-                    )
+                if (showStop) {
+                    IconButton(
+                        onClick = onStop,
+                        modifier = Modifier.size(22.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Stop,
+                            contentDescription = "停止",
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
                 }
             }
 
             if (lines.isNotEmpty()) {
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(4.dp))
                 LazyColumn(
                     state = listState,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(64.dp)
+                        .height(threeLineHeight)
                 ) {
                     itemsIndexed(lines) { _, line ->
                         Text(

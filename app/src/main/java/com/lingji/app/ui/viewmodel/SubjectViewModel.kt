@@ -8,6 +8,7 @@ import com.google.gson.Gson
 import com.google.gson.JsonObject
 import com.lingji.app.data.db.dao.HomeChatDao
 import com.lingji.app.data.db.dao.SyncTombstoneDao
+import com.lingji.app.data.agent.AgentRunStatusStore
 import com.lingji.app.data.db.entities.HomeConversationEntity
 import com.lingji.app.data.db.entities.HomeFragmentEntity
 import com.lingji.app.data.db.entities.HomeMessageEntity
@@ -67,7 +68,8 @@ class SubjectViewModel @Inject constructor(
     private val fileManager: FileManager,
     private val homeChatDao: HomeChatDao,
     private val conversationImageStore: ConversationImageStore,
-    private val syncTombstoneDao: SyncTombstoneDao
+    private val syncTombstoneDao: SyncTombstoneDao,
+    private val agentRunStatusStore: AgentRunStatusStore
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(SubjectUiState())
@@ -103,6 +105,38 @@ class SubjectViewModel @Inject constructor(
                 )
             }
         }.launchIn(viewModelScope)
+
+        // 全局悬浮岛：把应用内的运行岛状态同步出去（应用退到后台后仍可展示）
+        viewModelScope.launch {
+            uiState.collect { state ->
+                val lastLine = state.aiIslandLines.lastOrNull()
+                agentRunStatusStore.sync(
+                    running = state.isProcessing,
+                    title = state.processingMessage,
+                    latestLine = lastLine?.text.orEmpty(),
+                    latestLineIsReasoning = lastLine?.isReasoning ?: false,
+                    lastUpdateAt = state.processingLastUpdate
+                )
+            }
+        }
+        // 手机操控工作流进度：AI 岛展示当前【任务】中的【节点】
+        viewModelScope.launch {
+            agentRunStatusStore.workflowStatus.collect { workflow ->
+                _uiState.update {
+                    it.copy(
+                        workflowRunning = workflow.isRunning,
+                        workflowTaskName = workflow.taskName,
+                        workflowNodeName = workflow.nodeName
+                    )
+                }
+            }
+        }
+        // 通知栏「停止」按钮经由状态仓库转发到这里执行取消
+        viewModelScope.launch {
+            agentRunStatusStore.stopRequests.collect {
+                stopAiProcessing()
+            }
+        }
     }
 
     fun openSettings() = _uiState.update { it.copy(isSettingsOpen = true) }
@@ -115,6 +149,41 @@ class SubjectViewModel @Inject constructor(
         processingJob = null
         setProcessing(false)
         _uiState.update { it.copy(homeIsLoading = false, homeStreamLine = "") }
+    }
+
+    /** 把当前首页对话导出为 Markdown，写入用户在系统文件选择器中指定的位置。 */
+    fun exportCurrentConversation(uri: Uri, onResult: (Boolean) -> Unit) {
+        val state = _uiState.value
+        if (state.homeMessages.isEmpty()) {
+            onResult(false)
+            return
+        }
+        viewModelScope.launch {
+            val timeFormat = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.CHINA)
+            val title = state.homeConversations
+                .find { it.id == state.homeCurrentConversationId }
+                ?.title
+                ?.takeIf { it.isNotBlank() }
+                ?: "灵记对话"
+            val content = buildString {
+                append("# ").append(title).append("\n\n")
+                append("- 导出时间：").append(timeFormat.format(java.util.Date())).append('\n')
+                append("- 消息数：").append(state.homeMessages.size).append("\n\n---\n\n")
+                state.homeMessages.forEach { msg ->
+                    val label = when (msg.role) {
+                        "user" -> "你"
+                        "assistant" -> "灵记"
+                        "tool" -> "工具"
+                        "system" -> "系统"
+                        else -> msg.role
+                    }
+                    append("## ").append(label).append("\n\n")
+                    append(msg.content.trim()).append("\n\n")
+                }
+            }
+            val success = runCatching { fileManager.exportText(content, uri) }.isSuccess
+            onResult(success)
+        }
     }
 
     private fun ensureAiConfigured(): Boolean {
@@ -665,12 +734,8 @@ class SubjectViewModel @Inject constructor(
                         },
                     onReasoning = { reasoning -> appendReasoning(reasoning) },
             onToolCall = { toolName, args, result ->
-                        val display = buildString {
-                            append("🔧 调用工具: $toolName\n")
-                            if (args.isNotBlank() && args != "{}") append("  参数: $args\n")
-                            append("  结果: ${result.take(500)}")
-                            if (result.length > 500) append("…")
-                        }
+                        val desc = formatToolCall(toolName, args)
+                        val display = if (result.startsWith("Error:")) "⚠️ $desc（未成功）" else "🔧 $desc"
                         appendStream(display + "\n\n")
                     },
                     onToken = { token ->
@@ -1036,6 +1101,13 @@ class SubjectViewModel @Inject constructor(
         }
     }
 
+    // 信息岛：助理提醒通知点击后展开对话并定位到助理动态会话
+    fun openNoticeInboxChat() {
+        _uiState.update { it.copy(homeChatExpanded = true, homeStreamLine = "") }
+        loadConversation(com.lingji.app.data.reminder.NoticeExecutionService.INBOX_CONVERSATION_ID)
+        loadHomeConversations()
+    }
+
     private fun loadHomeFragments() {
         Log.d("Fragment", "loadHomeFragments | starting Flow collection")
         fragmentsCollectJob?.cancel()
@@ -1209,8 +1281,10 @@ class SubjectViewModel @Inject constructor(
         if (!ensureAiConfigured()) return
 
         val timestamp = System.currentTimeMillis()
+        // 图片以 Markdown 语法写入内容：气泡的 MarkdownView 支持 data URI 渲染，历史回读同样可见
         val displayContent = if (images.isNotEmpty()) {
-            "$text${if (text.isNotBlank()) "\n" else ""}[附${images.size}张图片]"
+            "$text${if (text.isNotBlank()) "\n\n" else ""}" +
+                images.joinToString("\n\n") { "![图片]($it)" }
         } else text
         val userMessage = HomeChatMessage(role = "user", content = displayContent, timestamp = timestamp)
 
@@ -1252,16 +1326,12 @@ class SubjectViewModel @Inject constructor(
             images = images,
             onReasoning = { appendReasoning(it) },
             onToolCall = { toolName, args, result ->
-                // AI 岛显示原始工具调用信息（工具名 + 参数 + 结果）
-                val islandDisplay = buildString {
-                    append("🔧 调用工具: $toolName\n")
-                    if (args.isNotBlank() && args != "{}") append("  参数: $args\n")
-                    append("  结果: ${result.take(500)}")
-                    if (result.length > 500) append("…")
-                }
+                // AI 岛用中文映射展示当前调用的工具，避免暴露原始工具名与参数 JSON
+                val desc = formatToolCall(toolName, args)
+                val islandDisplay = if (result.startsWith("Error:")) "⚠️ $desc（未成功）" else "🔧 $desc"
                 appendStream(islandDisplay + "\n\n")
                 // 聊天列表保持简洁显示
-                val chatDisplay = formatToolCall(toolName, args)
+                val chatDisplay = desc
                 val toolMsg = HomeChatMessage(role = "tool", content = chatDisplay)
                 toolCallDescriptions.add(toolMsg)
                 _uiState.update { it.copy(homeMessages = it.homeMessages + toolMsg) }
@@ -1336,6 +1406,51 @@ class SubjectViewModel @Inject constructor(
             "get_page_index" -> "查询页面索引"
             "search_pages" -> "搜索页面：${p("query") ?: ""}"
             "summarize_all_notes" -> "生成笔记摘要"
+            // 手机操控
+            "open_app" -> "打开应用：${p("app") ?: ""}"
+            "dial" -> "打开拨号盘：${p("number") ?: ""}"
+            "share_text" -> "分享文本：${(p("text") ?: "").take(20)}"
+            "open_settings" -> "打开系统设置：${p("page") ?: ""}"
+            "get_screen" -> "读取当前屏幕"
+            "tap" -> p("index")?.let { "点击界面元素 #$it" }
+                ?: "点击坐标（${p("x") ?: "?"}, ${p("y") ?: "?"}）"
+            "type_text" -> "输入文字：${(p("text") ?: "").take(20)}"
+            "swipe" -> {
+                val fromX = p("x1")
+                val fromY = p("y1")
+                val toX = p("x2")
+                val toY = p("y2")
+                val base = if (fromX != null && fromY != null && toX != null && toY != null) {
+                    "从 ($fromX, $fromY) 滑到 ($toX, $toY)"
+                } else {
+                    when (p("direction")) {
+                        "up" -> "向上滑动屏幕"
+                        "down" -> "向下滑动屏幕"
+                        "left" -> "向左滑动屏幕"
+                        "right" -> "向右滑动屏幕"
+                        else -> "滑动屏幕"
+                    }
+                }
+                p("duration_ms")?.let { "$base（${it}ms）" } ?: base
+            }
+            "global_action" -> when (p("action")) {
+                "back" -> "返回上一页"
+                "home" -> "回到桌面"
+                "recents" -> "打开最近任务"
+                "notifications" -> "展开通知栏"
+                else -> "执行系统操作"
+            }
+            "screenshot" -> "截屏查看画面"
+            // 工作流
+            "list_workflows" -> "查询工作流列表"
+            "load_workflow" -> "读取工作流详情"
+            "save_workflow" -> "保存工作流：${p("name") ?: ""}"
+            "update_workflow" -> "更新工作流"
+            "delete_workflow" -> "删除工作流"
+            "run_workflow" -> "启动工作流：${p("name") ?: p("id") ?: ""}"
+            // 历史对话
+            "list_conversations" -> "查询历史对话列表"
+            "get_conversation" -> "查看历史对话：${p("id") ?: ""}"
             else -> "调用工具：$toolName"
         }
     }

@@ -36,6 +36,7 @@ class NoticeScheduler @Inject constructor(
 
     companion object {
         const val EXTRA_ID = "notice_id"
+        const val EXTRA_OPEN_INBOX = "open_notice_inbox"
         private const val CHANNEL_ID = "agent_notices"
         private const val TAG = "AgentNotice"
     }
@@ -130,6 +131,8 @@ class NoticeScheduler @Inject constructor(
         ensureChannel()
         val tapIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            // 信息岛：点通知直接进首页助理动态，而不是停在首页卡片列表
+            putExtra(EXTRA_OPEN_INBOX, true)
         }
         val contentIntent = PendingIntent.getActivity(
             context,

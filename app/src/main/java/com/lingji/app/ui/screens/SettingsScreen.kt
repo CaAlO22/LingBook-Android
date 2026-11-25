@@ -6,8 +6,10 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Base64
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -26,14 +28,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.FileUpload
-import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Psychology
-import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -55,6 +58,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,9 +70,9 @@ import androidx.compose.ui.unit.sp
 import com.lingji.app.R
 import com.lingji.app.data.remote.UpdateSource
 import com.lingji.app.data.repository.ChangelogRepository
-import com.lingji.app.domain.model.AISettings
 import com.lingji.app.domain.model.HomePageMode
 import com.lingji.app.domain.model.ModelConfig
+import com.lingji.app.domain.model.displayName
 import com.lingji.app.ui.components.DeleteConfirmDialog
 import com.lingji.app.ui.screens.changelog.ChangelogDialog
 import com.lingji.app.ui.settings.ModelConfigEditorDialog
@@ -80,10 +84,12 @@ import com.lingji.app.ui.theme.NotoSerifCJKsc
 import com.lingji.app.ui.viewmodel.CheckMessage
 import com.lingji.app.ui.viewmodel.SubjectViewModel
 import com.lingji.app.ui.viewmodel.UpdateViewModel
-import androidx.hilt.navigation.compose.hiltViewModel
 import kotlinx.coroutines.launch
 import java.io.ByteArrayOutputStream
 import kotlin.math.roundToInt
+
+/** 设置页层级：根索引 + 四个二级页，避免单页滚动过长。 */
+private enum class SettingsPage { ROOT, MODELS, SYNC, ASSISTANT, APP }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -100,6 +106,7 @@ fun SettingsScreen(
     // 信息岛：内容绘制到导航栏之下，用底部留白让末尾设置项不被小白条遮挡。
     val density = LocalDensity.current
     val navBarBottom = with(density) { WindowInsets.navigationBars.getBottom(this).toDp() }
+    var page by rememberSaveable { mutableStateOf(SettingsPage.ROOT) }
     var testResult by remember { mutableStateOf("") }
     var assistantTestResult by remember { mutableStateOf("") }
     var showModelEditor by remember { mutableStateOf(false) }
@@ -112,6 +119,13 @@ fun SettingsScreen(
     val scope = rememberCoroutineScope()
     val isCheckingUpdate by updateViewModel.isChecking.collectAsState()
     val updateCheckMessage by updateViewModel.checkMessage.collectAsState()
+
+    // 二级页内返回先回索引，再退出设置
+    BackHandler(enabled = page != SettingsPage.ROOT) { page = SettingsPage.ROOT }
+
+    // 切换分组时回到顶部，避免沿用上一页的滚动位置
+    val scrollState = rememberScrollState()
+    androidx.compose.runtime.LaunchedEffect(page) { scrollState.scrollTo(0) }
 
     androidx.compose.runtime.LaunchedEffect(updateCheckMessage) {
         val msg = updateCheckMessage ?: return@LaunchedEffect
@@ -144,32 +158,52 @@ fun SettingsScreen(
             TopAppBar(
                 modifier = Modifier.statusBarsPadding(),
                 title = {
+                    val titleRes = when (page) {
+                        SettingsPage.ROOT -> R.string.settings_title
+                        SettingsPage.MODELS -> R.string.settings_group_models
+                        SettingsPage.SYNC -> R.string.sync_settings
+                        SettingsPage.ASSISTANT -> R.string.settings_group_assistant
+                        SettingsPage.APP -> R.string.settings_group_app
+                    }
                     Text(
-                        text = stringResource(R.string.settings_title),
-                        style = MaterialTheme.typography.headlineLarge.copy(
-                            fontFamily = NotoSerifCJKsc,
-                            fontSize = 40.sp,
-                            letterSpacing = (-0.03).sp
-                        )
+                        text = stringResource(titleRes),
+                        style = if (page == SettingsPage.ROOT) {
+                            MaterialTheme.typography.headlineLarge.copy(
+                                fontFamily = NotoSerifCJKsc,
+                                fontSize = 40.sp,
+                                letterSpacing = (-0.03).sp
+                            )
+                        } else {
+                            MaterialTheme.typography.headlineSmall.copy(
+                                fontFamily = NotoSerifCJKsc,
+                                fontSize = 26.sp,
+                                letterSpacing = (-0.02).sp
+                            )
+                        }
                     )
                 },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
+                    IconButton(onClick = {
+                        if (page == SettingsPage.ROOT) onBack() else page = SettingsPage.ROOT
+                    }) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
                     }
                 },
                 actions = {
-                    TextButton(
-                        onClick = {
-                            viewModel.saveSettings(settings)
-                            Toast.makeText(
-                                context,
-                                R.string.settings_saved,
-                                Toast.LENGTH_SHORT
-                            ).show()
+                    // 模型配置多为即时保存，保存按钮仅作兜底，放在根页与模型页
+                    if (page == SettingsPage.ROOT || page == SettingsPage.MODELS) {
+                        TextButton(
+                            onClick = {
+                                viewModel.saveSettings(settings)
+                                Toast.makeText(
+                                    context,
+                                    R.string.settings_saved,
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        ) {
+                            Text(stringResource(R.string.save))
                         }
-                    ) {
-                        Text(stringResource(R.string.save))
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -182,7 +216,7 @@ fun SettingsScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(scrollState)
                 .padding(
                     start = 16.dp,
                     end = 16.dp,
@@ -191,428 +225,466 @@ fun SettingsScreen(
                 ),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // 模型配置：用户添加的模型列表
-            SettingsCard(title = stringResource(R.string.model_configs_title)) {
-                Text(
-                    text = stringResource(R.string.model_configs_description),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                    modifier = Modifier.padding(bottom = 8.dp)
-                )
-                if (uiState.modelConfigs.isEmpty()) {
-                    Text(
-                        text = stringResource(R.string.model_configs_empty),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(vertical = 8.dp)
+            when (page) {
+                SettingsPage.ROOT -> {
+                    val primaryName = uiState.modelConfigs
+                        .firstOrNull { it.id == settings.primaryModelId }?.displayName
+                        ?: stringResource(R.string.model_not_selected)
+                    val assistantName = uiState.modelConfigs
+                        .firstOrNull { it.id == settings.assistantModelId }?.displayName
+                        ?: stringResource(R.string.assistant_model_none)
+                    SettingsNavCard(
+                        title = stringResource(R.string.settings_group_models),
+                        subtitle = "$primaryName · $assistantName",
+                        onClick = { page = SettingsPage.MODELS }
                     )
-                } else {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        uiState.modelConfigs.forEach { config ->
-                            ModelConfigRow(
-                                config = config,
-                                isPrimary = config.id == settings.primaryModelId,
-                                isAssistant = config.id == settings.assistantModelId,
-                                onEdit = {
-                                    editingModelConfig = config
-                                    showModelEditor = true
+                    SettingsNavCard(
+                        title = stringResource(R.string.sync_settings),
+                        subtitle = stringResource(R.string.settings_group_sync_desc),
+                        onClick = { page = SettingsPage.SYNC }
+                    )
+                    SettingsNavCard(
+                        title = stringResource(R.string.settings_group_assistant),
+                        subtitle = stringResource(R.string.settings_group_assistant_desc),
+                        onClick = { page = SettingsPage.ASSISTANT }
+                    )
+
+                    // 首页设置：默认落地页（卡片列表 / 聚合），只有两个选项，留在索引页
+                    SettingsCard(title = stringResource(R.string.home_settings_title)) {
+                        Text(
+                            text = stringResource(R.string.home_settings_description),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                            modifier = Modifier.padding(bottom = 8.dp)
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilterChip(
+                                selected = settings.homePageMode == HomePageMode.CARD_LIST,
+                                onClick = { viewModel.saveSettings(settings.copy(homePageMode = HomePageMode.CARD_LIST)) },
+                                label = { Text(stringResource(R.string.home_mode_card_list)) }
+                            )
+                            FilterChip(
+                                selected = settings.homePageMode == HomePageMode.AGGREGATION,
+                                onClick = { viewModel.saveSettings(settings.copy(homePageMode = HomePageMode.AGGREGATION)) },
+                                label = { Text(stringResource(R.string.home_mode_aggregation)) }
+                            )
+                        }
+                    }
+
+                    SettingsNavCard(
+                        title = stringResource(R.string.settings_group_app),
+                        subtitle = stringResource(R.string.settings_group_app_desc),
+                        onClick = { page = SettingsPage.APP }
+                    )
+                }
+
+                SettingsPage.MODELS -> {
+                    // 模型配置：用户添加的模型列表
+                    SettingsCard(title = stringResource(R.string.model_configs_title)) {
+                        Text(
+                            text = stringResource(R.string.model_configs_description),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                            modifier = Modifier.padding(bottom = 8.dp)
+                        )
+                        if (uiState.modelConfigs.isEmpty()) {
+                            Text(
+                                text = stringResource(R.string.model_configs_empty),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(vertical = 8.dp)
+                            )
+                        } else {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                uiState.modelConfigs.forEach { config ->
+                                    ModelConfigRow(
+                                        config = config,
+                                        isPrimary = config.id == settings.primaryModelId,
+                                        isAssistant = config.id == settings.assistantModelId,
+                                        onEdit = {
+                                            editingModelConfig = config
+                                            showModelEditor = true
+                                        },
+                                        onDelete = { deletingModelConfig = config }
+                                    )
+                                }
+                            }
+                        }
+                        Button(
+                            onClick = {
+                                editingModelConfig = null
+                                showModelEditor = true
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 12.dp)
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = null)
+                            Text(
+                                text = stringResource(R.string.add_model),
+                                modifier = Modifier.padding(start = 8.dp)
+                            )
+                        }
+                    }
+
+                    // 主模型配置
+                    SettingsCard(title = stringResource(R.string.primary_model_config)) {
+                        if (uiState.modelConfigs.isEmpty()) {
+                            Text(
+                                text = stringResource(R.string.primary_model_empty),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        } else {
+                            ModelConfigPicker(
+                                label = stringResource(R.string.primary_model),
+                                configs = uiState.modelConfigs,
+                                selectedId = settings.primaryModelId,
+                                onSelect = { viewModel.selectPrimaryModel(it) }
+                            )
+                            AgentTemperatureSetting(
+                                value = settings.agentTemperature,
+                                onChange = { viewModel.saveSettings(settings.copy(agentTemperature = it)) }
+                            )
+                            Button(
+                                onClick = {
+                                    testResult = ""
+                                    viewModel.testConnection { testResult = it.second }
                                 },
-                                onDelete = { deletingModelConfig = config }
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 8.dp)
+                            ) {
+                                Text(stringResource(R.string.test_connection))
+                            }
+                            Button(
+                                onClick = {
+                                    val base64 = context.getEmbeddedTestImageBase64()
+                                    if (base64 != null) {
+                                        testResult = context.getString(R.string.multimodal_test_pending)
+                                        viewModel.testMultimodalConnection(base64) { testResult = it.second }
+                                    } else {
+                                        testResult = "无法加载测试图片"
+                                    }
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 8.dp)
+                            ) {
+                                Text(stringResource(R.string.test_multimodal_connection))
+                            }
+                            if (testResult.isNotBlank()) {
+                                Text(
+                                    text = testResult,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = if (testResult.contains("成功") || testResult.contains("ok", ignoreCase = true)) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.error
+                                    },
+                                    modifier = Modifier.padding(top = 8.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    // 辅助模型配置
+                    SettingsCard(title = stringResource(R.string.assistant_model_config)) {
+                        Text(
+                            text = stringResource(R.string.assistant_model_description),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                            modifier = Modifier.padding(bottom = 8.dp)
+                        )
+                        if (uiState.modelConfigs.isEmpty()) {
+                            Text(
+                                text = stringResource(R.string.primary_model_empty),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        } else {
+                            ModelConfigPicker(
+                                label = stringResource(R.string.assistant_model),
+                                configs = uiState.modelConfigs,
+                                selectedId = settings.assistantModelId,
+                                noneLabel = stringResource(R.string.assistant_model_none),
+                                onSelect = { viewModel.selectAssistantModel(it) }
+                            )
+                            Button(
+                                onClick = {
+                                    assistantTestResult = ""
+                                    viewModel.testAssistantModelConnection { assistantTestResult = it.second }
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 8.dp)
+                            ) {
+                                Text(stringResource(R.string.test_connection))
+                            }
+                            Button(
+                                onClick = {
+                                    val base64 = context.getEmbeddedTestImageBase64()
+                                    if (base64 != null) {
+                                        assistantTestResult = context.getString(R.string.multimodal_test_pending)
+                                        viewModel.testAssistantMultimodalConnection(base64) { assistantTestResult = it.second }
+                                    } else {
+                                        assistantTestResult = "无法加载测试图片"
+                                    }
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 8.dp)
+                            ) {
+                                Text(stringResource(R.string.test_multimodal_connection))
+                            }
+                            if (assistantTestResult.isNotBlank()) {
+                                Text(
+                                    text = assistantTestResult,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = if (assistantTestResult.contains("成功") || assistantTestResult.contains("ok", ignoreCase = true)) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.error
+                                    },
+                                    modifier = Modifier.padding(top = 8.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                SettingsPage.SYNC -> {
+                    SettingsCard(title = stringResource(R.string.sync_settings)) {
+                        SyncSettingsContent()
+                    }
+                }
+
+                SettingsPage.ASSISTANT -> {
+                    // 3.0 助理能力：工作流 / 记忆 / MCP 三个管理入口
+                    SettingsCard(title = stringResource(R.string.settings_group_assistant)) {
+                        OutlinedButton(
+                            onClick = onOpenWorkflows,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.PlayArrow,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = stringResource(R.string.workflow_title),
+                                modifier = Modifier.padding(start = 8.dp)
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onOpenMemories,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Psychology,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = stringResource(R.string.memory_title),
+                                modifier = Modifier.padding(start = 8.dp)
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onOpenMcp,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Extension,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = stringResource(R.string.mcp_title),
+                                modifier = Modifier.padding(start = 8.dp)
+                            )
+                        }
+                    }
+
+                    // 信息岛：Agent 能力说明（首页 / 笔记内两处 Agent 的工具与任务）
+                    SettingsCard(title = stringResource(R.string.agent_guide_title)) {
+                        Text(
+                            text = stringResource(R.string.agent_guide_description),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                            modifier = Modifier.padding(bottom = 8.dp)
+                        )
+                        AgentGuideSection(
+                            title = stringResource(R.string.agent_guide_home_title),
+                            lines = listOf(
+                                stringResource(R.string.agent_guide_home_entry),
+                                stringResource(R.string.agent_guide_home_tools),
+                                stringResource(R.string.agent_guide_home_tasks)
+                            )
+                        )
+                        AgentGuideSection(
+                            title = stringResource(R.string.agent_guide_note_title),
+                            lines = listOf(
+                                stringResource(R.string.agent_guide_note_entry),
+                                stringResource(R.string.agent_guide_note_tools),
+                                stringResource(R.string.agent_guide_note_tasks)
+                            )
+                        )
+                        Text(
+                            text = stringResource(R.string.agent_guide_subagent),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                            modifier = Modifier.padding(top = 12.dp)
+                        )
+                    }
+                }
+
+                SettingsPage.APP -> {
+                    SettingsCard(title = stringResource(R.string.app_settings)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    importLauncher.launch(arrayOf("*/*"))
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.FileUpload,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = stringResource(R.string.import_ling_json),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(start = 4.dp)
+                                )
+                            }
+                            Button(
+                                onClick = {
+                                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    val text = clipboard.primaryClip?.getItemAt(0)?.text?.toString()
+                                    scope.launch {
+                                        val ok = if (text.isNullOrBlank()) {
+                                            false
+                                        } else {
+                                            viewModel.importSubject(text)
+                                        }
+                                        Toast.makeText(
+                                            context,
+                                            when {
+                                                text.isNullOrBlank() -> context.getString(R.string.clipboard_empty)
+                                                ok -> context.getString(R.string.import_success)
+                                                else -> context.getString(R.string.import_failed)
+                                            },
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.ContentPaste,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = stringResource(R.string.import_from_clipboard),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(start = 4.dp)
+                                )
+                            }
+                        }
+                        Button(
+                            onClick = { updateViewModel.checkForUpdate() },
+                            enabled = !isCheckingUpdate,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 12.dp)
+                        ) {
+                            if (isCheckingUpdate) {
+                                Text(stringResource(R.string.checking_update))
+                            } else {
+                                Icon(Icons.Default.SystemUpdate, contentDescription = null)
+                                Text(stringResource(R.string.check_update), modifier = Modifier.padding(start = 8.dp))
+                            }
+                        }
+                        // 历代更新日志：每个版本改了什么，全部内置在安装包里，离线可查
+                        OutlinedButton(
+                            onClick = { showChangelog = true },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.History,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = stringResource(R.string.changelog_button),
+                                modifier = Modifier.padding(start = 8.dp)
+                            )
+                        }
+                        // 更新检查源切换
+                        val updateSource by updateViewModel.updateSource.collectAsState()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = stringResource(R.string.update_source_label),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            FilterChip(
+                                selected = updateSource == UpdateSource.GITEE,
+                                onClick = { updateViewModel.setUpdateSource(UpdateSource.GITEE) },
+                                label = { Text("Gitee", style = MaterialTheme.typography.labelSmall) }
+                            )
+                            FilterChip(
+                                selected = updateSource == UpdateSource.GITHUB,
+                                onClick = { updateViewModel.setUpdateSource(UpdateSource.GITHUB) },
+                                label = { Text("GitHub", style = MaterialTheme.typography.labelSmall) }
+                            )
+                        }
+                        // 访问令牌：匿名调用接口会被限流，填入自己的令牌可提高额度
+                        UpdateTokenSettingsContent(viewModel = updateViewModel)
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Info,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = stringResource(R.string.app_info),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                                modifier = Modifier.padding(start = 6.dp)
                             )
                         }
                     }
                 }
-                Button(
-                    onClick = {
-                        editingModelConfig = null
-                        showModelEditor = true
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 12.dp)
-                ) {
-                    Icon(Icons.Default.Add, contentDescription = null)
-                    Text(
-                        text = stringResource(R.string.add_model),
-                        modifier = Modifier.padding(start = 8.dp)
-                    )
-                }
-            }
-
-            // 主模型配置
-            SettingsCard(title = stringResource(R.string.primary_model_config)) {
-                if (uiState.modelConfigs.isEmpty()) {
-                    Text(
-                        text = stringResource(R.string.primary_model_empty),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                } else {
-                    ModelConfigPicker(
-                        label = stringResource(R.string.primary_model),
-                        configs = uiState.modelConfigs,
-                        selectedId = settings.primaryModelId,
-                        onSelect = { viewModel.selectPrimaryModel(it) }
-                    )
-                    AgentTemperatureSetting(
-                        value = settings.agentTemperature,
-                        onChange = { viewModel.saveSettings(settings.copy(agentTemperature = it)) }
-                    )
-                    Button(
-                        onClick = {
-                            testResult = ""
-                            viewModel.testConnection { testResult = it.second }
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 8.dp)
-                    ) {
-                        Text(stringResource(R.string.test_connection))
-                    }
-                    Button(
-                        onClick = {
-                            val base64 = context.getEmbeddedTestImageBase64()
-                            if (base64 != null) {
-                                testResult = context.getString(R.string.multimodal_test_pending)
-                                viewModel.testMultimodalConnection(base64) { testResult = it.second }
-                            } else {
-                                testResult = "无法加载测试图片"
-                            }
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 8.dp)
-                    ) {
-                        Text(stringResource(R.string.test_multimodal_connection))
-                    }
-                    if (testResult.isNotBlank()) {
-                        Text(
-                            text = testResult,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = if (testResult.contains("成功") || testResult.contains("ok", ignoreCase = true)) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.error
-                            },
-                            modifier = Modifier.padding(top = 8.dp)
-                        )
-                    }
-                }
-            }
-
-            // 辅助模型配置
-            SettingsCard(title = stringResource(R.string.assistant_model_config)) {
-                Text(
-                    text = stringResource(R.string.assistant_model_description),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                    modifier = Modifier.padding(bottom = 8.dp)
-                )
-                if (uiState.modelConfigs.isEmpty()) {
-                    Text(
-                        text = stringResource(R.string.primary_model_empty),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                } else {
-                    ModelConfigPicker(
-                        label = stringResource(R.string.assistant_model),
-                        configs = uiState.modelConfigs,
-                        selectedId = settings.assistantModelId,
-                        noneLabel = stringResource(R.string.assistant_model_none),
-                        onSelect = { viewModel.selectAssistantModel(it) }
-                    )
-                    Button(
-                        onClick = {
-                            assistantTestResult = ""
-                            viewModel.testAssistantModelConnection { assistantTestResult = it.second }
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 8.dp)
-                    ) {
-                        Text(stringResource(R.string.test_connection))
-                    }
-                    Button(
-                        onClick = {
-                            val base64 = context.getEmbeddedTestImageBase64()
-                            if (base64 != null) {
-                                assistantTestResult = context.getString(R.string.multimodal_test_pending)
-                                viewModel.testAssistantMultimodalConnection(base64) { assistantTestResult = it.second }
-                            } else {
-                                assistantTestResult = "无法加载测试图片"
-                            }
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 8.dp)
-                    ) {
-                        Text(stringResource(R.string.test_multimodal_connection))
-                    }
-                    if (assistantTestResult.isNotBlank()) {
-                        Text(
-                            text = assistantTestResult,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = if (assistantTestResult.contains("成功") || assistantTestResult.contains("ok", ignoreCase = true)) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.error
-                            },
-                            modifier = Modifier.padding(top = 8.dp)
-                        )
-                    }
-                }
-            }
-
-            // 首页设置：默认落地页（卡片列表 / 聚合）
-            SettingsCard(title = stringResource(R.string.home_settings_title)) {
-                Text(
-                    text = stringResource(R.string.home_settings_description),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                    modifier = Modifier.padding(bottom = 8.dp)
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = settings.homePageMode == HomePageMode.CARD_LIST,
-                        onClick = { viewModel.saveSettings(settings.copy(homePageMode = HomePageMode.CARD_LIST)) },
-                        label = { Text(stringResource(R.string.home_mode_card_list)) }
-                    )
-                    FilterChip(
-                        selected = settings.homePageMode == HomePageMode.AGGREGATION,
-                        onClick = { viewModel.saveSettings(settings.copy(homePageMode = HomePageMode.AGGREGATION)) },
-                        label = { Text(stringResource(R.string.home_mode_aggregation)) }
-                    )
-                }
-            }
-
-            // 云同步
-            SettingsCard(title = stringResource(R.string.sync_settings)) {
-                SyncSettingsContent()
-            }
-
-            SettingsCard(title = stringResource(R.string.app_settings)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Button(
-                        onClick = {
-                            importLauncher.launch(arrayOf("*/*"))
-                        },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.FileUpload,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Text(
-                            text = stringResource(R.string.import_ling_json),
-                            style = MaterialTheme.typography.labelMedium,
-                            maxLines = 1,
-                            modifier = Modifier.padding(start = 4.dp)
-                        )
-                    }
-                    Button(
-                        onClick = {
-                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            val text = clipboard.primaryClip?.getItemAt(0)?.text?.toString()
-                            scope.launch {
-                                val ok = if (text.isNullOrBlank()) {
-                                    false
-                                } else {
-                                    viewModel.importSubject(text)
-                                }
-                                Toast.makeText(
-                                    context,
-                                    when {
-                                        text.isNullOrBlank() -> context.getString(R.string.clipboard_empty)
-                                        ok -> context.getString(R.string.import_success)
-                                        else -> context.getString(R.string.import_failed)
-                                    },
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            }
-                        },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.ContentPaste,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Text(
-                            text = stringResource(R.string.import_from_clipboard),
-                            style = MaterialTheme.typography.labelMedium,
-                            maxLines = 1,
-                            modifier = Modifier.padding(start = 4.dp)
-                        )
-                    }
-                }
-                Button(
-                    onClick = { updateViewModel.checkForUpdate() },
-                    enabled = !isCheckingUpdate,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 12.dp)
-                ) {
-                    if (isCheckingUpdate) {
-                        Text(stringResource(R.string.checking_update))
-                    } else {
-                        Icon(Icons.Default.SystemUpdate, contentDescription = null)
-                        Text(stringResource(R.string.check_update), modifier = Modifier.padding(start = 8.dp))
-                    }
-                }
-                // 历代更新日志：每个版本改了什么，全部内置在安装包里，离线可查
-                OutlinedButton(
-                    onClick = { showChangelog = true },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 8.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.History,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Text(
-                        text = stringResource(R.string.changelog_button),
-                        modifier = Modifier.padding(start = 8.dp)
-                    )
-                }
-                // 3.0 助理：手机操控工作流管理入口
-                OutlinedButton(
-                    onClick = onOpenWorkflows,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 8.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.PlayArrow,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Text(
-                        text = stringResource(R.string.workflow_title),
-                        modifier = Modifier.padding(start = 8.dp)
-                    )
-                }
-                // 3.0 助理：记忆管理入口
-                OutlinedButton(
-                    onClick = onOpenMemories,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 8.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Psychology,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Text(
-                        text = stringResource(R.string.memory_title),
-                        modifier = Modifier.padding(start = 8.dp)
-                    )
-                }
-                // 3.0 助理：MCP 服务器入口
-                OutlinedButton(
-                    onClick = onOpenMcp,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 8.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Extension,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Text(
-                        text = stringResource(R.string.mcp_title),
-                        modifier = Modifier.padding(start = 8.dp)
-                    )
-                }
-                // 更新检查源切换
-                val updateSource by updateViewModel.updateSource.collectAsState()
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = stringResource(R.string.update_source_label),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    FilterChip(
-                        selected = updateSource == UpdateSource.GITEE,
-                        onClick = { updateViewModel.setUpdateSource(UpdateSource.GITEE) },
-                        label = { Text("Gitee", style = MaterialTheme.typography.labelSmall) }
-                    )
-                    FilterChip(
-                        selected = updateSource == UpdateSource.GITHUB,
-                        onClick = { updateViewModel.setUpdateSource(UpdateSource.GITHUB) },
-                        label = { Text("GitHub", style = MaterialTheme.typography.labelSmall) }
-                    )
-                }
-                // 访问令牌：匿名调用接口会被限流，填入自己的令牌可提高额度
-                UpdateTokenSettingsContent(viewModel = updateViewModel)
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Info,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Text(
-                        text = stringResource(R.string.app_info),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                        modifier = Modifier.padding(start = 6.dp)
-                    )
-                }
-            }
-
-            // 信息岛：Agent 能力说明（首页 / 笔记内两处 Agent 的工具与任务）
-            SettingsCard(title = stringResource(R.string.agent_guide_title)) {
-                Text(
-                    text = stringResource(R.string.agent_guide_description),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                    modifier = Modifier.padding(bottom = 8.dp)
-                )
-                AgentGuideSection(
-                    title = stringResource(R.string.agent_guide_home_title),
-                    lines = listOf(
-                        stringResource(R.string.agent_guide_home_entry),
-                        stringResource(R.string.agent_guide_home_tools),
-                        stringResource(R.string.agent_guide_home_tasks)
-                    )
-                )
-                AgentGuideSection(
-                    title = stringResource(R.string.agent_guide_note_title),
-                    lines = listOf(
-                        stringResource(R.string.agent_guide_note_entry),
-                        stringResource(R.string.agent_guide_note_tools),
-                        stringResource(R.string.agent_guide_note_tasks)
-                    )
-                )
-                Text(
-                    text = stringResource(R.string.agent_guide_subagent),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                    modifier = Modifier.padding(top = 12.dp)
-                )
             }
 
             if (showChangelog) {
@@ -651,6 +723,52 @@ fun SettingsScreen(
             }
 
             Spacer(modifier = Modifier.height(24.dp))
+        }
+    }
+}
+
+/** 索引页的分组入口卡：标题 + 摘要，点击进入二级页。 */
+@Composable
+private fun SettingsNavCard(
+    title: String,
+    subtitle: String,
+    onClick: () -> Unit
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 0.dp,
+        shadowElevation = 1.dp,
+        border = androidx.compose.foundation.BorderStroke(
+            1.dp,
+            MaterialTheme.colorScheme.outlineVariant
+        )
+    ) {
+        Row(
+            modifier = Modifier.padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                    modifier = Modifier.padding(top = 4.dp)
+                )
+            }
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+            )
         }
     }
 }

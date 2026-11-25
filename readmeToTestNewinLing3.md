@@ -15,7 +15,7 @@
 | 定时通知 notice（user/self 双轨） | `data/reminder/NoticeScheduler.kt`、`NoticeExecutionService.kt`、`domain/tool/notice/NoticeTools.kt` | `agent_notices` |
 | 手机操控 Tier1 Intent | `domain/tool/phone/PhoneTools.kt` | — |
 | 手机操控 Tier2 无障碍 | `data/phone/LingjiAccessibilityService.kt`、`domain/tool/phone/ScreenTools.kt` | — |
-| 手机操控 Tier3 截屏视觉 | `data/phone/ScreenCaptureService.kt`、`domain/tool/phone/ScreenshotTool.kt`、`data/remote/ScreenshotInjection.kt` | — |
+| 手机操控 Tier3 截屏视觉 | `data/phone/ScreenCaptureService.kt`、`domain/tool/phone/ScreenshotTool.kt`、`data/remote/ToolImageInjection.kt` | — |
 | 工作流（Markdown 节点图） | `domain/workflow/WorkflowRunner.kt`、`NodeControlTools.kt`、`WorkflowMarkdown.kt`、`domain/tool/workflow/WorkflowTools.kt`、`ui/screens/WorkflowScreens.kt` | `agent_workflows`、`workflow_nodes`、`workflow_runs`、`workflow_run_messages` |
 | 记忆管理页 | `ui/screens/MemoryScreen.kt`、`ui/viewmodel/MemoryViewModel.kt` | `agent_memories` |
 | MCP 接入（Streamable HTTP） | `data/mcp/McpClient.kt`、`McpManager.kt`、`ui/screens/McpScreen.kt` | `mcp_servers` |
@@ -146,6 +146,8 @@ adb shell settings put secure accessibility_enabled 0
 2. 成功后截图作为多模态消息注入，模型下一轮按坐标 tap。
 3. 无视觉模型时 screenshot 返回 INVALID_PARAMETER；未授权返回 SCREEN_CAPTURE_DISABLED 并置位弹窗。
 4. 验证注入：logcat 无崩溃，模型回复应描述屏幕内容。
+5. **聊天发图渲染**：首页对话发送图片，气泡直接渲染图片（Markdown data URI，MarkdownView 支持），
+   随消息落库，切换会话再回读仍可见（不再是「[附N张图片]」占位）。
 
 ## 5. 工作流
 
@@ -227,7 +229,7 @@ INSERT INTO workflow_nodes VALUES ('n2', 'wf-test', 1, '询问用户',
   当前节点图示作为首条多模态 user 消息注入。
 - 节点工具集 = 代理者对应工具（WorkflowAgents 注册表）+ go_next/abort/ask_user/wait。
 - 运行状态机：running→(paused⇄running)→done/aborted/failed；currentNodeName 落库。
-- 截图经 ScreenshotInjection 注入节点上下文（每运行独立图片编号）。
+- 截图经 ToolImageInjection 注入节点上下文（每运行独立图片编号）。
 
 ## 6. MCP 服务器
 
@@ -247,7 +249,8 @@ JSON-RPC 2.0 POST，Accept 双声明，响应兼容普通 JSON 与 SSE 流，`Mc
 1. 已连接服务器的工具以 `mcp__<服务器名>__<工具名>` 命名动态并入 `ToolRegistry.toOpenAITools()`，
    description 带 `[MCP:服务器名]` 前缀；首页助理与子代理可见，单笔记作用域不含。
 2. 对话触发 MCP 工具 → `executeTool` 按前缀路由 `McpManager.execute` → tools/call。
-3. 结果扁平化为文本（text 拼接；image 占位；structuredContent 附 JSON）；
+3. 结果扁平化为文本（text 拼接；structuredContent 附 JSON）；image 内容转 data URI 存入对话图片存储，
+   结果 JSON 带 image_numbers，由 `ToolImageInjection` 注入多模态消息供视觉模型查看（与 screenshot 同一机制）；
    服务器 isError 或 JSON-RPC error → "Error:" 前缀，agent 如实告知。
 4. 断开/禁用后调用 → MCP_NOT_CONNECTED 结构化错误，引导用户去设置重连。
 5. 编辑服务器 URL/Token 后旧连接断开并重连；删除即断开并移除工具。
@@ -259,9 +262,8 @@ JSON-RPC 2.0 POST，Accept 双声明，响应兼容普通 JSON 与 SSE 流，`Mc
 - 小模型看截图点坐标错误率高：控件树优先，截图补盲。
 - notice 第一版不支持重复；工作流节点 pause 后恢复会重建节点上下文（携带用户回答），不保留暂停前的节点内历史。
 - 截屏授权一次对应一个捕获会话；从通知栏停止后需重新授权。
-- 工作流执行页留言图片用 Coil 渲染 data URI；首页聊天气泡目前仍不渲染用户发图（显示「[附N张图片]」占位），属遗留项。
-- MCP 仅支持 Streamable HTTP 传输；不支持 stdio/WebSocket；MCP 返回的图片暂以占位文本表示；
-  服务器需自行处理 CORS 不适用（原生 OkHttp 直连），但 HTTPS 证书需有效。
+- MCP 仅支持 Streamable HTTP 传输；不支持 stdio/WebSocket；HTTPS 证书需有效。
+- 聊天发图与 MCP 图片以 base64 随消息存库（与笔记图片同一实践），大量高清图会增大数据库与云同步体积。
 
 ## 8. 测试后清理
 

@@ -136,9 +136,18 @@ fun SubjectGalleryScreen(
     viewModel: SubjectViewModel,
     onSubjectClick: (String) -> Unit,
     onFolderClick: (String) -> Unit = {},
-    onOpenSettings: () -> Unit
+    onOpenSettings: () -> Unit,
+    openNoticeInbox: Boolean = false,
+    onNoticeInboxConsumed: () -> Unit = {}
 ) {
     val uiState by viewModel.uiState.collectAsState()
+    // 信息岛：点助理提醒通知直达首页助理动态
+    LaunchedEffect(openNoticeInbox) {
+        if (openNoticeInbox) {
+            viewModel.openNoticeInboxChat()
+            onNoticeInboxConsumed()
+        }
+    }
     var showAddDialog by remember { mutableStateOf(false) }
     // 信息岛：待创建的待办标题，确定重复规则后才真正写入
     var pendingTodoCreate by remember { mutableStateOf<String?>(null) }
@@ -747,6 +756,9 @@ fun SubjectGalleryScreen(
             onDeleteFragment = { viewModel.removeHomeFragment(it) },
             onOrganizeFragments = { viewModel.organizeHomeFragments() },
             onDismiss = { viewModel.toggleHomeChat() },
+            onExportConversation = { uri, onResult ->
+                viewModel.exportCurrentConversation(uri, onResult)
+            },
             supportsVision = ProviderRegistry.supportsVision(uiState.settings.provider, uiState.settings.modelName)
         )
     }

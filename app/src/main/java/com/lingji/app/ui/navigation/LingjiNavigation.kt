@@ -47,6 +47,7 @@ import androidx.navigation.navArgument
 import com.lingji.app.ui.components.AiRunningIsland
 import com.lingji.app.ui.screens.FolderScreen
 import com.lingji.app.ui.screens.FragmentSubjectScreen
+import com.lingji.app.ui.viewmodel.AiIslandLine
 import com.lingji.app.ui.viewmodel.UpdateViewModel
 import com.lingji.app.ui.screens.NotebookSubjectScreen
 import com.lingji.app.ui.screens.SettingsScreen
@@ -247,7 +248,11 @@ private fun DeviceRoundedPage(radius: Dp, content: @Composable () -> Unit) {
 }
 
 @Composable
-fun LingjiNavigation(updateViewModel: UpdateViewModel) {
+fun LingjiNavigation(
+    updateViewModel: UpdateViewModel,
+    openNoticeInbox: Boolean = false,
+    onNoticeInboxConsumed: () -> Unit = {}
+) {
     val navController = rememberNavController()
     val viewModel: SubjectViewModel = hiltViewModel()
     val uiState by viewModel.uiState.collectAsState()
@@ -427,7 +432,9 @@ fun LingjiNavigation(updateViewModel: UpdateViewModel) {
                         onFolderClick = { folderId ->
                             navController.navigate("folder/$folderId")
                         },
-                        onOpenSettings = { navController.navigate("settings") }
+                        onOpenSettings = { navController.navigate("settings") },
+                        openNoticeInbox = openNoticeInbox,
+                        onNoticeInboxConsumed = onNoticeInboxConsumed
                     )
                 }
             }
@@ -535,11 +542,24 @@ fun LingjiNavigation(updateViewModel: UpdateViewModel) {
             }
         }
 
+        // 手机操控工作流执行时，AI 岛展示【任务名称】中的【节点名称】
+        val showWorkflow = !uiState.isProcessing &&
+            uiState.workflowRunning &&
+            uiState.workflowNodeName.isNotBlank()
         AiRunningIsland(
-            visible = uiState.isProcessing,
-            title = uiState.processingMessage ?: "AI 运行中…",
-            lines = uiState.aiIslandLines,
+            visible = uiState.isProcessing || showWorkflow,
+            title = if (uiState.isProcessing) {
+                uiState.processingMessage ?: "AI 运行中…"
+            } else {
+                "手机操控中…"
+            },
+            lines = if (uiState.isProcessing) {
+                uiState.aiIslandLines
+            } else {
+                listOf(AiIslandLine("【${uiState.workflowTaskName}】中的【${uiState.workflowNodeName}】"))
+            },
             onStop = { viewModel.stopAiProcessing() },
+            showStop = uiState.isProcessing,
             modifier = Modifier.align(Alignment.TopCenter)
         )
     }

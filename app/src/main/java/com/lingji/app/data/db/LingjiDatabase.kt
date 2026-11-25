@@ -569,7 +569,8 @@ abstract class LingjiDatabase : RoomDatabase() {
                         "createdAt INTEGER NOT NULL, " +
                         "updatedAt INTEGER NOT NULL)"
                 )
-                db.execSQL("CREATE INDEX IF NOT EXISTS index_workflow_nodes_workflowId ON workflow_nodes(workflowId)")
+                // 注意：先 DROP 旧表再建索引。旧索引随 RENAME 仍挂在 workflow_nodes_old 上，
+                // 若提前 CREATE INDEX IF NOT EXISTS 会因同名索引已存在而跳过，随后 DROP 旧表把索引一并删除。
                 val rows = mutableListOf<Array<Any?>>()
                 db.query("SELECT * FROM workflow_nodes_old ORDER BY workflowId, orderIndex").use { cursor ->
                     while (cursor.moveToNext()) {
@@ -612,6 +613,7 @@ abstract class LingjiDatabase : RoomDatabase() {
                     )
                 }
                 db.execSQL("DROP TABLE workflow_nodes_old")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_workflow_nodes_workflowId ON workflow_nodes(workflowId)")
                 db.execSQL("ALTER TABLE workflow_runs ADD COLUMN currentNodeName TEXT NOT NULL DEFAULT ''")
             }
         }

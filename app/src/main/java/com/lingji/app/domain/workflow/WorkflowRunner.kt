@@ -3,6 +3,7 @@ package com.lingji.app.domain.workflow
 import com.google.gson.Gson
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
+import com.lingji.app.data.agent.AgentRunStatusStore
 import com.lingji.app.data.db.dao.WorkflowDao
 import com.lingji.app.data.db.dao.WorkflowRunDao
 import com.lingji.app.data.db.entities.AgentWorkflowEntity
@@ -10,7 +11,7 @@ import com.lingji.app.data.db.entities.WorkflowNodeEntity
 import com.lingji.app.data.db.entities.WorkflowRunEntity
 import com.lingji.app.data.db.entities.WorkflowRunMessageEntity
 import com.lingji.app.data.remote.LLMService
-import com.lingji.app.data.remote.ScreenshotInjection
+import com.lingji.app.data.remote.ToolImageInjection
 import com.lingji.app.data.remote.models.ChatMessage
 import com.lingji.app.data.remote.models.ImageContentPart
 import com.lingji.app.data.remote.models.ImageUrl
@@ -48,7 +49,8 @@ class WorkflowRunner @Inject constructor(
     private val toolRegistry: ToolRegistry,
     private val workflowDao: WorkflowDao,
     private val runDao: WorkflowRunDao,
-    private val noticeScheduler: NoticeScheduler
+    private val noticeScheduler: NoticeScheduler,
+    private val agentRunStatusStore: AgentRunStatusStore
 ) {
     companion object {
         private const val NODE_MAX_ITERATIONS = 16
@@ -83,6 +85,7 @@ class WorkflowRunner @Inject constructor(
             )
         )
         log(runId, 0, "system", "▶ 开始工作流「${workflow.name}」（${nodes.size} 个节点，入口：${nodes.first().name}）")
+        agentRunStatusStore.syncWorkflow(true, workflow.name, nodes.first().name)
         activeRuns[runId] = scope.launch { executeRun(runId, resumeAnswer = null) }
         return runId
     }
@@ -93,6 +96,8 @@ class WorkflowRunner @Inject constructor(
         if (run.status != "paused" || activeRuns.containsKey(runId)) return false
         log(runId, run.currentNodeIndex, "user", answer)
         runDao.updateProgress(runId, run.currentNodeIndex, run.currentNodeName, run.handoff, "running", System.currentTimeMillis())
+        val workflowName = workflowDao.getByIdOnce(run.workflowId)?.name ?: "手机操控"
+        agentRunStatusStore.syncWorkflow(true, workflowName, run.currentNodeName)
         activeRuns[runId] = scope.launch { executeRun(runId, resumeAnswer = answer) }
         return true
     }
@@ -110,6 +115,7 @@ class WorkflowRunner @Inject constructor(
         if (run.status == "running" || run.status == "paused") {
             runDao.finish(runId, "aborted", System.currentTimeMillis())
             log(runId, run.currentNodeIndex, "system", "⏹ 用户终止了执行")
+            agentRunStatusStore.syncWorkflow(false)
         }
     }
 
@@ -157,6 +163,7 @@ class WorkflowRunner @Inject constructor(
                 }
                 runDao.updateProgress(runId, node.orderIndex, currentName, handoff, "running", System.currentTimeMillis())
                 log(runId, node.orderIndex, "system", "▶ 节点「$currentName」（第 $visits 次进入）")
+                agentRunStatusStore.syncWorkflow(true, workflow.name, currentName)
                 when (val outcome = runNode(runId, workflow, nodes, parsedByName, node, parsed, handoff, answer)) {
                     is NodeSignal.Next -> {
                         handoff = outcome.handoff
@@ -169,6 +176,7 @@ class WorkflowRunner @Inject constructor(
                     }
                     is NodeSignal.Paused -> {
                         runDao.setPaused(runId, outcome.question, outcome.image, System.currentTimeMillis())
+                        agentRunStatusStore.syncWorkflow(false)
                         return
                     }
                     is NodeSignal.Aborted -> {
@@ -254,7 +262,7 @@ class WorkflowRunner @Inject constructor(
                 val result = controlTools.find { it.name == name }?.execute(params)
                     ?: toolRegistry.executeTool(name, params)
                 messages.add(ChatMessage("tool", result, toolCallId = tc.id))
-                ScreenshotInjection.maybeInject(name, result, imageStore, gson, messages)
+                ToolImageInjection.maybeInject(result, imageStore, gson, messages)
                 if (name == "screenshot") {
                     parseImageNumber(result)?.let { n ->
                         imageStore.getImage(n)?.let { log(runId, node.orderIndex, "agent", "屏幕截图 #$n", it) }
@@ -297,11 +305,14 @@ class WorkflowRunner @Inject constructor(
 - 达成当前节点的结束条件后调用 go_next，node 必须取自本节点「下个节点名称」（${parsed.nextTargets.joinToString(" / ")}），handoff 写清屏幕状态与目标节点需知事实；「结束」表示完成工作流。未达成条件禁止跳转。
 - 同一动作失败两次就换策略；仍无望则 abort 说明原因，不要空转。
 - 需要用户决策或信息时 ask_user（可附截图编号），流程会暂停等待回答。
-- 页面加载/应用启动用 wait 等待，不要连续空点。""".trimIndent()
+- 点击、滑动、返回可能触发界面切换或加载：需要确认跳转结果时，截图必须带 wait_ms=1000~2000 延时；仍是旧画面就加大 wait_ms 重拍，确认画面确实未变化前不要补点同一位置。
+- 页面加载/应用启动用 wait 等待，不要连续空点。
+- 游戏、画布等没有控件树的界面，先用 screenshot 定位，再用 swipe 的坐标模式滑动；需要慢速拖动时加大 duration_ms。""".trimIndent()
         )
     }
 
     private suspend fun finish(runId: String, status: String, summary: String) {
+        agentRunStatusStore.syncWorkflow(false)
         runDao.finish(runId, status, System.currentTimeMillis())
         val run = runDao.getByIdOnce(runId)
         val workflowName = run?.let { workflowDao.getByIdOnce(it.workflowId)?.name } ?: "工作流"

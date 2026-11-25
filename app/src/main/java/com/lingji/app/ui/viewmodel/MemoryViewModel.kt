@@ -52,7 +52,7 @@ class MemoryViewModel @Inject constructor(
                 }
                 dao.insert(AgentMemoryEntity(UUID.randomUUID().toString(), text, category, now, now))
             } else {
-                dao.updateContent(id, text, now)
+                dao.update(id, text, category, now)
             }
             load()
         }

@@ -5,7 +5,9 @@ import com.google.gson.JsonObject
 import com.lingji.app.data.db.dao.McpServerDao
 import com.lingji.app.data.db.entities.McpServerEntity
 import com.lingji.app.domain.tool.ToolErrorCode
+import com.lingji.app.domain.tool.buildJsonArray
 import com.lingji.app.domain.tool.buildJsonObject
+import com.lingji.app.domain.tool.image.ConversationImageStore
 import com.lingji.app.domain.tool.toolError
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -21,7 +23,8 @@ import javax.inject.Singleton
  */
 @Singleton
 class McpManager @Inject constructor(
-    private val serverDao: McpServerDao
+    private val serverDao: McpServerDao,
+    private val imageStore: ConversationImageStore
 ) {
     data class ServerState(val status: String, val message: String, val toolCount: Int)
 
@@ -105,7 +108,19 @@ class McpManager @Inject constructor(
                     "suggestion" to "请用户在 设置 → MCP 服务器 中重新连接"
                 )
             return try {
-                client.callTool(tool.name, params)
+                val result = client.callTool(tool.name, params)
+                when {
+                    result.isError -> "Error: ${result.text}"
+                    result.images.isEmpty() -> result.text
+                    else -> {
+                        // 图片存入对话图片存储，结果带编号，由 ToolImageInjection 注入多模态消息
+                        val numbers = imageStore.addImages(result.images)
+                        buildJsonObject {
+                            "text" to result.text
+                            "image_numbers" to buildJsonArray { numbers.forEach { +it } }
+                        }.toString()
+                    }
+                }
             } catch (t: Throwable) {
                 toolError(
                     ToolErrorCode.MCP_CALL_FAILED,

@@ -25,6 +25,17 @@ import com.lingji.app.R
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+/** 一帧截图：压缩后的图片尺寸 + 原始屏幕尺寸，供工具层把图片坐标换算回屏幕坐标。 */
+data class CapturedFrame(
+    val dataUri: String,
+    val imageWidth: Int,
+    val imageHeight: Int,
+    val screenWidth: Int,
+    val screenHeight: Int
+)
 
 /**
  * 屏幕捕获前台服务（mediaProjection 类型）。用户授权后常驻，
@@ -40,6 +51,9 @@ class ScreenCaptureService : Service() {
         private const val EXTRA_RESULT_CODE = "result_code"
         private const val EXTRA_RESULT_DATA = "result_data"
 
+        /** 视觉模型不需要全分辨率：短边压到 720px 足够看清界面，token 与上传体积显著下降。 */
+        private const val MAX_SHORT_EDGE = 720
+
         @Volatile
         var isActive: Boolean = false
             private set
@@ -54,8 +68,8 @@ class ScreenCaptureService : Service() {
             ContextCompat.startForegroundService(context, intent)
         }
 
-        /** 取最新一帧，返回 JPEG base64 data URI；无可用帧时返回 null。 */
-        suspend fun capture(): String? = withContext(Dispatchers.IO) {
+        /** 取最新一帧，压缩到短边 720px 后返回 JPEG data URI；无可用帧时返回 null。 */
+        suspend fun capture(): CapturedFrame? = withContext(Dispatchers.IO) {
             val r = reader ?: return@withContext null
             val image = r.acquireLatestImage() ?: return@withContext null
             image.use {
@@ -73,10 +87,30 @@ class ScreenCaptureService : Service() {
                 val cropped = if (rowPadding > 0) {
                     Bitmap.createBitmap(bitmap, 0, 0, width, height).also { bitmap.recycle() }
                 } else bitmap
+                val shortEdge = min(width, height)
+                val scaled = if (shortEdge > MAX_SHORT_EDGE) {
+                    val scale = MAX_SHORT_EDGE.toFloat() / shortEdge
+                    Bitmap.createScaledBitmap(
+                        cropped,
+                        (width * scale).roundToInt().coerceAtLeast(1),
+                        (height * scale).roundToInt().coerceAtLeast(1),
+                        true
+                    ).also { cropped.recycle() }
+                } else {
+                    cropped
+                }
                 val out = ByteArrayOutputStream()
-                cropped.compress(Bitmap.CompressFormat.JPEG, 80, out)
-                cropped.recycle()
-                "data:image/jpeg;base64," + Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                scaled.compress(Bitmap.CompressFormat.JPEG, 80, out)
+                val imageWidth = scaled.width
+                val imageHeight = scaled.height
+                scaled.recycle()
+                CapturedFrame(
+                    dataUri = "data:image/jpeg;base64," + Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP),
+                    imageWidth = imageWidth,
+                    imageHeight = imageHeight,
+                    screenWidth = width,
+                    screenHeight = height
+                )
             }
         }
     }

@@ -24,8 +24,8 @@ interface AgentMemoryDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(memory: AgentMemoryEntity)
 
-    @Query("UPDATE agent_memories SET content = :content, updatedAt = :updatedAt WHERE id = :id")
-    suspend fun updateContent(id: String, content: String, updatedAt: Long)
+    @Query("UPDATE agent_memories SET content = :content, category = :category, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun update(id: String, content: String, category: String, updatedAt: Long)
 
     @Query("DELETE FROM agent_memories WHERE id = :id")
     suspend fun deleteById(id: String)

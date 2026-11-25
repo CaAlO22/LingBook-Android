@@ -84,6 +84,11 @@
             android:exported="false"
             android:foregroundServiceType="mediaProjection" />
 
+        <!-- 全局运行岛：通知栏「停止」入口 -->
+        <receiver
+            android:name=".data.agent.AgentStopReceiver"
+            android:exported="false" />
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

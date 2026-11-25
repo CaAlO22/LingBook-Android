@@ -159,7 +159,7 @@ class HomeAgentService @Inject constructor(
                         content = result,
                         toolCallId = tc.id
                     ))
-                    ScreenshotInjection.maybeInject(toolName, result, conversationImageStore, gson, messages)
+                    ToolImageInjection.maybeInject(result, conversationImageStore, gson, messages)
                 }
                 budget--
 

@@ -34,7 +34,7 @@ object PhoneTools {
         Dial(context),
         ShareText(context),
         OpenSettings(context)
-    ) + ScreenTools.create() + listOf(
+    ) + ScreenTools.create(captureManager) + listOf(
         ScreenshotTool(captureManager, imageStore, settingsRepository)
     )
 

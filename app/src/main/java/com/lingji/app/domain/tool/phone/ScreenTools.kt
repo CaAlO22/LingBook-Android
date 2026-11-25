@@ -9,6 +9,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import com.google.gson.JsonObject
 import com.lingji.app.data.phone.AccessibilityBridge
 import com.lingji.app.data.phone.LingjiAccessibilityService
+import com.lingji.app.data.phone.ScreenCaptureManager
 import com.lingji.app.domain.tool.Tool
 import com.lingji.app.domain.tool.ToolErrorCode
 import com.lingji.app.domain.tool.buildJsonArray
@@ -33,11 +34,11 @@ object ScreenTools {
     private const val MAX_TEXT_LINES = 60
     private const val MAX_SUMMARY_CHARS = 6000
 
-    fun create(): List<Tool> = listOf(
+    fun create(captureManager: ScreenCaptureManager): List<Tool> = listOf(
         GetScreen(),
-        Tap(),
+        Tap(captureManager),
         TypeText(),
-        Swipe(),
+        Swipe(captureManager),
         GlobalAction()
     )
 
@@ -148,10 +149,11 @@ object ScreenTools {
         }
     }
 
-    private class Tap : Tool {
+    private class Tap(private val captureManager: ScreenCaptureManager) : Tool {
         override val name = "tap"
         override val description = "点击屏幕。优先用 index（get_screen 返回的元素编号，从 1 开始）；" +
-            "也可传 x、y 坐标（像素，屏幕左上角为原点）。点击后界面可能变化，需要时重新 get_screen。"
+            "也可传 x、y 坐标（默认按最近一次 screenshot 的图片像素；从未截图时按屏幕像素），" +
+            "工具会自动换算成屏幕坐标。点击后界面可能变化，需要时重新 get_screen。"
         override val parameters: JsonObject = buildJsonObject {
             "type" to "object"
             "properties" to buildJsonObject {
@@ -191,8 +193,16 @@ object ScreenTools {
                 }
             }
             if (x != null && y != null) {
-                return if (performGesture(service, tapPath(x.toFloat(), y.toFloat()), 50)) {
-                    buildJsonObject { "success" to true; "x" to x; "y" to y }.toString()
+                val sx = captureManager.toScreenX(x)
+                val sy = captureManager.toScreenY(y)
+                return if (performGesture(service, tapPath(sx.toFloat(), sy.toFloat()), 50)) {
+                    buildJsonObject {
+                        "success" to true
+                        "x" to x
+                        "y" to y
+                        "screen_x" to sx
+                        "screen_y" to sy
+                    }.toString()
                 } else {
                     toolError(ToolErrorCode.EXECUTION_FAILED, "坐标点击失败", "suggestion" to "确认坐标在屏幕范围内")
                 }
@@ -236,10 +246,12 @@ object ScreenTools {
         }
     }
 
-    private class Swipe : Tool {
+    private class Swipe(private val captureManager: ScreenCaptureManager) : Tool {
         override val name = "swipe"
-        override val description = "滑动屏幕。direction 可选 up / down / left / right（按屏幕中部半屏距离滑动），" +
-            "也可传 x1、y1、x2、y2 自定义起止坐标。翻页、滚动列表时使用。"
+        override val description = "在屏幕上执行滑动手势，适用于列表翻页、轮播，以及游戏/画布等没有控件树界面的拖动、拉杆、划屏操作。" +
+            "direction 可选 up / down / left / right（按屏幕中部半屏距离滑动），" +
+            "也可传 x1、y1、x2、y2 自定义起止坐标（默认按最近一次 screenshot 的图片像素，自动换算）。" +
+            "duration_ms 控制手势时长（默认 300，越大越慢），慢速拖动或需要长按拖拽时加大。"
         override val parameters: JsonObject = buildJsonObject {
             "type" to "object"
             "properties" to buildJsonObject {
@@ -252,6 +264,10 @@ object ScreenTools {
                 "y1" to buildJsonObject { "type" to "integer"; "description" to "起点纵坐标" }
                 "x2" to buildJsonObject { "type" to "integer"; "description" to "终点横坐标" }
                 "y2" to buildJsonObject { "type" to "integer"; "description" to "终点纵坐标" }
+                "duration_ms" to buildJsonObject {
+                    "type" to "integer"
+                    "description" to "手势时长（毫秒），默认 300，范围 50~3000；越大滑动越慢"
+                }
             }
         }
 
@@ -260,6 +276,7 @@ object ScreenTools {
             val metrics = service.resources.displayMetrics
             val w = metrics.widthPixels.toFloat()
             val h = metrics.heightPixels.toFloat()
+            val durationMs = (params.paramInt("duration_ms") ?: 300).coerceIn(50, 3000).toLong()
             val direction = params.paramString("direction")
             val path = Path()
             if (direction != null) {
@@ -280,10 +297,16 @@ object ScreenTools {
                 if (x1 == null || y1 == null || x2 == null || y2 == null) {
                     return missingParameter("direction", "x1 + y1 + x2 + y2")
                 }
-                path.moveTo(x1.toFloat(), y1.toFloat())
-                path.lineTo(x2.toFloat(), y2.toFloat())
+                path.moveTo(
+                    captureManager.toScreenX(x1).toFloat(),
+                    captureManager.toScreenY(y1).toFloat()
+                )
+                path.lineTo(
+                    captureManager.toScreenX(x2).toFloat(),
+                    captureManager.toScreenY(y2).toFloat()
+                )
             }
-            return if (performGesture(service, path, 300)) {
+            return if (performGesture(service, path, durationMs)) {
                 buildJsonObject { "success" to true }.toString()
             } else {
                 toolError(ToolErrorCode.EXECUTION_FAILED, "滑动失败", "suggestion" to "稍后重试")

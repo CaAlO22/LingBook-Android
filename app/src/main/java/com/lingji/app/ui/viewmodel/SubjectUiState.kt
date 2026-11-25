@@ -29,6 +29,10 @@ data class SubjectUiState(
     val isProcessing: Boolean = false,
     val processingMessage: String? = null,
     val processingStreamLine: String = "",
+    /** 手机操控工作流是否正在执行；执行时 AI 岛展示【任务】中的【节点】。 */
+    val workflowRunning: Boolean = false,
+    val workflowTaskName: String = "",
+    val workflowNodeName: String = "",
     val isSettingsOpen: Boolean = false,
     val processingLastUpdate: Long? = null,
     val aiErrorMessage: String? = null,

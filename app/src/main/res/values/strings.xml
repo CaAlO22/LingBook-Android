@@ -220,6 +220,13 @@
 
     <!-- 设置 -->
     <string name="settings_title">设置</string>
+    <!-- 设置：分组索引 -->
+    <string name="settings_group_models">模型与助理</string>
+    <string name="settings_group_sync_desc">服务器地址、令牌与自动同步</string>
+    <string name="settings_group_assistant">助理能力</string>
+    <string name="settings_group_assistant_desc">工作流、记忆管理与 MCP 服务器</string>
+    <string name="settings_group_app">应用与关于</string>
+    <string name="settings_group_app_desc">导入导出、检查更新与历代更新日志</string>
     <!-- 设置：模型管理 -->
     <string name="model_configs_title">模型配置</string>
     <string name="model_configs_description">添加模型后可在此统一管理，主模型与辅助模型都从这里选择</string>
@@ -416,6 +423,8 @@
     <string name="home_chat_placeholder">向灵记提问...</string>
     <string name="home_chat_new_conversation">新对话</string>
     <string name="home_chat_history">历史对话</string>
+    <string name="home_chat_export">导出对话</string>
+    <string name="home_chat_export_empty">当前对话为空，无法导出</string>
     <string name="home_chat_delete_confirm">确定删除此对话？</string>
     <string name="home_chat_empty">开始与灵记对话吧</string>
     <string name="home_chat_mode_ask">问答</string>
@@ -499,6 +508,14 @@
     <string name="screen_capture_dialog_title">允许灵记查看屏幕</string>
     <string name="screen_capture_dialog_text">助理需要截取屏幕才能看懂控件树无法描述的界面（如游戏、画布）。截图会发送给当前 AI 模型，请仅在信任的对话中使用。开始后可随时从通知栏停止。</string>
     <string name="screen_capture_start">开始捕获</string>
+    <!-- 全局 AI 运行悬浮岛 -->
+    <string name="agent_overlay_channel_name">助理运行状态</string>
+    <string name="agent_overlay_channel_desc">助理在后台运行或操作手机时的状态与停止入口</string>
+    <string name="agent_overlay_notification_title">灵记正在操作手机</string>
+    <string name="agent_overlay_stop">停止</string>
+    <string name="agent_overlay_running">AI 运行中…</string>
+    <string name="agent_overlay_waiting">等待模型响应…</string>
+    <string name="agent_overlay_stuck">可能卡住 · 可在通知栏停止</string>
 
     <!-- 3.0 助理：工作流 -->
     <string name="workflow_title">工作流</string>
