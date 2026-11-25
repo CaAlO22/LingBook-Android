@@ -68,7 +68,8 @@ import org.json.JSONObject
         WorkflowRunMessageEntity::class,
         McpServerEntity::class
     ],
-    version = 27,
+    // 23→24、24→25 已在 v2.4.0/v2.5.0 发布，3.0 的新表从 25 之后继续编号
+    version = 29,
     exportSchema = false
 )
 abstract class LingjiDatabase : RoomDatabase() {
@@ -481,6 +482,20 @@ abstract class LingjiDatabase : RoomDatabase() {
 
         val MIGRATION_23_24 = object : Migration(23, 24) {
             override fun migrate(db: SupportSQLiteDatabase) {
+                // 信息岛：待办自动排序——开启后勾选完成的条目自动移到列表末尾
+                db.execSQL("ALTER TABLE subjects ADD COLUMN todoAutoSortDone INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        val MIGRATION_24_25 = object : Migration(24, 25) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // 信息岛：文件夹嵌套——parentId 指向父文件夹，null 表示位于首页顶层
+                db.execSQL("ALTER TABLE folders ADD COLUMN parentId TEXT")
+            }
+        }
+
+        val MIGRATION_25_26 = object : Migration(25, 26) {
+            override fun migrate(db: SupportSQLiteDatabase) {
                 // 3.0 助理：长期记忆与定时通知
                 db.execSQL(
                     "CREATE TABLE IF NOT EXISTS agent_memories (" +
@@ -504,7 +519,7 @@ abstract class LingjiDatabase : RoomDatabase() {
             }
         }
 
-        val MIGRATION_24_25 = object : Migration(24, 25) {
+        val MIGRATION_26_27 = object : Migration(26, 27) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 // 3.0 助理：手机操控工作流（经验沉淀 + 节点状态机执行）
                 db.execSQL(
@@ -555,7 +570,7 @@ abstract class LingjiDatabase : RoomDatabase() {
             }
         }
 
-        val MIGRATION_25_26 = object : Migration(25, 26) {
+        val MIGRATION_27_28 = object : Migration(27, 28) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 // 节点改为 Markdown 文档（四强制字段 + 命名跳转）；旧结构化节点合成 Markdown 保留
                 db.execSQL("ALTER TABLE workflow_nodes RENAME TO workflow_nodes_old")
@@ -618,7 +633,7 @@ abstract class LingjiDatabase : RoomDatabase() {
             }
         }
 
-        val MIGRATION_26_27 = object : Migration(26, 27) {
+        val MIGRATION_28_29 = object : Migration(28, 29) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 // 3.0 助理：MCP 服务器配置
                 db.execSQL(
