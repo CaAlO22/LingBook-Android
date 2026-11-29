@@ -337,6 +337,21 @@ class SubjectRepository @Inject constructor(
     /** 信息岛：开关待办自动排序（勾选完成的条目移到末尾）。 */
     suspend fun updateTodoAutoSortDone(subjectId: String, enabled: Boolean) {
         subjectDao.updateTodoAutoSortDone(subjectId, enabled, System.currentTimeMillis())
+        if (enabled) {
+            // 开启时立即整理当前列表，避免已有完成项一直混在未完成项前面。
+            applyTodoAutoSortAll(subjectId)
+        }
+    }
+
+    /** 稳定分区：未完成项保持原相对顺序在前，已完成项保持原相对顺序在后。 */
+    private suspend fun applyTodoAutoSortAll(subjectId: String) {
+        val entities = todoItemDao.getTodoItemsBySubjectOnce(subjectId)
+        val originalIds = entities.map { it.id }
+        val orderedIds = (entities.filterNot { it.isDone } + entities.filter { it.isDone })
+            .map { it.id }
+        if (orderedIds == originalIds) return
+        val now = System.currentTimeMillis()
+        orderedIds.forEachIndexed { index, id -> todoItemDao.updateSortOrder(id, index, now) }
     }
 
     /** 新周期开始时清除所有勾选，并记录本次重置时间。 */
