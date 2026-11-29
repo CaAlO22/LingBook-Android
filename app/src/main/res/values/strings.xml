@@ -85,6 +85,10 @@
     <string name="todo_reminder_list_notification">还有 %1$d 项待办未完成，记得处理</string>
     <string name="todo_reminder_menu_summary">列表提醒：%1$s</string>
     <string name="todo_reminder_menu_summary_repeat">%1$s · %2$s</string>
+    <!-- 信息岛：待办提醒权限引导 -->
+    <string name="todo_reminder_permission_notification">通知权限未开启，到点提醒不会弹出</string>
+    <string name="todo_reminder_permission_exact">未授予「闹钟与提醒」权限，提醒可能延迟甚至丢失</string>
+    <string name="todo_reminder_permission_open">去开启</string>
 
     <!-- 文件夹 -->
     <string name="new_folder">新建文件夹</string>

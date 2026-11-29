@@ -226,8 +226,8 @@ fun NotebookPageEditor(
         }
         hostState.cursorPosition = focusedTextIndex?.let { index ->
             val offsetBefore = segments.offsetBefore(index)
-            val selectionStart = textFieldValues[index]?.selection?.start ?: 0
-            (offsetBefore + selectionStart).coerceIn(0, content.length)
+            val selectionEnd = textFieldValues[index]?.selection?.end ?: 0
+            (offsetBefore + selectionEnd).coerceIn(0, content.length)
         } ?: content.length
     }
 
@@ -237,8 +237,11 @@ fun NotebookPageEditor(
     LaunchedEffect(focusedTextIndex, focusedCoordsY, focusedSelection, layoutResults) {
         val index = focusedTextIndex ?: return@LaunchedEffect
         val layout = layoutResults[index] ?: return@LaunchedEffect
+        val value = textFieldValues[index] ?: return@LaunchedEffect
+        if (layout.layoutInput.text.text != value.text) return@LaunchedEffect
         if (focusedCoordsY <= 0f) return@LaunchedEffect
-        onCursorYChange?.invoke(focusedCoordsY + layout.getCursorRect(focusedSelection).top)
+        val offset = focusedSelection.coerceIn(0, layout.layoutInput.text.text.length)
+        onCursorYChange?.invoke(focusedCoordsY + layout.getCursorRect(offset).top)
     }
 
     // 失焦（如滚轮滚动、点击空白）后清空对外汇报的光标坐标，
@@ -461,7 +464,7 @@ fun NotebookPageEditor(
                                         textFieldValues[index] = newValue
                                         lastTextEditMs = System.currentTimeMillis()
                                         if (focusedTextIndex == index) {
-                                            focusedSelection = newValue.selection.start
+                                            focusedSelection = newValue.selection.end
                                         }
                                         val newContent = segments.mapIndexed { i, seg ->
                                             when {
@@ -483,7 +486,7 @@ fun NotebookPageEditor(
                                             )
                                         }
                                         hostState.cursorPosition =
-                                            (segments.offsetBefore(index) + newValue.selection.start)
+                                            (segments.offsetBefore(index) + newValue.selection.end)
                                                 .coerceIn(0, newContent.length)
                                     }
                                     BasicTextField(

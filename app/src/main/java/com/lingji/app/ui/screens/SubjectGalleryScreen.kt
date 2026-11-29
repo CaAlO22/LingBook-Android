@@ -68,6 +68,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -320,12 +321,35 @@ fun SubjectGalleryScreen(
             var appliedHomePageMode by rememberSaveable {
                 mutableStateOf(uiState.settings.homePageMode)
             }
+            // 信息岛：本次进程内是否已经做过一次默认落地页纠正（第一次为冷启动恢复，不播动画）
+            var hasAppliedHomePageMode by rememberSaveable { mutableStateOf(false) }
             LaunchedEffect(uiState.settings.homePageMode) {
                 val mode = uiState.settings.homePageMode
                 if (mode == appliedHomePageMode) return@LaunchedEffect
                 appliedHomePageMode = mode
                 val target = if (mode == HomePageMode.AGGREGATION) 1 else 0
-                if (pagerState.currentPage != target) pagerState.animateScrollToPage(target)
+                if (pagerState.currentPage == target && pagerState.currentPageOffsetFraction == 0f) {
+                    return@LaunchedEffect
+                }
+                // 信息岛：冷启动时设置尚未读库完成，首帧先按默认值落到卡片页，
+                // 随后这次「滑到聚合页」的动画一旦被打断（首帧布局、窗口切换等），
+                // Pager 不会自动吸附，首页会永久停在两页之间（左边露出卡片页、右边聚合页被切掉）。
+                // 因此启动阶段的这次纠正改用瞬时定位；只有设置里真正改动默认落地页时才播放动画。
+                if (hasAppliedHomePageMode) {
+                    pagerState.animateScrollToPage(target)
+                } else {
+                    pagerState.scrollToPage(target)
+                }
+                hasAppliedHomePageMode = true
+            }
+            // 信息岛：兜底自愈——程序化滚动或手势被意外中断时 Pager 会停在半页且不再吸附，
+            // 空闲后若偏移量不为整页就吸附回最近的整页，避免首页长期卡在两页之间。
+            LaunchedEffect(pagerState) {
+                snapshotFlow { pagerState.isScrollInProgress }.collect { scrolling ->
+                    if (!scrolling && pagerState.currentPageOffsetFraction != 0f) {
+                        pagerState.scrollToPage(pagerState.currentPage)
+                    }
+                }
             }
             HorizontalPager(
                 state = pagerState,

@@ -1,8 +1,13 @@
 package com.lingji.app.ui.screens
 
 import android.Manifest
+import android.app.AlarmManager
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -53,9 +58,11 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -79,6 +86,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.input.TextFieldValue
@@ -87,6 +95,8 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.lingji.app.R
 import com.lingji.app.domain.model.Subject
 import com.lingji.app.domain.model.TodoItem
@@ -145,6 +155,24 @@ fun TodoSubjectScreen(
         ) {
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
+    }
+
+    // 信息岛：提醒能否弹出依赖通知权限与精确闹钟权限，缺失时在列表顶部引导开启。
+    // Android 14 起精确闹钟默认未授权，提醒会退化为不精确闹钟，可能延迟甚至跨周期丢失。
+    val hasReminder = liveSubject.todoReminderEnabled ||
+        liveSubject.todoItems.any { it.reminderEnabled }
+    var notificationAllowed by remember { mutableStateOf(isNotificationPermissionGranted(context)) }
+    var exactAlarmAllowed by remember { mutableStateOf(canScheduleExactAlarms(context)) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                notificationAllowed = isNotificationPermissionGranted(context)
+                exactAlarmAllowed = canScheduleExactAlarms(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     // 进入页面时检查是否已跨入新的重复周期，若是则清除上一周期的勾选。
@@ -312,6 +340,18 @@ fun TodoSubjectScreen(
             },
             content = {
                 Column(modifier = Modifier.fillMaxSize()) {
+                    if (hasReminder && !notificationAllowed) {
+                        ReminderPermissionHint(
+                            text = stringResource(R.string.todo_reminder_permission_notification),
+                            onOpen = { runCatching { context.startActivity(notificationSettingsIntent(context)) } }
+                        )
+                    }
+                    if (hasReminder && !exactAlarmAllowed) {
+                        ReminderPermissionHint(
+                            text = stringResource(R.string.todo_reminder_permission_exact),
+                            onOpen = { runCatching { context.startActivity(exactAlarmSettingsIntent(context)) } }
+                        )
+                    }
                     if (liveSubject.todoItems.isEmpty()) {
                         Box(
                             modifier = Modifier
@@ -404,6 +444,51 @@ fun TodoSubjectScreen(
         )
     }
 }
+
+/**
+ * 信息岛：提醒权限缺失提示——告知提醒不会按预期弹出，并提供系统设置入口。
+ */
+@Composable
+private fun ReminderPermissionHint(text: String, onOpen: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error,
+            modifier = Modifier.weight(1f)
+        )
+        TextButton(onClick = onOpen) {
+            Text(text = stringResource(R.string.todo_reminder_permission_open))
+        }
+    }
+}
+
+private fun isNotificationPermissionGranted(context: Context): Boolean =
+    Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+        PackageManager.PERMISSION_GRANTED
+
+private fun canScheduleExactAlarms(context: Context): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
+    val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return true
+    return alarmManager.canScheduleExactAlarms()
+}
+
+private fun notificationSettingsIntent(context: Context): Intent =
+    Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+        .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
+private fun exactAlarmSettingsIntent(context: Context): Intent =
+    Intent(
+        Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+        Uri.parse("package:${context.packageName}")
+    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
 /**
  * 信息岛：待办输入框——单行输入，内部自带单条提醒设置入口与发送键。

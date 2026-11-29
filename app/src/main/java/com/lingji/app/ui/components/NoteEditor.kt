@@ -222,9 +222,11 @@ fun NoteEditor(
     }
 
     // 连续上报光标 Y 坐标
-    LaunchedEffect(fieldCoordsY, textFieldValue.selection.start, textLayoutResult) {
+    LaunchedEffect(fieldCoordsY, textFieldValue, textLayoutResult) {
         val layout = textLayoutResult ?: return@LaunchedEffect
-        onCursorYChange?.invoke(fieldCoordsY + layout.getCursorRect(textFieldValue.selection.start).top)
+        if (layout.layoutInput.text.text != textFieldValue.text) return@LaunchedEffect
+        val offset = textFieldValue.selection.end.coerceIn(0, layout.layoutInput.text.text.length)
+        onCursorYChange?.invoke(fieldCoordsY + layout.getCursorRect(offset).top)
     }
 
     Column(modifier = modifier.fillMaxSize()) {
