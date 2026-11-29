@@ -8,13 +8,16 @@ import com.lingji.app.data.db.dao.SubjectDao
 import com.lingji.app.data.db.dao.SubjectSummaryDao
 import com.lingji.app.data.db.dao.SyncTombstoneDao
 import com.lingji.app.data.db.dao.TodoItemDao
+import com.lingji.app.data.db.entities.SubjectEntity
 import com.lingji.app.data.db.entities.TodoItemEntity
 import com.lingji.app.data.reminder.TodoReminderScheduler
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.coVerifySequence
 import io.mockk.mockk
+import io.mockk.slot
 import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class SubjectRepositoryTodoAutoSortTest {
@@ -69,6 +72,48 @@ class SubjectRepositoryTodoAutoSortTest {
     }
 
     @Test
+    fun addTodoItem_autoSortEnabled_insertsBeforeCurrentFirstItem() = runTest {
+        coEvery { subjectDao.getSubjectById("s1") } returns subject(todoAutoSortDone = true)
+        coEvery { todoItemDao.minSortOrder("s1") } returns 4
+        val inserted = slot<TodoItemEntity>()
+        coEvery { todoItemDao.insert(capture(inserted)) } returns Unit
+
+        repo.addTodoItem("s1", "new item")
+
+        assertEquals(3, inserted.captured.sortOrder)
+        assertEquals("new item", inserted.captured.content)
+        coVerify(exactly = 1) { todoItemDao.minSortOrder("s1") }
+        coVerify(exactly = 0) { todoItemDao.maxSortOrder(any()) }
+        coVerify(exactly = 0) { todoItemDao.updateSortOrder(any(), any(), any()) }
+    }
+
+    @Test
+    fun addTodoItem_autoSortEnabled_emptyListStartsAtZero() = runTest {
+        coEvery { subjectDao.getSubjectById("s1") } returns subject(todoAutoSortDone = true)
+        coEvery { todoItemDao.minSortOrder("s1") } returns null
+        val inserted = slot<TodoItemEntity>()
+        coEvery { todoItemDao.insert(capture(inserted)) } returns Unit
+
+        repo.addTodoItem("s1", "first item")
+
+        assertEquals(0, inserted.captured.sortOrder)
+    }
+
+    @Test
+    fun addTodoItem_autoSortDisabled_appendsToEnd() = runTest {
+        coEvery { subjectDao.getSubjectById("s1") } returns subject(todoAutoSortDone = false)
+        coEvery { todoItemDao.maxSortOrder("s1") } returns 7
+        val inserted = slot<TodoItemEntity>()
+        coEvery { todoItemDao.insert(capture(inserted)) } returns Unit
+
+        repo.addTodoItem("s1", "new item")
+
+        assertEquals(8, inserted.captured.sortOrder)
+        coVerify(exactly = 1) { todoItemDao.maxSortOrder("s1") }
+        coVerify(exactly = 0) { todoItemDao.minSortOrder(any()) }
+    }
+
+    @Test
     fun disable_keepsCurrentOrderUntouched() = runTest {
         repo.updateTodoAutoSortDone("s1", false)
 
@@ -76,6 +121,17 @@ class SubjectRepositoryTodoAutoSortTest {
         coVerify(exactly = 0) { todoItemDao.getTodoItemsBySubjectOnce(any()) }
         coVerify(exactly = 0) { todoItemDao.updateSortOrder(any(), any(), any()) }
     }
+
+    private fun subject(todoAutoSortDone: Boolean) = SubjectEntity(
+        id = "s1",
+        title = "T",
+        type = "todo",
+        aggregatedNote = "",
+        prevAggregatedNote = null,
+        studyPlan = "",
+        createdAt = 0L,
+        todoAutoSortDone = todoAutoSortDone
+    )
 
     private fun item(id: String, isDone: Boolean, sortOrder: Int) = TodoItemEntity(
         id = id,

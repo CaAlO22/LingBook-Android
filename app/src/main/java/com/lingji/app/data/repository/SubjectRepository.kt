@@ -211,8 +211,12 @@ class SubjectRepository @Inject constructor(
         reminderMinutes: Int = -1,
         reminderAt: Long = 0
     ): TodoItem {
-        // 新增条目追加到末尾，保留用户手动拖动后的相对顺序。
-        val nextOrder = todoItemDao.maxSortOrder(subjectId) + 1
+        val autoSortDone = subjectDao.getSubjectById(subjectId)?.todoAutoSortDone == true
+        val nextOrder = if (autoSortDone) {
+            todoItemDao.minSortOrder(subjectId)?.minus(1) ?: 0
+        } else {
+            todoItemDao.maxSortOrder(subjectId) + 1
+        }
         val item = TodoItem(
             content = content,
             sortOrder = nextOrder,
