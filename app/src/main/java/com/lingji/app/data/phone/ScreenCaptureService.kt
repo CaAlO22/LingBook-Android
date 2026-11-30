@@ -165,6 +165,8 @@ class ScreenCaptureService : Service() {
 
     override fun onDestroy() {
         isActive = false
+        // ImageReader 持有 Surface/缓冲区，不关闭会在反复开关捕获时泄漏
+        reader?.close()
         reader = null
         virtualDisplay?.release()
         virtualDisplay = null

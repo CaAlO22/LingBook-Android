@@ -235,7 +235,9 @@ fun WorkflowEditScreen(
     }
 
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null && editingNode >= 0) {
+        // 记录发起选择时的节点，解码期间用户若切换/关闭了编辑对象则丢弃结果
+        val targetNode = editingNode
+        if (uri != null && targetNode >= 0) {
             scope.launch {
                 val dataUri = withContext(Dispatchers.IO) {
                     runCatching {
@@ -258,7 +260,7 @@ fun WorkflowEditScreen(
                         }
                     }.getOrNull()
                 }
-                if (dataUri != null) {
+                if (dataUri != null && editingNode == targetNode) {
                     nodeDraft = nodeDraft.copy(markdown = nodeDraft.markdown + "\n![图示]($dataUri)")
                 }
             }

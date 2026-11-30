@@ -81,19 +81,7 @@ object MemoryTools {
             }
             val all = dao.getAllOnce()
             all.firstOrNull { it.content == content }?.let { existing ->
-                return buildJsonObject {
-                    "id" to existing.id
-                    "content" to existing.content
-                    "category" to existing.category
-                    "note" to "这条信息已经记过了，无需重复记录"
-                }.toString()
-            }
-            if (category == PROFILE_CATEGORY && dao.countByCategory(PROFILE_CATEGORY) >= PROFILE_LIMIT) {
-                return toolError(
-                    ToolErrorCode.INVALID_PARAMETER,
-                    "用户档案已满（$PROFILE_LIMIT 条），请先合并或更新已有档案条目",
-                    "suggestion" to "用 search_memory 找到相关档案条目，forget_memory 删除旧条目后再记录合并后的新条目"
-                )
+                return duplicateResult(existing)
             }
             val now = System.currentTimeMillis()
             val entity = AgentMemoryEntity(
@@ -103,7 +91,17 @@ object MemoryTools {
                 createdAt = now,
                 updatedAt = now
             )
-            dao.insert(entity)
+            // 事务内二次去重与上限校验：并发调用不会产生重复记忆或超出档案上限
+            when (dao.insertIfAllowed(entity, PROFILE_LIMIT)) {
+                0 -> {
+                    dao.getAllOnce().firstOrNull { it.content == content }?.let { return duplicateResult(it) }
+                }
+                -1 -> return toolError(
+                    ToolErrorCode.INVALID_PARAMETER,
+                    "用户档案已满（$PROFILE_LIMIT 条），请先合并或更新已有档案条目",
+                    "suggestion" to "用 search_memory 找到相关档案条目，forget_memory 删除旧条目后再记录合并后的新条目"
+                )
+            }
             return buildJsonObject {
                 "id" to entity.id
                 "content" to content
@@ -111,6 +109,13 @@ object MemoryTools {
                 "created_at" to formatTime(now)
             }.toString()
         }
+
+        private fun duplicateResult(existing: AgentMemoryEntity): String = buildJsonObject {
+            "id" to existing.id
+            "content" to existing.content
+            "category" to existing.category
+            "note" to "这条信息已经记过了，无需重复记录"
+        }.toString()
     }
 
     private class SearchMemory(private val dao: AgentMemoryDao) : Tool {

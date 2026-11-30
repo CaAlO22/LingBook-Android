@@ -24,6 +24,8 @@ import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
@@ -81,9 +83,12 @@ class NoticeExecutionService : Service() {
             try {
                 withTimeout(EXEC_TIMEOUT_MS) { execute(id) }
             } catch (e: TimeoutCancellationException) {
-                fail(id, "执行超时")
+                withContext(NonCancellable) { fail(id, "执行超时") }
             } catch (e: CancellationException) {
-                revertToPending(id)
+                // 协程已取消，Room 挂起操作必须在 NonCancellable 中才能落库，
+                // 否则通知会永久停在 running，保底轨也不会再捡起它
+                withContext(NonCancellable) { revertToPending(id) }
+                throw e
             } catch (t: Throwable) {
                 Log.w(TAG, "execute failed", t)
                 fail(id, t.message ?: "未知错误")
@@ -160,22 +165,31 @@ class NoticeExecutionService : Service() {
     private suspend fun appendInboxMessage(role: String, content: String) {
         val now = System.currentTimeMillis()
         val title = getString(R.string.notice_inbox_title)
-        if (homeChatDao.getConversationById(INBOX_CONVERSATION_ID) == null) {
+        val conv = homeChatDao.getConversationById(INBOX_CONVERSATION_ID)
+        if (conv == null) {
             homeChatDao.insertConversation(
                 HomeConversationEntity(id = INBOX_CONVERSATION_ID, title = title, created_at = now, updated_at = now)
             )
         }
-        homeChatDao.insertMessage(
-            HomeMessageEntity(
-                id = UUID.randomUUID().toString(),
-                conversation_id = INBOX_CONVERSATION_ID,
-                role = role,
-                content = content,
-                tool_calls_json = null,
-                timestamp = now
-            )
+        // 消息树：主动消息沿活动路径末端追加，保持线性链；插入与 leaf 推进同事务。
+        val msgId = UUID.randomUUID().toString()
+        homeChatDao.insertMessagesAndAdvanceLeaf(
+            messages = listOf(
+                HomeMessageEntity(
+                    id = msgId,
+                    conversation_id = INBOX_CONVERSATION_ID,
+                    role = role,
+                    content = content,
+                    tool_calls_json = null,
+                    timestamp = now,
+                    parent_id = conv?.active_leaf_id
+                )
+            ),
+            conversationId = INBOX_CONVERSATION_ID,
+            title = title,
+            updatedAt = now,
+            leafId = msgId
         )
-        homeChatDao.updateConversationTimestamp(INBOX_CONVERSATION_ID, title, now)
     }
 
     private fun startForegroundCompat() {

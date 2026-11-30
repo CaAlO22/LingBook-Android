@@ -27,6 +27,13 @@ interface AgentNoticeDao {
     @Query("UPDATE agent_notices SET status = :status, result = :result, updatedAt = :updatedAt WHERE id = :id")
     suspend fun updateStatus(id: String, status: String, result: String?, updatedAt: Long)
 
+    /** 原子认领：只有 pending 才能转为 running，返回 1 表示本次认领成功。 */
+    @Query("UPDATE agent_notices SET status = 'running', result = NULL, updatedAt = :now WHERE id = :id AND status = 'pending'")
+    suspend fun claimRunning(id: String, now: Long): Int
+
+    @Query("SELECT * FROM agent_notices WHERE status = 'running' AND updatedAt < :cutoff")
+    suspend fun getStaleRunningOnce(cutoff: Long): List<AgentNoticeEntity>
+
     @Query("DELETE FROM agent_notices WHERE id = :id")
     suspend fun deleteById(id: String)
 }

@@ -12,6 +12,9 @@ object Codec82 {
     const val LING82_PREFIX = "LING82GZ:"
     const val LING64_PREFIX = "LING64GZ:"
     private const val ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_~!\$*()[]{}<>=+@%^.:"
+    // 防止超大文件/压缩炸弹在解码阶段耗尽内存
+    private const val MAX_ENCODED_CHARS = 16 * 1024 * 1024
+    private const val MAX_DECOMPRESSED_BYTES = 32 * 1024 * 1024
     private val base = BigInteger.valueOf(ALPHABET.length.toLong())
     private val gson = Gson()
 
@@ -39,6 +42,7 @@ object Codec82 {
 
     fun decode(text: String): Any {
         val trimmed = text.trim()
+        if (trimmed.length > MAX_ENCODED_CHARS) error("导入内容过大")
         return when {
             trimmed.startsWith(LING64_PREFIX) -> {
                 val payload = trimmed.removePrefix(LING64_PREFIX)
@@ -107,7 +111,10 @@ object Codec82 {
         GZIPInputStream(bis).use { gzip ->
             val buffer = ByteArray(8192)
             var read: Int
+            var total = 0
             while (gzip.read(buffer).also { read = it } > 0) {
+                total += read
+                if (total > MAX_DECOMPRESSED_BYTES) error("解压后数据过大")
                 bos.write(buffer, 0, read)
             }
         }

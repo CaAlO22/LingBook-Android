@@ -25,6 +25,11 @@ class ArrowKeyCursorBehaviorTest {
         byWord: Boolean = false
     ): Int = resolveCursorTarget(value = value, direction = direction, byWord = byWord, layout = null)
 
+    private fun shiftMove(value: TextFieldValue, direction: CursorDirection): TextFieldValue {
+        val target = move(value, direction)
+        return value.copy(selection = resolveSelection(value.selection, target, extend = true))
+    }
+
     @Test
     fun left_right_moves_by_one_character() {
         val value = valueOf("abcd", start = 2)
@@ -71,6 +76,61 @@ class ArrowKeyCursorBehaviorTest {
             extend = true
         )
         assertEquals(TextRange(1, 2), shrunk)
+    }
+
+    @Test
+    fun shift_left_repeatedly_extends_reversed_selection() {
+        var value = valueOf("abcdef", start = 3)
+        val selections = mutableListOf<TextRange>()
+        repeat(4) {
+            value = shiftMove(value, CursorDirection.LEFT)
+            selections += value.selection
+        }
+        assertEquals(
+            listOf(
+                TextRange(3, 2),
+                TextRange(3, 1),
+                TextRange(3, 0),
+                TextRange(3, 0)
+            ),
+            selections
+        )
+    }
+
+    @Test
+    fun shift_right_repeatedly_extends_forward_selection() {
+        var value = valueOf("abcdef", start = 2)
+        val selections = mutableListOf<TextRange>()
+        repeat(3) {
+            value = shiftMove(value, CursorDirection.RIGHT)
+            selections += value.selection
+        }
+        assertEquals(
+            listOf(TextRange(2, 3), TextRange(2, 4), TextRange(2, 5)),
+            selections
+        )
+    }
+
+    @Test
+    fun shift_selection_can_shrink_collapse_and_reverse_from_same_anchor() {
+        var value = valueOf("abcd", start = 2)
+        value = shiftMove(value, CursorDirection.LEFT)
+        value = shiftMove(value, CursorDirection.LEFT)
+        assertEquals(TextRange(2, 0), value.selection)
+
+        value = shiftMove(value, CursorDirection.RIGHT)
+        assertEquals(TextRange(2, 1), value.selection)
+        value = shiftMove(value, CursorDirection.RIGHT)
+        assertTrue(value.selection.collapsed)
+        value = shiftMove(value, CursorDirection.RIGHT)
+        assertEquals(TextRange(2, 3), value.selection)
+    }
+
+    @Test
+    fun reversed_selection_moves_from_its_end() {
+        val value = valueOf("abcd", start = 3, end = 1)
+        assertEquals(0, move(value, CursorDirection.LEFT))
+        assertEquals(2, move(value, CursorDirection.RIGHT))
     }
 
     @Test

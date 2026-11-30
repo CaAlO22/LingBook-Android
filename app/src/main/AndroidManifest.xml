@@ -21,6 +21,18 @@
     <!-- 3.0 助理：手机操控——截屏视觉补盲轨 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
 
+    <!-- 信息岛：Android 11+ 包可见性——Agent 需要枚举并打开已安装应用 -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.DIAL" />
+            <data android:scheme="tel" />
+        </intent>
+    </queries>
+
     <application
         android:name=".LingjiApplication"
         android:allowBackup="true"

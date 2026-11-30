@@ -139,8 +139,7 @@ internal fun resolveSelection(
     extend: Boolean
 ): TextRange {
     if (!extend) return TextRange(target)
-    // 光标焦点端始终是 selection.end（target 也由 end 推导），锚点因此固定为 start：
-    // target 仍在区间内即为收缩，越出区间即为扩张，两者都不会让选区整体平移。
     val anchor = selection.start
-    return TextRange(minOf(anchor, target), maxOf(anchor, target))
+    // start 是锚点、end 是活动端；左移时保留 start > end，不能按大小归一化。
+    return TextRange(anchor, target)
 }

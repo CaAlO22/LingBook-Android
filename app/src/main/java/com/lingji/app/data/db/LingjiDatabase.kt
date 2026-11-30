@@ -69,7 +69,7 @@ import org.json.JSONObject
         McpServerEntity::class
     ],
     // 23→24、24→25 已在 v2.4.0/v2.5.0 发布，3.0 的新表从 25 之后继续编号
-    version = 29,
+    version = 32,
     exportSchema = false
 )
 abstract class LingjiDatabase : RoomDatabase() {
@@ -630,6 +630,27 @@ abstract class LingjiDatabase : RoomDatabase() {
                 db.execSQL("DROP TABLE workflow_nodes_old")
                 db.execSQL("CREATE INDEX IF NOT EXISTS index_workflow_nodes_workflowId ON workflow_nodes(workflowId)")
                 db.execSQL("ALTER TABLE workflow_runs ADD COLUMN currentNodeName TEXT NOT NULL DEFAULT ''")
+                // 旧暂停运行按已有 currentNodeIndex 回填节点名，恢复时不再从首节点重跑
+                db.execSQL(
+                    "UPDATE workflow_runs SET currentNodeName = COALESCE((" +
+                        "SELECT name FROM workflow_nodes WHERE workflow_nodes.workflowId = workflow_runs.workflowId " +
+                        "AND workflow_nodes.orderIndex = workflow_runs.currentNodeIndex), '')"
+                )
+            }
+        }
+
+        val MIGRATION_29_30 = object : Migration(29, 30) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // 3.0 助理：工作流累计访问次数持久化，恢复暂停运行时继续累计，避免绕过循环上限
+                db.execSQL("ALTER TABLE workflow_runs ADD COLUMN visitCount INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        val MIGRATION_30_31 = object : Migration(30, 31) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // 3.0 分享接力：工作流运行保存外部输入与附图，暂停恢复后仍可继续处理
+                db.execSQL("ALTER TABLE workflow_runs ADD COLUMN input TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE workflow_runs ADD COLUMN inputImagesJson TEXT NOT NULL DEFAULT '[]'")
             }
         }
 
@@ -646,6 +667,43 @@ abstract class LingjiDatabase : RoomDatabase() {
                         "createdAt INTEGER NOT NULL, " +
                         "updatedAt INTEGER NOT NULL)"
                 )
+            }
+        }
+
+        val MIGRATION_31_32 = object : Migration(31, 32) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // 兼容已安装 28~31 版的用户：这些路径不会经过 27→28，需在这里补回暂停运行的节点名。
+                db.execSQL(
+                    "UPDATE workflow_runs SET currentNodeName = COALESCE((" +
+                        "SELECT name FROM workflow_nodes WHERE workflow_nodes.workflowId = workflow_runs.workflowId " +
+                        "AND workflow_nodes.orderIndex = workflow_runs.currentNodeIndex), '') " +
+                        "WHERE currentNodeName = ''"
+                )
+                // 消息树：parent_id 分支链 + 会话活动路径末端。
+                // 存量平铺消息按会话内时间序回填为线性链，活动 leaf 取最后一条。
+                db.execSQL("ALTER TABLE home_messages ADD COLUMN parent_id TEXT")
+                db.execSQL("ALTER TABLE home_conversations ADD COLUMN active_leaf_id TEXT")
+                db.query("SELECT id FROM home_conversations").use { convCursor ->
+                    while (convCursor.moveToNext()) {
+                        val convId = convCursor.getString(0)
+                        var prev: String? = null
+                        var last: String? = null
+                        db.query(
+                            "SELECT id FROM home_messages WHERE conversation_id = ? ORDER BY timestamp ASC, id ASC",
+                            arrayOf(convId)
+                        ).use { msgCursor ->
+                            while (msgCursor.moveToNext()) {
+                                val mid = msgCursor.getString(0)
+                                db.execSQL("UPDATE home_messages SET parent_id = ? WHERE id = ?", arrayOf(prev, mid))
+                                prev = mid
+                                last = mid
+                            }
+                        }
+                        if (last != null) {
+                            db.execSQL("UPDATE home_conversations SET active_leaf_id = ? WHERE id = ?", arrayOf(last, convId))
+                        }
+                    }
+                }
             }
         }
     }

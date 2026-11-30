@@ -2,15 +2,11 @@ package com.lingji.app.domain.tool
 
 import com.google.gson.JsonObject
 import com.lingji.app.data.db.dao.SubjectSummaryDao
-import com.lingji.app.data.remote.IndexService
-import com.lingji.app.data.remote.LLMService
-import com.lingji.app.data.repository.SettingsRepository
 import com.lingji.app.data.repository.SubjectRepository
 import com.lingji.app.domain.model.Subject
 import com.lingji.app.domain.model.SubjectType
 import com.lingji.app.domain.model.TodoItem
 import com.lingji.app.domain.tool.fragment.FragmentTools
-import com.lingji.app.domain.tool.image.ConversationImageStore
 import com.lingji.app.domain.tool.note.NoteTools
 import com.lingji.app.domain.tool.page.PageTools
 import com.lingji.app.domain.tool.subject.SubjectTools
@@ -94,14 +90,7 @@ class ToolLayerVerificationTest {
         val fragmentTools = FragmentTools.create(repo).associateBy { it.name }
         val todoTools = TodoTools.create(repo).associateBy { it.name }
         val noteTools = NoteTools.create(repo).associateBy { it.name }
-        val registry = ToolRegistry(
-            repo,
-            mockk<LLMService>(),
-            mockk<SettingsRepository>(),
-            mockk<SubjectSummaryDao>(),
-            mockk<IndexService>(),
-            mockk<ConversationImageStore>()
-        )
+        val registry = createTestToolRegistry(repo)
 
         p("list_subjects()", subjectTools["list_subjects"]!!.execute(JsonObject()))
 

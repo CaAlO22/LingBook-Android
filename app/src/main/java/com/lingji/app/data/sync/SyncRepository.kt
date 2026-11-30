@@ -548,7 +548,7 @@ class SyncRepository @Inject constructor(
                 }
                 // REPLACE 会先删行触发 CASCADE 清掉本地消息，故存在时走纯 UPDATE
                 val updated = homeChatDao.updateConversationFull(
-                    entity.id, entity.title, entity.created_at, entity.updated_at
+                    entity.id, entity.title, entity.created_at, entity.updated_at, entity.active_leaf_id
                 )
                 if (updated == 0) homeChatDao.insertConversation(entity)
                 count++

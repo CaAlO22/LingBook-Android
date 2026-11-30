@@ -249,7 +249,7 @@ fun SettingsScreen(
                         onClick = { page = SettingsPage.ASSISTANT }
                     )
 
-                    // 首页设置：默认落地页（卡片列表 / 聚合），只有两个选项，留在索引页
+                    // 首页设置：默认落地页（Lingent / 卡片列表 / 聚合），只有三个选项，留在索引页
                     SettingsCard(title = stringResource(R.string.home_settings_title)) {
                         Text(
                             text = stringResource(R.string.home_settings_description),
@@ -258,6 +258,11 @@ fun SettingsScreen(
                             modifier = Modifier.padding(bottom = 8.dp)
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilterChip(
+                                selected = settings.homePageMode == HomePageMode.LINGENT,
+                                onClick = { viewModel.saveSettings(settings.copy(homePageMode = HomePageMode.LINGENT)) },
+                                label = { Text(stringResource(R.string.home_mode_lingent)) }
+                            )
                             FilterChip(
                                 selected = settings.homePageMode == HomePageMode.CARD_LIST,
                                 onClick = { viewModel.saveSettings(settings.copy(homePageMode = HomePageMode.CARD_LIST)) },

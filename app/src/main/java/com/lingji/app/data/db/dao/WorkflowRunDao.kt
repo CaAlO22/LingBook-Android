@@ -28,6 +28,9 @@ interface WorkflowRunDao {
     @Query("UPDATE workflow_runs SET status = 'paused', pendingQuestion = :question, pendingImage = :image, updatedAt = :updatedAt WHERE id = :id")
     suspend fun setPaused(id: String, question: String, image: String?, updatedAt: Long)
 
+    @Query("UPDATE workflow_runs SET visitCount = :count, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun updateVisitCount(id: String, count: Int, updatedAt: Long)
+
     @Query("UPDATE workflow_runs SET status = :status, pendingQuestion = NULL, pendingImage = NULL, updatedAt = :updatedAt WHERE id = :id")
     suspend fun finish(id: String, status: String, updatedAt: Long)
 

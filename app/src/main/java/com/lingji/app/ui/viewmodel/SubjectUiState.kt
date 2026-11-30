@@ -13,7 +13,17 @@ data class HomeChatMessage(
     val role: String,
     val content: String,
     val toolCallsJson: String? = null,
-    val timestamp: Long = System.currentTimeMillis()
+    val timestamp: Long = System.currentTimeMillis(),
+    /** 消息树：落库消息 id；流式期间的临时消息为 null（不提供操作）。 */
+    val id: String? = null,
+    /** 版本导航：当前分支在兄弟版本中的序号（0 基）。 */
+    val versionIndex: Int = 0,
+    /** 版本导航：兄弟版本总数；1 表示无其他版本。 */
+    val versionCount: Int = 1,
+    /** 该消息所属 agent 回合是否含工具调用（重试时提示副作用不回滚）。 */
+    val turnHasTools: Boolean = false,
+    /** 主动消息没有用户祖先；仅限制这类消息的重试，不禁用同会话普通消息操作。 */
+    val isProactive: Boolean = false
 )
 
 data class HomeFragmentData(
@@ -47,6 +57,8 @@ data class SubjectUiState(
     // Home chat state
     val homeChatExpanded: Boolean = false,
     val homeChatMode: ChatMode = ChatMode.FRAGMENT,
+    /** 请求跳转到 Lingent 页的递增计数器（通知直达、系统分享、碎片整理等场景）。 */
+    val lingentNavRequest: Int = 0,
     val homeCurrentConversationId: String? = null,
     val homeConversations: List<HomeConversationEntity> = emptyList(),
     val homeMessages: List<HomeChatMessage> = emptyList(),

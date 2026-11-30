@@ -2,6 +2,8 @@ package com.lingji.app
 
 import android.content.Intent
 import android.os.Bundle
+import android.util.Log
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -32,6 +34,7 @@ import com.lingji.app.data.phone.ScreenCaptureManager
 import com.lingji.app.data.agent.AgentRunStatusStore
 import com.lingji.app.data.mcp.McpManager
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import javax.inject.Inject
@@ -196,8 +199,19 @@ class MainActivity : ComponentActivity() {
         if (intent.action != Intent.ACTION_SEND && intent.action != Intent.ACTION_SEND_MULTIPLE) return
         // URI 读取权限只随本次 Intent 授予，拿到后立刻读取
         lifecycleScope.launch {
-            val payload = sharedContentReader.read(intent)
-            if (payload != null) sharedPayload.value = payload
+            try {
+                val payload = sharedContentReader.read(intent)
+                if (payload != null) {
+                    sharedPayload.value = payload
+                } else {
+                    Toast.makeText(this@MainActivity, R.string.share_read_failed, Toast.LENGTH_LONG).show()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("SharedContent", "处理分享 Intent 失败", e)
+                Toast.makeText(this@MainActivity, R.string.share_read_failed, Toast.LENGTH_LONG).show()
+            }
         }
     }
 }

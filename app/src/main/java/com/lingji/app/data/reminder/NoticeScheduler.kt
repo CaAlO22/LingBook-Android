@@ -39,6 +39,8 @@ class NoticeScheduler @Inject constructor(
         const val EXTRA_OPEN_INBOX = "open_notice_inbox"
         private const val CHANNEL_ID = "agent_notices"
         private const val TAG = "AgentNotice"
+        // 执行服务单次超时 150s，超过该阈值仍为 running 视为被系统强停遗留
+        private const val STALE_RUNNING_MS = 10 * 60 * 1000L
     }
 
     fun schedule(notice: AgentNoticeEntity) {
@@ -66,6 +68,7 @@ class NoticeScheduler @Inject constructor(
     /** 开机、应用更新或时区变化后重排；已过期的 user 通知立即补发。 */
     suspend fun restoreAll() {
         val now = System.currentTimeMillis()
+        recoverStaleRunning(now)
         noticeDao.getPendingOnce().forEach { notice ->
             when {
                 notice.triggerAt > now -> schedule(notice)
@@ -87,24 +90,34 @@ class NoticeScheduler @Inject constructor(
             noticeDao.updateStatus(id, "done", null, now)
             notifyUser(notice)
         } else {
-            startExecution(notice)
+            startExecution(id)
         }
     }
 
     /** 应用回到前台时补执行到期未跑的 self 通知（保底轨）。 */
     suspend fun deliverDueSelfNotices() {
-        noticeDao.getDueSelfOnce(System.currentTimeMillis()).forEach { startExecution(it) }
+        val now = System.currentTimeMillis()
+        // 普通打开应用也先回收系统强停遗留的 running 记录，否则只能等下次开机/更新恢复。
+        recoverStaleRunning(now)
+        noticeDao.getDueSelfOnce(now).forEach { startExecution(it.id) }
     }
 
-    private suspend fun startExecution(notice: AgentNoticeEntity) {
+    private suspend fun recoverStaleRunning(now: Long) {
+        noticeDao.getStaleRunningOnce(now - STALE_RUNNING_MS).forEach {
+            noticeDao.updateStatus(it.id, "pending", null, now)
+        }
+    }
+
+    private suspend fun startExecution(id: String) {
         val now = System.currentTimeMillis()
-        noticeDao.updateStatus(notice.id, "running", null, now)
+        // 原子认领：闹钟轨与保底轨并发时只有一方能启动执行
+        if (noticeDao.claimRunning(id, now) != 1) return
         try {
-            NoticeExecutionService.start(context, notice.id)
+            NoticeExecutionService.start(context, id)
         } catch (t: Throwable) {
             // 后台启动被系统拒绝（Doze / ROM 限制）：回退 pending，等下次打开应用补执行
             Log.w(TAG, "background execution blocked, defer to next app open", t)
-            noticeDao.updateStatus(notice.id, "pending", null, System.currentTimeMillis())
+            noticeDao.updateStatus(id, "pending", null, System.currentTimeMillis())
         }
     }
 

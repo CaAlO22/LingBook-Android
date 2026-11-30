@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import com.lingji.app.data.db.entities.HomeConversationEntity
 import com.lingji.app.data.db.entities.HomeFragmentEntity
 import com.lingji.app.data.db.entities.HomeMessageEntity
@@ -25,11 +26,19 @@ interface HomeChatDao {
      * 云同步专用：纯 UPDATE，不触发 INSERT OR REPLACE 的行删除，
      * 避免外键 CASCADE 误删该会话的本地消息。返回受影响行数。
      */
-    @Query("UPDATE home_conversations SET title = :title, created_at = :createdAt, updated_at = :updatedAt WHERE id = :id")
-    suspend fun updateConversationFull(id: String, title: String, createdAt: Long, updatedAt: Long): Int
+    @Query("UPDATE home_conversations SET title = :title, created_at = :createdAt, updated_at = :updatedAt, active_leaf_id = :activeLeafId WHERE id = :id")
+    suspend fun updateConversationFull(id: String, title: String, createdAt: Long, updatedAt: Long, activeLeafId: String?): Int
 
     @Query("UPDATE home_conversations SET title = :title, updated_at = :updatedAt WHERE id = :id")
     suspend fun updateConversationTimestamp(id: String, title: String, updatedAt: Long)
+
+    /** 消息树：切换/推进活动路径末端。 */
+    @Query("UPDATE home_conversations SET active_leaf_id = :leafId, updated_at = :updatedAt WHERE id = :id")
+    suspend fun updateConversationLeaf(id: String, leafId: String?, updatedAt: Long)
+
+    /** 消息树：回合落库时一并更新标题与活动路径末端。 */
+    @Query("UPDATE home_conversations SET title = :title, updated_at = :updatedAt, active_leaf_id = :leafId WHERE id = :id")
+    suspend fun updateConversationTitleAndLeaf(id: String, title: String, updatedAt: Long, leafId: String?)
 
     @Query("DELETE FROM home_conversations WHERE id = :id")
     suspend fun deleteConversation(id: String)
@@ -40,7 +49,27 @@ interface HomeChatDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertMessage(message: HomeMessageEntity)
 
-    @Query("INSERT OR REPLACE INTO home_messages (id, conversation_id, role, content, tool_calls_json, timestamp, updatedAt) VALUES (:id, :conversationId, :role, :content, :toolCallsJson, :timestamp, :updatedAt)")
+    /** 消息树：插入消息与推进活动 leaf 必须同事务，避免进程中断后新消息被旧路径隐藏。 */
+    @Transaction
+    suspend fun insertMessageAndAdvanceLeaf(message: HomeMessageEntity) {
+        insertMessage(message)
+        updateConversationLeaf(message.conversation_id, message.id, message.updatedAt)
+    }
+
+    /** 消息树：整回合落库并更新标题/活动 leaf，任一步失败都不留下半成品。 */
+    @Transaction
+    suspend fun insertMessagesAndAdvanceLeaf(
+        messages: List<HomeMessageEntity>,
+        conversationId: String,
+        title: String,
+        updatedAt: Long,
+        leafId: String?
+    ) {
+        insertMessages(messages)
+        updateConversationTitleAndLeaf(conversationId, title, updatedAt, leafId)
+    }
+
+    @Query("INSERT OR REPLACE INTO home_messages (id, conversation_id, role, content, tool_calls_json, timestamp, updatedAt, parent_id) VALUES (:id, :conversationId, :role, :content, :toolCallsJson, :timestamp, :updatedAt, :parentId)")
     suspend fun insertMessageRaw(
         id: String,
         conversationId: String,
@@ -48,7 +77,8 @@ interface HomeChatDao {
         content: String,
         toolCallsJson: String?,
         timestamp: Long,
-        updatedAt: Long
+        updatedAt: Long,
+        parentId: String? = null
     )
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -59,6 +89,10 @@ interface HomeChatDao {
 
     @Query("DELETE FROM home_messages WHERE id = :id")
     suspend fun deleteMessageById(id: String)
+
+    /** 消息树：删除消息子树（节点 + 全部后代）。 */
+    @Query("DELETE FROM home_messages WHERE id IN (:ids)")
+    suspend fun deleteMessagesByIds(ids: List<String>)
 
     // ── 云同步 ──
 

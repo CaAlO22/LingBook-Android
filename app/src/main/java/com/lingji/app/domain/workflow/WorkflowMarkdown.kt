@@ -39,9 +39,12 @@ object WorkflowMarkdown {
     )
 
     fun parse(markdown: String): Parsed {
+        // 字段解析前先剔除图示：data URI 里含 "base64,;charset=..." 等分号，
+        // 若混进「下个节点名称」会被 split(';') 切碎，导致合法跳转目标校验失败
+        val source = IMAGE_REGEX.replace(markdown) { "" }
         val sections = mutableMapOf<String, StringBuilder>()
         var current: StringBuilder? = null
-        for (line in markdown.lines()) {
+        for (line in source.lines()) {
             val trimmed = line.trim()
             val header = if (trimmed.startsWith("#")) trimmed.removePrefix("#").trim() else null
             if (header != null && header in FIELDS) {

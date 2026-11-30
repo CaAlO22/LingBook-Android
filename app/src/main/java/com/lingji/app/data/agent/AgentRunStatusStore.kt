@@ -1,12 +1,13 @@
 package com.lingji.app.data.agent
 
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -48,8 +49,17 @@ class AgentRunStatusStore @Inject constructor() {
     private val _appForeground = MutableStateFlow(true)
     val appForeground: StateFlow<Boolean> = _appForeground.asStateFlow()
 
-    private val _stopRequests = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
-    val stopRequests: SharedFlow<Unit> = _stopRequests.asSharedFlow()
+    /**
+     * 停止请求用 CONFLATED Channel 而不是无 replay 的 SharedFlow：
+     * 收集者暂时不存在时事件不会丢失，ViewModel 重建后仍能收到并取消任务。
+     */
+    private val _stopRequests = Channel<Unit>(Channel.CONFLATED)
+    val stopRequests: Flow<Unit> = _stopRequests.receiveAsFlow()
+
+    /** 按 runId 维护活动工作流，避免一个运行结束就清空其它运行的状态。 */
+    private data class ActiveWorkflow(val taskName: String, val nodeName: String, val at: Long)
+
+    private val activeWorkflows = ConcurrentHashMap<String, ActiveWorkflow>()
 
     fun sync(
         running: Boolean,
@@ -90,26 +100,30 @@ class AgentRunStatusStore @Inject constructor() {
         _appForeground.value = foreground
     }
 
-    /** 工作流开始时置为运行中，换节点时更新节点名，结束时清空。 */
-    fun syncWorkflow(running: Boolean, taskName: String = "", nodeName: String = "") {
+    /** 工作流开始时置为运行中，换节点时更新节点名，结束时移除该 run；多运行并存时展示最近更新的一个。 */
+    fun syncWorkflow(runId: String, running: Boolean, taskName: String = "", nodeName: String = "") {
         val now = System.currentTimeMillis()
+        if (running) {
+            activeWorkflows[runId] = ActiveWorkflow(taskName, nodeName, now)
+        } else {
+            activeWorkflows.remove(runId)
+        }
+        val current = activeWorkflows.values.maxByOrNull { it.at }
         _workflowStatus.update { old ->
             when {
-                !running -> if (old.isRunning) {
+                current == null -> if (old.isRunning) {
                     old.copy(isRunning = false, nodeName = "", lastUpdateAt = now)
                 } else {
                     old
                 }
 
-                !old.isRunning || old.taskName != taskName -> WorkflowStatus(
+                else -> WorkflowStatus(
                     isRunning = true,
-                    taskName = taskName,
-                    nodeName = nodeName,
-                    startedAt = now,
+                    taskName = current.taskName.ifBlank { old.taskName },
+                    nodeName = current.nodeName,
+                    startedAt = if (old.isRunning && old.taskName == current.taskName) old.startedAt else now,
                     lastUpdateAt = now
                 )
-
-                else -> old.copy(nodeName = nodeName, lastUpdateAt = now)
             }
         }
     }
@@ -128,6 +142,6 @@ class AgentRunStatusStore @Inject constructor() {
     }
 
     fun requestStop() {
-        _stopRequests.tryEmit(Unit)
+        _stopRequests.trySend(Unit)
     }
 }

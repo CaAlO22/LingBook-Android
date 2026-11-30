@@ -23,5 +23,7 @@ data class HomeMessageEntity(
     val content: String,
     val tool_calls_json: String?,
     val timestamp: Long,
-    @ColumnInfo(defaultValue = "0") val updatedAt: Long = System.currentTimeMillis()
+    @ColumnInfo(defaultValue = "0") val updatedAt: Long = System.currentTimeMillis(),
+    /** 消息树：父消息 id。用户消息指向上一回合末条 assistant；回合内行线性链；首条为 null。 */
+    val parent_id: String? = null
 )

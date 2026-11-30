@@ -53,7 +53,10 @@ object AppModule {
                 LingjiDatabase.MIGRATION_25_26,
                 LingjiDatabase.MIGRATION_26_27,
                 LingjiDatabase.MIGRATION_27_28,
-                LingjiDatabase.MIGRATION_28_29
+                LingjiDatabase.MIGRATION_28_29,
+                LingjiDatabase.MIGRATION_29_30,
+                LingjiDatabase.MIGRATION_30_31,
+                LingjiDatabase.MIGRATION_31_32
             )
             .addCallback(
                 object : RoomDatabase.Callback() {

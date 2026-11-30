@@ -1,14 +1,9 @@
 package com.lingji.app.domain.tool
 
 import com.google.gson.JsonObject
-import com.lingji.app.data.db.dao.SubjectSummaryDao
-import com.lingji.app.data.remote.IndexService
-import com.lingji.app.data.remote.LLMService
-import com.lingji.app.data.repository.SettingsRepository
 import com.lingji.app.data.repository.SubjectRepository
 import com.lingji.app.domain.model.Subject
 import com.lingji.app.domain.model.SubjectType
-import com.lingji.app.domain.tool.image.ConversationImageStore
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.mockk
@@ -23,14 +18,7 @@ import org.junit.Test
 class ToolRegistryTitleTest {
 
     private val repo = mockk<SubjectRepository>()
-    private val registry = ToolRegistry(
-        repo,
-        mockk<LLMService>(),
-        mockk<SettingsRepository>(),
-        mockk<SubjectSummaryDao>(),
-        mockk<IndexService>(),
-        mockk<ConversationImageStore>()
-    )
+    private val registry = createTestToolRegistry(repo)
 
     private val subjects = listOf(
         Subject(id = "7b7fe4f2", title = "英语单词", type = SubjectType.FRAGMENT),

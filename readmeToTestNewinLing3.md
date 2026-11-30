@@ -20,7 +20,7 @@
 | 记忆管理页 | `ui/screens/MemoryScreen.kt`、`ui/viewmodel/MemoryViewModel.kt` | `agent_memories` |
 | MCP 接入（Streamable HTTP） | `data/mcp/McpClient.kt`、`McpManager.kt`、`ui/screens/McpScreen.kt` | `mcp_servers` |
 
-数据库当前版本 **27**（迁移链 23→24 记忆/通知，24→25 工作流，25→26 节点 Markdown，26→27 MCP 配置）。
+数据库当前版本 **32**（迁移链 23→24 记忆/通知，24→25 工作流，25→26 节点 Markdown，26→27 MCP 配置，27→28 起逐步扩展助理与会话能力，31→32 消息树）。
 
 ## 1. 环境准备
 
@@ -66,7 +66,7 @@ provider 取值见 `domain/model/Models.kt` 的 APIProvider 枚举。视觉测�
 ### 迁移验证
 
 ```sql
-PRAGMA user_version;  -- 期望 27
+PRAGMA user_version;  -- 期望 32
 SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'agent_%' OR name LIKE 'workflow_%';
 ```
 

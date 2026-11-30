@@ -9,8 +9,11 @@ import com.lingji.app.domain.model.AISettings
 import com.lingji.app.domain.model.ModelConfig
 import com.lingji.app.domain.model.toAISettings
 import com.lingji.app.domain.provider.ProviderRegistry
+import com.lingji.app.domain.tool.ToolErrorCode
 import com.lingji.app.domain.tool.buildJsonArray
 import com.lingji.app.domain.tool.buildJsonObject
+import com.lingji.app.domain.tool.toolError
+import kotlinx.coroutines.CancellationException
 
 /**
  * 子代理工具。
@@ -70,7 +73,17 @@ object SubagentTool {
         )
 
         repeat(MAX_ITERATIONS) {
-            val response = llmService.chatWithTools(messages, toolSchemas, settings)
+            val response = try {
+                llmService.chatWithTools(messages, toolSchemas, settings)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                return toolError(
+                    ToolErrorCode.EXECUTION_FAILED,
+                    "子代理模型调用失败：${t.message ?: "未知错误"}",
+                    "suggestion" to "缩小任务范围或稍后重试"
+                )
+            }
             val message = response.choices?.firstOrNull()?.message
                 ?: return "子代理没有返回结果。"
             val toolCalls = message.tool_calls
@@ -92,7 +105,19 @@ object SubagentTool {
                 val params = runCatching {
                     gson.fromJson(call.function.arguments, JsonObject::class.java)
                 }.getOrNull() ?: JsonObject()
-                val result = executeTool(call.function.name, params)
+                // 子代理的工具异常也转成统一错误 JSON，父 Agent 才能按同一格式解读
+                val result = try {
+                    executeTool(call.function.name, params)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    toolError(
+                        ToolErrorCode.EXECUTION_FAILED,
+                        t.message ?: "子代理工具执行失败",
+                        "tool_name" to call.function.name,
+                        "suggestion" to null
+                    )
+                }
                 messages.add(
                     ChatMessage(role = "tool", content = result, toolCallId = call.id)
                 )

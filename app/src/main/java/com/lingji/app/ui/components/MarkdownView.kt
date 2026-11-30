@@ -25,6 +25,8 @@ fun MarkdownView(
     textColor: Color? = null,
     textSizeSp: Float? = null,
     alignEnd: Boolean = false,
+    /** agent 气泡文字选择：启用原生选择手柄与系统复制浮层。 */
+    selectable: Boolean = false,
     onTextViewReady: ((TextView) -> Unit)? = null
 ) {
     val context = LocalContext.current
@@ -53,6 +55,8 @@ fun MarkdownView(
             if (textColor != null) textView.setTextColor(textColor.toArgb())
             if (textSizeSp != null) textView.textSize = textSizeSp
             textView.gravity = if (alignEnd) Gravity.END else Gravity.START
+            // 放在 setMarkdown 之后：选择模式会接管 movement method
+            textView.setTextIsSelectable(selectable)
             onTextViewReady?.invoke(textView)
         },
         modifier = modifier

@@ -32,6 +32,8 @@ class McpManager @Inject constructor(
     private val toolCache = ConcurrentHashMap<String, List<McpToolDef>>()
     private val serverNames = ConcurrentHashMap<String, String>()
     private val connectLock = Mutex()
+    // 每次 connect/disconnect 递增；握手完成后只有仍是最新一代才允许写入缓存
+    private val generations = ConcurrentHashMap<String, Long>()
 
     private val _states = MutableStateFlow<Map<String, ServerState>>(emptyMap())
     val states: StateFlow<Map<String, ServerState>> = _states
@@ -40,28 +42,45 @@ class McpManager @Inject constructor(
         _states.value = _states.value + (serverId to state)
     }
 
+    private fun nextGeneration(serverId: String): Long =
+        generations.merge(serverId, 1L, Long::plus) ?: 1L
+
     /** 连接并拉取工具列表；失败记录错误状态。 */
-    suspend fun connect(server: McpServerEntity): Boolean = connectLock.withLock {
+    suspend fun connect(server: McpServerEntity): Boolean {
+        val generation = nextGeneration(server.id)
         setState(server.id, ServerState("connecting", "", 0))
-        return try {
-            val client = McpClient(server.url, server.token)
-            client.initialize()
-            val tools = client.listTools()
-            clients[server.id] = client
-            toolCache[server.id] = tools
-            serverNames[server.id] = server.name
-            setState(server.id, ServerState("connected", "", tools.size))
-            true
-        } catch (t: Throwable) {
-            clients.remove(server.id)
-            toolCache.remove(server.id)
-            setState(server.id, ServerState("error", t.message ?: "连接失败", 0))
-            false
+        return connectLock.withLock {
+            // 排队期间已有更新的连接/断开请求，本次直接作废
+            if (generations[server.id] != generation) return@withLock false
+            try {
+                val client = McpClient(server.url, server.token)
+                client.initialize()
+                val tools = client.listTools()
+                // 握手期间被禁用、删除或重连：丢弃结果并关闭连接
+                val stillEnabled = serverDao.getByIdOnce(server.id)?.enabled == true
+                if (generations[server.id] != generation || !stillEnabled) {
+                    client.close()
+                    return@withLock false
+                }
+                clients[server.id] = client
+                toolCache[server.id] = tools
+                serverNames[server.id] = server.name
+                setState(server.id, ServerState("connected", "", tools.size))
+                true
+            } catch (t: Throwable) {
+                clients.remove(server.id)
+                toolCache.remove(server.id)
+                serverNames.remove(server.id)
+                setState(server.id, ServerState("error", t.message ?: "连接失败", 0))
+                false
+            }
         }
     }
 
     fun disconnect(serverId: String) {
-        clients.remove(serverId)
+        // 递增代号，使尚未完成的握手结果失效
+        nextGeneration(serverId)
+        clients.remove(serverId)?.close()
         toolCache.remove(serverId)
         serverNames.remove(serverId)
         _states.value = _states.value - serverId
@@ -76,7 +95,8 @@ class McpManager @Inject constructor(
         name.map { if (it.isLetterOrDigit() || it == '_' || it == '-') it else '_' }.joinToString("")
 
     private fun exposedName(serverId: String, toolName: String): String =
-        "mcp__${sanitize(serverNames[serverId] ?: serverId)}__$toolName"
+        // 附加 serverId 短后缀：不同服务器重名（含清洗后同名）时工具名仍唯一
+        "mcp__${sanitize(serverNames[serverId] ?: serverId).take(20)}_${serverId.take(6)}__$toolName"
 
     /** 已连接服务器的工具 schema（OpenAI function-calling 格式）。 */
     fun openAITools(): JsonArray = JsonArray().apply {

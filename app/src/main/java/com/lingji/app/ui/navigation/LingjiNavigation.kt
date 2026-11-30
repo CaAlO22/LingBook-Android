@@ -268,6 +268,19 @@ fun LingjiNavigation(
         navController.popBackStack("gallery", inclusive = false)
         viewModel.importSharedContent(payload)
     }
+    // Agent 启动工作流后直接进入执行页，避免分享处理停留在聊天界面看不到后续
+    LaunchedEffect(viewModel) {
+        viewModel.workflowRunStarted.collect { runId ->
+            val currentRunId = navController.currentBackStackEntry?.arguments?.getString("runId")
+            if (currentRunId != runId) {
+                navController.navigate("workflow_run/$runId") { launchSingleTop = true }
+            }
+        }
+    }
+    // 信息岛：点助理提醒通知时无论当前在哪个二级页，都先回到首页再打开提醒列表
+    LaunchedEffect(openNoticeInbox) {
+        if (openNoticeInbox) navController.popBackStack("gallery", inclusive = false)
+    }
     // 信息岛：是否手势导航——手势返回没有应用内按下记录，用于决定返回终点
     val context = LocalContext.current
     val hasGestureNav = remember(context) {

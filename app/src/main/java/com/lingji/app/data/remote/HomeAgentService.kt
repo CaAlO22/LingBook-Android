@@ -75,7 +75,9 @@ class HomeAgentService @Inject constructor(
             val messages = mutableListOf(ChatMessage("system", systemPrompt))
             // 换模型或关闭思考后，剥掉历史里残留的 reasoning_content，
             // 避免把它发给不认识该字段的接口；需要时（MiMo + 思考开启）则原样保留。
-            messages.addAll(priorMessages.map { msg ->
+            // 信息岛：历史上下文中的工具图片只保留最新两张，其余用占位文本替换；用户图片不受影响。
+            val history = ToolImageInjection.pruneHistoryToolImages(priorMessages)
+            messages.addAll(history.map { msg ->
                 if (keepReasoning || msg.reasoning_content == null) msg
                 else msg.copy(reasoning_content = null)
             })
@@ -128,6 +130,7 @@ class HomeAgentService @Inject constructor(
                     tool_calls = toolCalls
                 ))
 
+                val pendingImages = mutableListOf<com.lingji.app.data.remote.models.ImageContentPart>()
                 for (tc in toolCalls) {
                     val toolName = tc.function.name
                     val argsString = tc.function.arguments
@@ -135,6 +138,9 @@ class HomeAgentService @Inject constructor(
                         gson.fromJson(argsString, JsonObject::class.java) ?: JsonObject()
                     } catch (e: Exception) {
                         JsonObject()
+                    }
+                    if (toolName == "run_workflow") {
+                        params.withWorkflowRequestContext(question, imageNumbers)
                     }
                     val result = if (toolName == SubagentTool.NAME && assistant != null) {
                         val task = params.get("task")?.takeIf { it.isJsonPrimitive }?.asString
@@ -144,7 +150,12 @@ class HomeAgentService @Inject constructor(
                             SubagentTool.run(
                                 task = task,
                                 toolSchemas = allTools,
-                                executeTool = { name, args -> toolRegistry.executeTool(name, args) },
+                                executeTool = { name, args ->
+                                    if (name == "run_workflow") {
+                                        args.withWorkflowRequestContext(question, imageNumbers)
+                                    }
+                                    toolRegistry.executeTool(name, args)
+                                },
                                 llmService = llmService,
                                 assistant = assistant,
                                 parentSettings = settings
@@ -159,8 +170,10 @@ class HomeAgentService @Inject constructor(
                         content = result,
                         toolCallId = tc.id
                     ))
-                    ToolImageInjection.maybeInject(result, conversationImageStore, gson, messages)
+                    ToolImageInjection.imageParts(result, conversationImageStore, gson).let(pendingImages::addAll)
                 }
+                // 全部 tool 消息追加完再注入图片，避免打断 tool 消息序列
+                ToolImageInjection.appendImages(pendingImages, messages)
                 budget--
 
                 if (budget == 0 && !hasAssessed && total < MAX_TOTAL_ITERATIONS) {
@@ -181,6 +194,8 @@ class HomeAgentService @Inject constructor(
             onAgentMessages(messages.toList())
             onToken(fallback)
             onComplete(fallback)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             onError(e.message ?: "Agent 执行失败")
         }
@@ -191,3 +206,20 @@ class HomeAgentService @Inject constructor(
         private const val MAX_TOTAL_ITERATIONS = 50
     }
 }
+
+/** 首页 Agent 启动工作流时，把当前请求与附图作为默认输入，避免分享内容在接力时丢失。 */
+internal fun JsonObject.withWorkflowRequestContext(question: String, imageNumbers: List<Int>): JsonObject {
+    val existingInput = get("input")?.takeIf { it.isJsonPrimitive && !it.isJsonNull }?.asString
+    if (existingInput.isNullOrBlank()) {
+        addProperty("input", question.take(MAX_WORKFLOW_CONTEXT_CHARS))
+    }
+    val existingImages = runCatching { getAsJsonArray("image_numbers") }.getOrNull()
+    if ((existingImages == null || existingImages.size() == 0) && imageNumbers.isNotEmpty()) {
+        val numbers = JsonArray().apply { imageNumbers.take(MAX_WORKFLOW_CONTEXT_IMAGES).forEach { add(it) } }
+        add("image_numbers", numbers)
+    }
+    return this
+}
+
+private const val MAX_WORKFLOW_CONTEXT_CHARS = 20_000
+private const val MAX_WORKFLOW_CONTEXT_IMAGES = 9

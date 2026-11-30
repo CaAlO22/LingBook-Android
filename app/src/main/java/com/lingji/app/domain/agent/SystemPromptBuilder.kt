@@ -52,6 +52,10 @@ object SystemPromptBuilder {
 - 应用启动、页面加载、提交表单优先等待，不要连续空点；每次操作后用 get_screen / screenshot 核对结果。
 - 游戏、画布等没有控件树的界面，先用 screenshot 定位，再用 swipe 的坐标模式滑动；需要慢速拖动时加大 duration_ms。"""
 
+    private const val VISUAL_RULES = """【图示】需要图示复杂内容（图表、流程、结构、对比）时，可在回复中输出 ```html 围栏块，前端会渲染为内联可交互图示。
+- 内容必须完全自包含：内联 CSS/JS，禁止引用任何外部资源；唯一例外是 chart.js，可写 https://cdn.jsdelivr.net/npm/chart.js@4/dist/chart.umd.js，应用会本地供给。
+- 图示简洁清晰、适合手机宽度查看；几句话能说清的内容不要用它。"""
+
     private const val SUBAGENT_SECTION = """【子代理】已配置辅助模型：遇到相对独立、步骤较多的子任务，可调用 subagent 工具委托执行；task 需写清完整上下文与期望产出，主线任务仍由你自己完成。"""
 
     fun build(
@@ -79,6 +83,7 @@ object SystemPromptBuilder {
                 append("当前对话可以访问用户的所有笔记，subject_id 需根据上下文或通过 list_subjects / summarize_all_notes 获取。")
                 append("完整的历史对话可用 list_conversations / get_conversation 回看。")
                 append("\n\n").append(PHONE_RULES)
+                append("\n\n").append(VISUAL_RULES)
             }
             Scope.SINGLE_NOTE -> append("当前处于单篇笔记内，所有工具的作用范围已限定为这篇笔记，subject_id 自动注入，无需传 subject_id 或 subject_title。")
         }

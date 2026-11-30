@@ -22,6 +22,8 @@ class ReminderRestoreReceiver : BroadcastReceiver() {
     @Inject lateinit var noticeScheduler: NoticeScheduler
 
     override fun onReceive(context: Context, intent: Intent) {
+        // 显式广播不受 intent-filter 限制，必须校验 action，避免任意应用触发重排
+        if (intent.action !in ALLOWED_ACTIONS) return
         val pendingResult = goAsync()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
@@ -33,5 +35,14 @@ class ReminderRestoreReceiver : BroadcastReceiver() {
                 pendingResult.finish()
             }
         }
+    }
+
+    private companion object {
+        val ALLOWED_ACTIONS = setOf(
+            Intent.ACTION_BOOT_COMPLETED,
+            Intent.ACTION_MY_PACKAGE_REPLACED,
+            Intent.ACTION_TIME_CHANGED,
+            Intent.ACTION_TIMEZONE_CHANGED
+        )
     }
 }

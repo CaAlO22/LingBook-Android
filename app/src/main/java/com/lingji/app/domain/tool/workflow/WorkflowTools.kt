@@ -41,7 +41,7 @@ object WorkflowTools {
         SaveWorkflow(dao, imageStore),
         UpdateWorkflow(dao, imageStore),
         DeleteWorkflow(dao, runDao),
-        RunWorkflow(dao, runner)
+        RunWorkflow(dao, runner, imageStore)
     )
 
     private suspend fun resolve(dao: WorkflowDao, params: JsonObject): AgentWorkflowEntity? {
@@ -286,30 +286,55 @@ object WorkflowTools {
         }
     }
 
-    private class RunWorkflow(private val dao: WorkflowDao, private val runner: Lazy<WorkflowRunner>) : Tool {
+    private class RunWorkflow(
+        private val dao: WorkflowDao,
+        private val runner: Lazy<WorkflowRunner>,
+        private val imageStore: ConversationImageStore
+    ) : Tool {
         override val name = "run_workflow"
         override val description = "启动一个工作流，由独立执行器按节点图操控手机完成。id 与 name 二选一。" +
-            "启动后返回 run_id，进度与提问在工作流执行页展示；涉及付款/发送的节点仍会暂停征求用户同意。"
+            "处理分享、图片或文件时，把需要工作流使用的原文/摘要放入 input，相关图片编号放入 image_numbers；" +
+            "首页 Agent 未传时会自动补上当前请求与附图。启动后返回 run_id，并自动打开工作流执行页；" +
+            "涉及付款/发送的节点仍会暂停征求用户同意。"
         override val parameters: JsonObject = buildJsonObject {
             "type" to "object"
             "properties" to buildJsonObject {
                 "id" to buildJsonObject { "type" to "string"; "description" to "工作流 ID（与 name 二选一）" }
                 "name" to buildJsonObject { "type" to "string"; "description" to "工作流名称（与 id 二选一）" }
+                "input" to buildJsonObject {
+                    "type" to "string"
+                    "description" to "工作流要处理的外部内容，如分享原文、链接、文件正文或明确的任务参数"
+                }
+                "image_numbers" to buildJsonObject {
+                    "type" to "array"
+                    "description" to "需要随输入传给工作流的当前对话图片编号"
+                    "items" to buildJsonObject { "type" to "integer" }
+                }
             }
         }
 
         override suspend fun execute(params: JsonObject): String {
             val workflow = resolve(dao, params) ?: return resolveError()
             return try {
-                val runId = runner.get().start(workflow.id)
+                val input = params.paramString("input").orEmpty().take(MAX_WORKFLOW_INPUT_CHARS)
+                val images = params.getAsJsonArray("image_numbers")
+                    ?.mapNotNull { runCatching { it.asInt }.getOrNull() }
+                    ?.distinct()
+                    ?.take(MAX_WORKFLOW_INPUT_IMAGES)
+                    ?.mapNotNull { imageStore.getImage(it) }
+                    .orEmpty()
+                val runId = runner.get().start(workflow.id, input = input, inputImages = images)
                 buildJsonObject {
                     "run_id" to runId
                     "workflow" to workflow.name
-                    "note" to "工作流已开始执行，可在「工作流执行页」查看进度并回答提问"
+                    "note" to "工作流已开始执行，正在打开执行页"
                 }.toString()
             } catch (t: Throwable) {
                 toolError(ToolErrorCode.EXECUTION_FAILED, t.message ?: "启动失败", "suggestion" to "确认工作流校验通过且 AI 已配置")
             }
         }
     }
+
+    private const val MAX_WORKFLOW_INPUT_CHARS = 20_000
+    private const val MAX_WORKFLOW_INPUT_IMAGES = 9
 }

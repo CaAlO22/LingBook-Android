@@ -33,6 +33,30 @@ object ScreenTools {
     private const val MAX_ELEMENTS = 80
     private const val MAX_TEXT_LINES = 60
     private const val MAX_SUMMARY_CHARS = 6000
+    // 快照超过该时长视为失效，避免用户已切换界面后仍按旧编号点击
+    private const val SNAPSHOT_MAX_AGE_MS = 120_000L
+
+    private fun snapshotInvalidReason(
+        snapshot: AccessibilityBridge.Snapshot,
+        service: LingjiAccessibilityService
+    ): String? {
+        val currentPkg = service.rootInActiveWindow?.packageName?.toString()
+        if (!currentPkg.isNullOrEmpty() && snapshot.packageName.isNotEmpty() && currentPkg != snapshot.packageName) {
+            return toolError(
+                ToolErrorCode.INVALID_PARAMETER,
+                "屏幕已切换到「$currentPkg」，旧编号已失效",
+                "suggestion" to "重新调用 get_screen 获取最新编号"
+            )
+        }
+        if (System.currentTimeMillis() - snapshot.takenAt > SNAPSHOT_MAX_AGE_MS) {
+            return toolError(
+                ToolErrorCode.INVALID_PARAMETER,
+                "屏幕快照已过期（超过 ${SNAPSHOT_MAX_AGE_MS / 1000} 秒）",
+                "suggestion" to "重新调用 get_screen 获取最新界面"
+            )
+        }
+        return null
+    }
 
     fun create(captureManager: ScreenCaptureManager): List<Tool> = listOf(
         GetScreen(),
@@ -171,6 +195,7 @@ object ScreenTools {
             if (index != null) {
                 val snapshot = AccessibilityBridge.snapshot()
                     ?: return toolError(ToolErrorCode.INVALID_PARAMETER, "还没有屏幕快照", "suggestion" to "先调用 get_screen")
+                snapshotInvalidReason(snapshot, service)?.let { return it }
                 if (index < 1 || index > snapshot.nodes.size) {
                     return toolError(
                         ToolErrorCode.INVALID_PARAMETER,
@@ -229,7 +254,9 @@ object ScreenTools {
             val root = service.rootInActiveWindow
                 ?: return toolError(ToolErrorCode.EXECUTION_FAILED, "当前没有可操作的窗口", "suggestion" to "重新 get_screen")
             val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-                ?: AccessibilityBridge.snapshot()?.nodes?.firstOrNull { isEditable(it) }
+                ?: AccessibilityBridge.snapshot()
+                    ?.takeIf { snapshotInvalidReason(it, service) == null }
+                    ?.nodes?.firstOrNull { isEditable(it) }
                 ?: return toolError(
                     ToolErrorCode.OBJECT_NOT_FOUND,
                     "屏幕上没有聚焦的输入框",

@@ -143,8 +143,8 @@ fun HomeAggregationPage(
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
-        // 底部预留悬浮对话胶囊的高度，与卡片列表页一致。
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 100.dp),
+        // 三页重构后聚合页不再有悬浮碎片胶囊，底部无需预留其高度。
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         if (todos.isNotEmpty()) {

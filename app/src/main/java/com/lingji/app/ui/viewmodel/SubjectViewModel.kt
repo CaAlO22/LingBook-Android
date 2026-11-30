@@ -20,6 +20,9 @@ import com.lingji.app.data.remote.HomeAgentService
 import com.lingji.app.data.remote.IndexService
 import com.lingji.app.data.remote.LLMService
 import com.lingji.app.data.remote.models.ChatMessage
+import com.lingji.app.data.remote.models.ImageContentPart
+import com.lingji.app.data.remote.models.ImageUrl
+import com.lingji.app.data.remote.models.TextContentPart
 import com.lingji.app.data.remote.models.ToolCall
 import com.lingji.app.data.repository.SettingsRepository
 import com.lingji.app.data.repository.SubjectRepository
@@ -44,14 +47,16 @@ import com.lingji.app.domain.model.generateId
 import com.lingji.app.domain.tool.image.ConversationImageStore
 import com.lingji.app.ui.components.ChatMode
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -74,15 +79,21 @@ class SubjectViewModel @Inject constructor(
     private val homeChatDao: HomeChatDao,
     private val conversationImageStore: ConversationImageStore,
     private val syncTombstoneDao: SyncTombstoneDao,
-    private val agentRunStatusStore: AgentRunStatusStore
+    private val agentRunStatusStore: AgentRunStatusStore,
+    private val workflowRunner: com.lingji.app.domain.workflow.WorkflowRunner
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(SubjectUiState())
     val uiState: StateFlow<SubjectUiState> = _uiState.asStateFlow()
+    val workflowRunStarted = workflowRunner.runStarted
 
     private val gson = Gson()
     private val homeMessageCache = mutableMapOf<String, List<HomeChatMessage>>()
     private val homeAgentMessageCache = mutableMapOf<String, List<ChatMessage>>()
+    /** 消息树：当前会话的全部落库消息（含非活动分支），用于路径解析与子树操作。 */
+    private var currentEntities: List<HomeMessageEntity> = emptyList()
+    /** 消息树：当前会话活动路径末端；随 loadConversation / 发送 / 编辑 / 重试 / 切换版本更新。 */
+    private var activeLeafId: String? = null
     /**
      * 单笔记 Agent 的完整对话消息（含 assistant.tool_calls 与 tool 结果），按笔记 ID 缓存。
      * 只回传文本对会让模型在下一轮看不到工具调用痕迹，从而模仿"只说不做"。
@@ -154,6 +165,8 @@ class SubjectViewModel @Inject constructor(
         processingJob = null
         setProcessing(false)
         _uiState.update { it.copy(homeIsLoading = false, homeStreamLine = "") }
+        // 通知栏停止同时覆盖工作流运行，否则只有 home Agent 会被取消
+        viewModelScope.launch { workflowRunner.cancelAll() }
     }
 
     /** 把当前首页对话导出为 Markdown，写入用户在系统文件选择器中指定的位置。 */
@@ -1150,11 +1163,21 @@ class SubjectViewModel @Inject constructor(
         }
     }
 
-    // 信息岛：助理提醒通知点击后展开对话并定位到助理动态会话
+    // 信息岛：助理提醒通知点击后定位到 Lingent 页的助理动态会话
     fun openNoticeInboxChat() {
-        _uiState.update { it.copy(homeChatExpanded = true, homeStreamLine = "") }
         loadConversation(com.lingji.app.data.reminder.NoticeExecutionService.INBOX_CONVERSATION_ID)
         loadHomeConversations()
+        requestLingentPage()
+    }
+
+    /** 三页重构：请求 UI 跳转到 Lingent 页（pager 第 0 页）。 */
+    fun requestLingentPage() {
+        _uiState.update { it.copy(lingentNavRequest = it.lingentNavRequest + 1) }
+    }
+
+    /** UI 消费跳页请求后复位，避免返回首页时再次执行旧动画。 */
+    fun consumeLingentNavRequest() {
+        _uiState.update { it.copy(lingentNavRequest = 0) }
     }
 
     private fun loadHomeFragments() {
@@ -1180,9 +1203,14 @@ class SubjectViewModel @Inject constructor(
                 _uiState.update { it.copy(homeConversations = conversations) }
             }
         }
+        // Lingent 页「新对话」确认需要碎片数量，会话列表拉起时一并收集碎片
+        if (fragmentsCollectJob == null) loadHomeFragments()
     }
 
     fun startNewConversation() {
+        // 信息岛：切换会话必须真正停止上一轮 Agent，否则回复会继续写进新会话
+        processingJob?.cancel()
+        processingJob = null
         setProcessing(false)
         messagesCollectJob?.cancel()
         conversationImageStore.clear()
@@ -1191,61 +1219,351 @@ class SubjectViewModel @Inject constructor(
         if (currentId != null && currentMessages.isNotEmpty()) {
             homeMessageCache[currentId] = currentMessages
         }
+        currentEntities = emptyList()
+        activeLeafId = null
         _uiState.update { it.copy(
             homeCurrentConversationId = null,
             homeMessages = emptyList(),
             homeStreamLine = "",
             homeFragments = emptyList(),
-            homeIsLoading = false
+            homeIsLoading = false,
+            aiErrorMessage = null
         ) }
         viewModelScope.launch { homeChatDao.clearAllFragments() }
         homeAgentMessageCache.remove("_current")
     }
 
     fun loadConversation(id: String) {
+        processingJob?.cancel()
+        processingJob = null
         setProcessing(false)
         conversationImageStore.clear()
-        // 加载会话时，若用户在碎片界面，则切换到 Agent 界面
-        if (_uiState.value.homeChatMode == ChatMode.FRAGMENT) {
-            _uiState.update { it.copy(homeChatMode = ChatMode.AGENT) }
-        }
         val currentId = _uiState.value.homeCurrentConversationId
         val currentMessages = _uiState.value.homeMessages
         if (currentId != null && currentMessages.isNotEmpty()) {
             homeMessageCache[currentId] = currentMessages
         }
-        homeMessageCache[id]?.let { cached ->
-            _uiState.update { it.copy(homeCurrentConversationId = id, homeMessages = cached) }
-            return
-        }
         messagesCollectJob?.cancel()
-        _uiState.update { it.copy(homeCurrentConversationId = id, homeMessages = emptyList()) }
+        currentEntities = emptyList()
+        activeLeafId = null
+        _uiState.update { it.copy(
+            homeCurrentConversationId = id,
+            homeMessages = emptyList(),
+            homeStreamLine = "",
+            homeIsLoading = false,
+            aiErrorMessage = null
+        ) }
         messagesCollectJob = viewModelScope.launch {
+            activeLeafId = homeChatDao.getConversationById(id)?.active_leaf_id
             homeChatDao.getMessages(id).collect { entities ->
-                val messages = entities.map { e ->
-                    HomeChatMessage(role = e.role, content = e.content, toolCallsJson = e.tool_calls_json, timestamp = e.timestamp)
-                }
+                currentEntities = entities
+                val messages = buildUiMessages(entities)
                 homeMessageCache[id] = messages
                 _uiState.update { it.copy(homeMessages = messages) }
-                homeAgentMessageCache["_current"] = entities
-                    // 数据库里只存了工具调用的中文描述（没有 tool_call_id / arguments），
-                    // 直接当作 tool 消息回传会破坏 assistant(tool_calls) + tool 的配对，接口会报错。
-                    .filter { it.role != "tool" && it.role != "system" }
-                    .map { e ->
-                        if (e.tool_calls_json != null) {
-                            val tc = Gson().fromJson(e.tool_calls_json, Array<ToolCall>::class.java)
-                            ChatMessage(role = e.role, content = e.content, tool_calls = tc?.toList())
-                        } else {
-                            ChatMessage(role = e.role, content = e.content)
-                        }
-                    }
+                rebuildAgentContext(entities, resolvePath(entities, activeLeafId))
             }
         }
     }
 
+    // ───────────────────────── 消息树 ─────────────────────────
+
+    /** 从活动 leaf 沿 parent 回溯到根再反转；leaf 失效（被删/同步覆盖）时回退到时间序最后一条。 */
+    private fun resolvePath(entities: List<HomeMessageEntity>, leafId: String?): List<HomeMessageEntity> {
+        if (entities.isEmpty()) return emptyList()
+        val byId = entities.associateBy { it.id }
+        var leaf = leafId?.let { byId[it] } ?: entities.maxByOrNull { it.timestamp } ?: return emptyList()
+        val path = mutableListOf<HomeMessageEntity>()
+        val visited = mutableSetOf<String>()
+        while (true) {
+            if (!visited.add(leaf.id)) break // 防御环状 parent（异常数据）
+            path.add(leaf)
+            leaf = leaf.parent_id?.let { byId[it] } ?: break
+        }
+        return path.asReversed()
+    }
+
+    /** 活动路径 → UI 消息，附版本导航元数据（用户消息按兄弟用户消息计，agent 消息按整回合计）。 */
+    private fun buildUiMessages(entities: List<HomeMessageEntity>): List<HomeChatMessage> {
+        val path = resolvePath(entities, activeLeafId)
+        if (path.isEmpty()) return emptyList()
+        val byId = entities.associateBy { it.id }
+        val children = entities.groupBy { it.parent_id }
+
+        // 回合首行：沿 parent 上溯到「父行是用户消息」为止
+        fun turnStart(e: HomeMessageEntity): HomeMessageEntity {
+            var cur = e
+            val seen = mutableSetOf<String>()
+            while (seen.add(cur.id)) {
+                val p = cur.parent_id?.let { byId[it] } ?: break
+                if (p.role == "user") break
+                cur = p
+            }
+            return cur
+        }
+
+        fun isProactiveMessage(e: HomeMessageEntity): Boolean {
+            var cur = e
+            val seen = mutableSetOf<String>()
+            var hasUserAncestor = false
+            while (seen.add(cur.id)) {
+                if (cur.role == "user") hasUserAncestor = true
+                if (cur.role == "system" && cur.content.startsWith("⏰ 定时提醒")) return true
+                cur = cur.parent_id?.let { byId[it] } ?: break
+            }
+            // 兼容早期没有系统标记的主动消息；普通用户回合始终不算主动消息。
+            return !hasUserAncestor &&
+                _uiState.value.homeCurrentConversationId ==
+                com.lingji.app.data.reminder.NoticeExecutionService.INBOX_CONVERSATION_ID
+        }
+
+        val turnStarts = entities.filter { it.role != "user" }.map { turnStart(it) }.distinctBy { it.id }
+        val turnSiblings = turnStarts.groupBy { it.parent_id }
+        val turnToolFlags = entities.filter { it.role == "tool" }
+            .map { turnStart(it).id }.toSet()
+
+        return path.mapIndexed { index, e ->
+            val idx: Int
+            val count: Int
+            val hasTools: Boolean
+            if (e.role == "user") {
+                val sibs = (children[e.parent_id] ?: emptyList())
+                    .filter { it.role == "user" }.sortedBy { it.timestamp }
+                idx = sibs.indexOfFirst { it.id == e.id }.coerceAtLeast(0)
+                count = sibs.size.coerceAtLeast(1)
+                hasTools = false
+            } else {
+                val ts = turnStart(e)
+                val sibs = (turnSiblings[ts.parent_id] ?: emptyList()).sortedBy { it.timestamp }
+                // 整回合导航只挂在末条 assistant 气泡，避免同一版本在回合中间重复显示。
+                val isTurnEnd = e.role == "assistant" &&
+                    (index == path.lastIndex || path.getOrNull(index + 1)?.role == "user")
+                idx = if (isTurnEnd) sibs.indexOfFirst { it.id == ts.id }.coerceAtLeast(0) else 0
+                count = if (isTurnEnd) sibs.size.coerceAtLeast(1) else 1
+                hasTools = ts.id in turnToolFlags
+            }
+            HomeChatMessage(
+                id = e.id, role = e.role, content = e.content,
+                toolCallsJson = e.tool_calls_json, timestamp = e.timestamp,
+                versionIndex = idx, versionCount = count, turnHasTools = hasTools,
+                isProactive = e.role != "user" && isProactiveMessage(e)
+            )
+        }
+    }
+
+    /** 由活动路径重建回传模型的上下文（与落库读回同一规则：跳过 tool/system 行）。 */
+    private fun rebuildAgentContext(entities: List<HomeMessageEntity>, path: List<HomeMessageEntity>) {
+        val pathIds = path.map { it.id }.toSet()
+        homeAgentMessageCache["_current"] = entities
+            .filter { it.id in pathIds && it.role != "tool" && it.role != "system" }
+            .map { e ->
+                if (e.tool_calls_json != null) {
+                    val tc = Gson().fromJson(e.tool_calls_json, Array<ToolCall>::class.java)
+                    ChatMessage(role = e.role, content = historyContent(e.content, e.role), tool_calls = tc?.toList())
+                } else {
+                    ChatMessage(role = e.role, content = historyContent(e.content, e.role))
+                }
+            }
+    }
+
+    /** 沿最新（timestamp 最大）子行下探到子树 leaf，用于版本切换与删除后的路径回退。 */
+    private fun deepestLatestLeaf(entities: List<HomeMessageEntity>, startId: String?): String? {
+        if (startId == null) return entities.maxByOrNull { it.timestamp }?.id
+        val children = entities.groupBy { it.parent_id }
+        var cur: String = startId
+        val seen = mutableSetOf<String>()
+        while (seen.add(cur)) {
+            val next = children[cur]?.maxByOrNull { it.timestamp }?.id ?: break
+            cur = next
+        }
+        return cur
+    }
+
+    /** 收集节点及其全部后代 id（删除子树用）。 */
+    private fun subtreeIds(entities: List<HomeMessageEntity>, rootId: String): List<String> {
+        val children = entities.groupBy { it.parent_id }
+        val result = mutableListOf<String>()
+        val stack = ArrayDeque<String>()
+        stack.addLast(rootId)
+        while (stack.isNotEmpty()) {
+            val id = stack.removeLast()
+            result.add(id)
+            children[id]?.forEach { stack.addLast(it.id) }
+        }
+        return result
+    }
+
+    /**
+     * 修改用户消息：创建同 parent 的兄弟分支并重新生成，旧分支保留。
+     * 原消息中的图片自动保留（编辑框只展示文字部分）。
+     */
+    fun editUserMessage(messageId: String, newText: String) {
+        if (_uiState.value.homeIsLoading) return
+        val convId = _uiState.value.homeCurrentConversationId ?: return
+        val entity = currentEntities.find { it.id == messageId && it.role == "user" } ?: return
+        val trimmed = newText.trim()
+        if (trimmed.isEmpty()) return
+        if (!ensureAiConfigured()) return
+        processingJob?.cancel()
+        processingJob = viewModelScope.launch {
+            val images = historyImageRegex.findAll(entity.content).map { it.groupValues[1] }.toList()
+            val displayContent = if (images.isNotEmpty()) {
+                trimmed + "\n\n" + images.joinToString("\n\n") { "![图片]($it)" }
+            } else trimmed
+            val newId = UUID.randomUUID().toString()
+            val now = System.currentTimeMillis()
+            homeChatDao.insertMessageAndAdvanceLeaf(
+                HomeMessageEntity(
+                    id = newId, conversation_id = convId, role = "user", content = displayContent,
+                    tool_calls_json = null, timestamp = now, updatedAt = now, parent_id = entity.parent_id
+                )
+            )
+            activeLeafId = newId
+            val entities = homeChatDao.getMessagesOnce(convId)
+            currentEntities = entities
+            rebuildAgentContext(entities, resolvePath(entities, newId))
+            val question = historyImageRegex.replace(displayContent, "").trim()
+            val title = _uiState.value.homeConversations.find { it.id == convId }?.title ?: question
+            setProcessing(true, "AI 回答中…")
+            _uiState.update { it.copy(homeStreamLine = "", homeIsLoading = true, aiErrorMessage = null) }
+            runHomeAgent(question, convId, images, title, turnParentId = newId)
+        }
+    }
+
+    /**
+     * 重试 agent 回合：以该回合的用户消息为根新建兄弟回合重新生成，旧回合保留为旧版本。
+     * 不回滚已执行的工具副作用（提示词与 UI 轻提示负责告知）。
+     */
+    fun retryAssistantMessage(messageId: String) {
+        if (_uiState.value.homeIsLoading) return
+        val convId = _uiState.value.homeCurrentConversationId ?: return
+        val byId = currentEntities.associateBy { it.id }
+        val entity = byId[messageId] ?: return
+        if (entity.role != "assistant") return
+        // 上溯到回合根的用户消息
+        var cur = entity
+        val seen = mutableSetOf<String>()
+        var userRow: HomeMessageEntity? = null
+        while (seen.add(cur.id)) {
+            val p = cur.parent_id?.let { byId[it] } ?: break
+            if (p.role == "user") { userRow = p; break }
+            cur = p
+        }
+        val user = userRow ?: return // 无用户上文（如助理动态）不支持重试
+        if (!ensureAiConfigured()) return
+        val previousLeafId = activeLeafId
+        processingJob?.cancel()
+        processingJob = viewModelScope.launch {
+            // 活动路径先在内存中退回用户消息：UI 立即收起旧回合，流式重新生成。
+            // 不提前改 DB leaf，进程中断时旧答案仍保持可达；成功落库时再事务推进。
+            activeLeafId = user.id
+            val entities = homeChatDao.getMessagesOnce(convId)
+            currentEntities = entities
+            rebuildAgentContext(entities, resolvePath(entities, user.id))
+            // 重试不产生新消息行，Flow 不会重发射：手动收起旧回合
+            _uiState.update { it.copy(homeMessages = buildUiMessages(entities)) }
+            val images = historyImageRegex.findAll(user.content).map { it.groupValues[1] }.toList()
+            val question = historyImageRegex.replace(user.content, "").trim()
+            val title = _uiState.value.homeConversations.find { it.id == convId }?.title ?: question
+            setProcessing(true, "AI 回答中…")
+            _uiState.update { it.copy(homeStreamLine = "", homeIsLoading = true, aiErrorMessage = null) }
+            runHomeAgent(
+                question, convId, images, title,
+                turnParentId = user.id,
+                failureFallbackLeafId = previousLeafId,
+                failureFallbackFromLeafId = user.id
+            )
+        }
+    }
+
+    /** 删除消息子树（节点 + 全部后代）；活动路径经过被删子树时回退到幸存分支。 */
+    fun deleteMessageSubtree(messageId: String) {
+        val convId = _uiState.value.homeCurrentConversationId ?: return
+        val entities = currentEntities
+        val root = entities.find { it.id == messageId } ?: return
+        val ids = subtreeIds(entities, messageId)
+        // 先算好回退 leaf 并推进字段，再执行删除：删除触发的 Flow 重发射必须读到新路径
+        val leafAffected = activeLeafId in ids
+        val newLeaf = if (leafAffected) {
+            val idSet = ids.toSet()
+            val survivors = entities.filter { it.id !in idSet }
+            deepestLatestLeaf(survivors, root.parent_id)
+        } else activeLeafId
+        viewModelScope.launch {
+            val now = System.currentTimeMillis()
+            if (leafAffected) activeLeafId = newLeaf
+            homeChatDao.deleteMessagesByIds(ids)
+            syncTombstoneDao.insertAll(ids.map { SyncTombstoneEntity("home_messages", it, now) })
+            if (leafAffected) {
+                homeChatDao.updateConversationLeaf(convId, newLeaf, now)
+            }
+        }
+    }
+
+    /** 版本导航：在兄弟分支间切换（用户消息按兄弟用户消息，agent 消息按整回合）。 */
+    fun switchMessageVersion(messageId: String, delta: Int) {
+        val convId = _uiState.value.homeCurrentConversationId ?: return
+        val entities = currentEntities
+        val byId = entities.associateBy { it.id }
+        val entity = byId[messageId] ?: return
+        val children = entities.groupBy { it.parent_id }
+
+        fun turnStart(e: HomeMessageEntity): HomeMessageEntity {
+            var cur = e
+            val seen = mutableSetOf<String>()
+            while (seen.add(cur.id)) {
+                val p = cur.parent_id?.let { byId[it] } ?: break
+                if (p.role == "user") break
+                cur = p
+            }
+            return cur
+        }
+
+        val target: HomeMessageEntity
+        if (entity.role == "user") {
+            val sibs = (children[entity.parent_id] ?: emptyList())
+                .filter { it.role == "user" }.sortedBy { it.timestamp }
+            val idx = sibs.indexOfFirst { it.id == entity.id }
+            target = sibs.getOrNull(idx + delta) ?: return
+        } else {
+            val ts = turnStart(entity)
+            val sibs = (children[ts.parent_id] ?: emptyList())
+                .filter { it.role != "user" && turnStart(it).id == it.id }.sortedBy { it.timestamp }
+            val idx = sibs.indexOfFirst { it.id == ts.id }
+            target = sibs.getOrNull(idx + delta) ?: return
+        }
+        val leaf = deepestLatestLeaf(entities, target.id) ?: return
+        activeLeafId = leaf
+        // 切换版本不产生消息行变更，Flow 不会重发射：手动重建 UI 路径
+        _uiState.update { it.copy(homeMessages = buildUiMessages(entities)) }
+        viewModelScope.launch {
+            homeChatDao.updateConversationLeaf(convId, leaf, System.currentTimeMillis())
+            rebuildAgentContext(entities, resolvePath(entities, leaf))
+        }
+    }
+
+    private val historyImageRegex = Regex("""!\[[^\]]*]\((data:image/[^;)]+;base64,[^)]+)\)""")
+
+    /** 信息岛：会话切换后，旧任务的所有回调都不再影响当前界面。 */
+    private fun isActiveConversation(convId: String): Boolean =
+        _uiState.value.homeCurrentConversationId == convId
+
+    /**
+     * 信息岛：历史用户消息中的图片以 Markdown data URI 形式存储（仅供气泡渲染），
+     * 回传模型时必须转成多模态图片 part，否则整段 Base64 会被当作普通文本重复发送。
+     */
+    private fun historyContent(content: String, role: String): Any {
+        if (role != "user") return content
+        val images = historyImageRegex.findAll(content).map { it.groupValues[1] }.toList()
+        if (images.isEmpty()) return content
+        val text = historyImageRegex.replace(content, "").trim()
+        val parts = mutableListOf<Any>()
+        if (text.isNotEmpty()) parts.add(TextContentPart(text = text))
+        images.forEach { parts.add(ImageContentPart(imageUrl = ImageUrl(it))) }
+        return parts
+    }
+
     fun deleteConversation(id: String) {
         viewModelScope.launch {
-            // 云同步：为会话及其消息记录删除墓碑（消息随 FK 级联删除）
             val messageIds = homeChatDao.getMessagesOnce(id).map { it.id }
             val now = System.currentTimeMillis()
             homeChatDao.deleteConversation(id)
@@ -1310,12 +1628,12 @@ class SubjectViewModel @Inject constructor(
             append("\n注意：使用 add_fragment 工具添加碎片时，请传入该碎片对应的 timestamp 参数（上方括号中的毫秒时间戳），以保留碎片原始发送时间。\n")
         }
 
-        Log.d("Fragment", "organizeHomeFragments | switching to AGENT mode")
-        _uiState.update { it.copy(homeChatMode = ChatMode.AGENT) }
-        Log.d("Fragment", "organizeHomeFragments | clearing DB fragments")
-        viewModelScope.launch { homeChatDao.clearAllFragments() }
         Log.d("Fragment", "organizeHomeFragments | sending organize prompt to Agent")
-        sendHomeMessage(prompt)
+        val accepted = sendHomeMessage(prompt, clearFragmentsAfterSend = true)
+        if (accepted) {
+            // 整理请求发给 Agent，回复落在 Lingent 页，跳过去让用户看到方案
+            requestLingentPage()
+        }
     }
 
     private suspend fun persistHomeFragments(fragments: List<HomeFragmentData>) {
@@ -1337,6 +1655,11 @@ class SubjectViewModel @Inject constructor(
     fun importSharedContent(payload: SharedPayload) {
         if (payload.text.isBlank() && payload.attachments.isEmpty()) return
         viewModelScope.launch {
+            // 先打开 Lingent 页，让未配置、读取失败等结果都有可见的落点
+            if (_uiState.value.homeIsLoading) stopAiProcessing()
+            _uiState.update { it.copy(aiErrorMessage = null) }
+            requestLingentPage()
+            if (_uiState.value.homeConversations.isEmpty()) loadHomeConversations()
             // 冷启动分享时 Room 的设置流可能还没产出首帧，直接读一次，避免误判为未配置
             val settings = settingsRepository.getSettingsOnce()
             if (!settings.isConfigured()) {
@@ -1346,11 +1669,6 @@ class SubjectViewModel @Inject constructor(
                 return@launch
             }
             _uiState.update { it.copy(settings = settings) }
-            // 有回答正在进行时先停下，避免分享内容被单轮限制静默丢弃
-            if (_uiState.value.homeIsLoading) stopAiProcessing()
-            _uiState.update { it.copy(homeChatMode = ChatMode.AGENT) }
-            if (!_uiState.value.homeChatExpanded) toggleHomeChat()
-            if (_uiState.value.homeConversations.isEmpty()) loadHomeConversations()
 
             // 图片总量兜底（一次分享多张图片或多页 PDF），超出部分只保留文件信息
             val images = mutableListOf<String>()
@@ -1406,7 +1724,9 @@ class SubjectViewModel @Inject constructor(
                 append("请阅读后自行判断并直接执行：\n")
                 append("1. 若包含需要去做的事项、约定或时间安排，创建为待办；有明确时间就一并设置提醒；\n")
                 append("2. 若是有价值的信息、知识、文章或链接，整理成结构清晰的笔记并保存；\n")
-                append("3. 若内容含义不明确，或更像是在向我提问，就直接和我讨论，不要强行保存。\n")
+                append("3. 若内容含义不明确，或更像是在向我提问，就直接和我讨论，不要强行保存；\n")
+                append("4. 若内容明确匹配某个已保存的手机操控工作流，调用 run_workflow 接力执行；")
+                append("分享原文会作为 input 自动传入，相关图片编号会作为 image_numbers 自动传入，不要只回复建议而不启动。\n")
                 append("处理完用一两句话说明你做了什么。")
             }
             sendHomeMessage(prompt, images = images, displayText = buildShareDisplayText(payload, images.size))
@@ -1443,19 +1763,17 @@ class SubjectViewModel @Inject constructor(
         text: String,
         images: List<String> = emptyList(),
         // 信息岛：系统分享——气泡与会话标题单独使用分享原文，Agent 仍接收带处理要求的完整提示词
-        displayText: String? = null
-    ) {
-        val mode = _uiState.value.homeChatMode
-        Log.d("Fragment", "sendHomeMessage | mode=$mode text='${text.take(50)}' images=${images.size}")
-        if (text.isBlank() && images.isEmpty()) return
+        displayText: String? = null,
+        /** 用户消息成功落库后才通知 UI 消费草稿，避免保存失败时丢失输入。 */
+        onMessagePersisted: (() -> Unit)? = null,
+        /** 碎片整理只在整理消息成功落库后清空碎片。 */
+        clearFragmentsAfterSend: Boolean = false
+    ): Boolean {
+        Log.d("Fragment", "sendHomeMessage | text='${text.take(50)}' images=${images.size}")
+        if (text.isBlank() && images.isEmpty()) return false
 
-        if (mode == ChatMode.FRAGMENT) {
-            addHomeFragment(text)
-            return
-        }
-
-        if (_uiState.value.homeIsLoading) return
-        if (!ensureAiConfigured()) return
+        if (_uiState.value.homeIsLoading) return false
+        if (!ensureAiConfigured()) return false
 
         val timestamp = System.currentTimeMillis()
         val displayContent = displayText ?: if (images.isNotEmpty()) {
@@ -1473,23 +1791,50 @@ class SubjectViewModel @Inject constructor(
                 val title = displayContent.take(50).replace("\n", " ")
                 try {
                     homeChatDao.insertConversation(HomeConversationEntity(id = convId, title = title, created_at = timestamp, updated_at = timestamp))
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     Log.e("HomeChat", "insertConversation FAILED: ${e.message}", e)
+                    _uiState.update { it.copy(aiErrorMessage = "消息保存失败，请重试", homeIsLoading = false) }
+                    return@launch
                 }
                 _uiState.update { it.copy(homeCurrentConversationId = convId) }
             }
 
             try {
-                homeChatDao.insertMessageRaw(id = UUID.randomUUID().toString(), conversationId = convId, role = "user", content = displayContent, toolCallsJson = null, timestamp = timestamp, updatedAt = timestamp)
+                val userMsgId = UUID.randomUUID().toString()
+                homeChatDao.insertMessageAndAdvanceLeaf(
+                    HomeMessageEntity(
+                        id = userMsgId,
+                        conversation_id = convId,
+                        role = "user",
+                        content = displayContent,
+                        tool_calls_json = null,
+                        timestamp = timestamp,
+                        updatedAt = timestamp,
+                        parent_id = activeLeafId
+                    )
+                )
+                activeLeafId = userMsgId
+                onMessagePersisted?.invoke()
+                if (clearFragmentsAfterSend) {
+                    _uiState.update { it.copy(homeFragments = emptyList()) }
+                    viewModelScope.launch { homeChatDao.clearAllFragments() }
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                Log.e("HomeChat", "insertMessageRaw FAILED: ${e.message}", e)
+                Log.e("HomeChat", "insertMessageAndAdvanceLeaf FAILED: ${e.message}", e)
+                _uiState.update { it.copy(aiErrorMessage = "消息保存失败，请重试", homeIsLoading = false) }
+                return@launch
             }
 
             setProcessing(true, "AI 回答中…")
             _uiState.update { it.copy(homeMessages = it.homeMessages + userMessage, homeStreamLine = "", homeIsLoading = true, aiErrorMessage = null) }
             homeMessageCache[convId] = _uiState.value.homeMessages
-            runHomeAgent(text, convId, images, displayContent)
+            runHomeAgent(text, convId, images, displayContent, turnParentId = activeLeafId)
         }
+        return true
     }
 
     private suspend fun runHomeAgent(
@@ -1497,60 +1842,153 @@ class SubjectViewModel @Inject constructor(
         convId: String,
         images: List<String> = emptyList(),
         // 信息岛：系统分享——会话标题取用户可见的分享原文，而非内部提示词
-        conversationTitle: String = question
+        conversationTitle: String = question,
+        // 消息树：本回合的根父行（正常发送/编辑=用户消息 id，重试=原用户消息 id）
+        turnParentId: String? = null,
+        /** 重试失败/取消时恢复的旧活动 leaf；正常发送与编辑保留新用户分支。 */
+        failureFallbackLeafId: String? = null,
+        failureFallbackFromLeafId: String? = null
     ) {
-        val priorMessages = homeAgentMessageCache["_current"] ?: emptyList()
+        // 当前用户消息已由调用方落库；模型上下文只取它之前的路径，避免 question/images 重复追加。
+        val priorMessages = if (turnParentId != null) {
+            val entities = homeChatDao.getMessagesOnce(convId)
+            val path = resolvePath(entities, turnParentId)
+            val contextPath = if (path.lastOrNull()?.id == turnParentId) path.dropLast(1) else path
+            rebuildAgentContext(entities, contextPath)
+            homeAgentMessageCache["_current"] ?: emptyList()
+        } else {
+            homeAgentMessageCache["_current"] ?: emptyList()
+        }
         val collectedMessages = mutableListOf<ChatMessage>()
         val toolCallDescriptions = mutableListOf<HomeChatMessage>()
-        withContext(EditBatch(UUID.randomUUID().toString())) {
-        homeAgentService.runHomeAgentLoop(
-            question = question,
-            priorMessages = priorMessages,
-            images = images,
-            onReasoning = { appendReasoning(it) },
-            onToolCall = { toolName, args, result ->
-                // AI 岛用中文映射展示当前调用的工具，避免暴露原始工具名与参数 JSON
-                val desc = formatToolCall(toolName, args)
-                val islandDisplay = if (result.startsWith("Error:")) "⚠️ $desc（未成功）" else "🔧 $desc"
-                appendStream(islandDisplay + "\n\n")
-                // 聊天列表保持简洁显示
-                val chatDisplay = desc
-                val toolMsg = HomeChatMessage(role = "tool", content = chatDisplay)
-                toolCallDescriptions.add(toolMsg)
-                _uiState.update { it.copy(homeMessages = it.homeMessages + toolMsg) }
-            },
-            onToken = { token ->
-                appendStream(token)
-                _uiState.update { it.copy(homeStreamLine = it.homeStreamLine + token) }
-            },
-            onAgentMessages = { messages ->
-                collectedMessages.clear(); collectedMessages.addAll(messages)
-                // 去掉 system，避免下一轮重复注入系统提示词
-                homeAgentMessageCache["_current"] = messages.filter { it.role != "system" }
-            },
-            onComplete = { answer ->
-                setProcessing(false)
-                val assistantMsg = HomeChatMessage(role = "assistant", content = answer)
-                _uiState.update { it.copy(homeMessages = it.homeMessages + assistantMsg, homeStreamLine = "", homeIsLoading = false) }
-                homeMessageCache[convId] = _uiState.value.homeMessages
-                // 保存用户可见的消息：工具调用描述 + 最终回答（跳过原始 tool 结果和空内容消息）
-                val visibleEntities = toolCallDescriptions.map { msg ->
-                    HomeMessageEntity(id = UUID.randomUUID().toString(), conversation_id = convId, role = msg.role, content = msg.content, tool_calls_json = null, timestamp = msg.timestamp)
-                } + listOf(HomeMessageEntity(id = UUID.randomUUID().toString(), conversation_id = convId, role = "assistant", content = answer, tool_calls_json = null, timestamp = System.currentTimeMillis()))
-                viewModelScope.launch { homeChatDao.insertMessages(visibleEntities); homeChatDao.updateConversationTimestamp(id = convId, title = conversationTitle.take(50).replace("\n", " "), updatedAt = System.currentTimeMillis()) }
-            },
-            onError = { msg -> setProcessing(false); _uiState.update { it.copy(aiErrorMessage = msg, homeIsLoading = false) } },
-            onAssessment = { decision, reason, extraSteps ->
-                val display = if (decision == "CONTINUE") {
-                    "🔄 监督者判断任务未完成，追加 $extraSteps 轮工具调用（$reason）\n"
-                } else {
-                    "⏹️ 监督者判断应终止：$reason\n"
+        suspend fun restoreFailureLeaf() {
+            val from = failureFallbackFromLeafId ?: return
+            val fallback = failureFallbackLeafId
+            withContext(NonCancellable) {
+                if (isActiveConversation(convId) && activeLeafId == from) {
+                    activeLeafId = fallback
+                    val entities = homeChatDao.getMessagesOnce(convId)
+                    currentEntities = entities
+                    rebuildAgentContext(entities, resolvePath(entities, fallback))
+                    _uiState.update {
+                        it.copy(
+                            homeMessages = buildUiMessages(entities),
+                            homeStreamLine = "",
+                            homeIsLoading = false
+                        )
+                    }
                 }
-                appendStream(display)
-                val assessMsg = HomeChatMessage(role = "system", content = display.trim())
-                _uiState.update { it.copy(homeMessages = it.homeMessages + assessMsg) }
+                // 只在数据库仍指向本次重试的临时 leaf 时恢复，避免覆盖后续发送/切换。
+                val persistedLeaf = homeChatDao.getConversationById(convId)?.active_leaf_id
+                if (persistedLeaf == from) {
+                    homeChatDao.updateConversationLeaf(convId, fallback, System.currentTimeMillis())
+                }
             }
-        )
+        }
+        try {
+            withContext(EditBatch(UUID.randomUUID().toString())) {
+                homeAgentService.runHomeAgentLoop(
+                    question = question,
+                    priorMessages = priorMessages,
+                    images = images,
+                    onReasoning = onReasoning@{ if (!isActiveConversation(convId)) return@onReasoning; appendReasoning(it) },
+                    onToolCall = onToolCall@{ toolName, args, result ->
+                        if (!isActiveConversation(convId)) return@onToolCall
+                        // AI 岛用中文映射展示当前调用的工具，避免暴露原始工具名与参数 JSON
+                        val desc = formatToolCall(toolName, args)
+                        val islandDisplay = if (result.startsWith("Error:")) "⚠️ $desc（未成功）" else "🔧 $desc"
+                        appendStream(islandDisplay + "\n\n")
+                        // 聊天列表保持简洁显示
+                        val chatDisplay = desc
+                        val toolMsg = HomeChatMessage(role = "tool", content = chatDisplay)
+                        toolCallDescriptions.add(toolMsg)
+                        _uiState.update { it.copy(homeMessages = it.homeMessages + toolMsg) }
+                    },
+                    onToken = onToken@{ token ->
+                        if (!isActiveConversation(convId)) return@onToken
+                        appendStream(token)
+                        _uiState.update { it.copy(homeStreamLine = it.homeStreamLine + token) }
+                    },
+                    onAgentMessages = { messages ->
+                        if (isActiveConversation(convId)) {
+                            collectedMessages.clear(); collectedMessages.addAll(messages)
+                            // 去掉 system，避免下一轮重复注入系统提示词
+                            homeAgentMessageCache["_current"] = messages.filter { it.role != "system" }
+                        }
+                    },
+                    onComplete = onComplete@{ answer ->
+                        val active = isActiveConversation(convId)
+                        if (active) {
+                            setProcessing(false)
+                            val assistantMsg = HomeChatMessage(role = "assistant", content = answer)
+                            _uiState.update { it.copy(homeMessages = it.homeMessages + assistantMsg, homeStreamLine = "", homeIsLoading = false) }
+                            homeMessageCache[convId] = _uiState.value.homeMessages
+                        }
+                        // 即使已切走，回答仍归属原会话，照常落库
+                        // 保存用户可见的消息：工具调用描述 + 最终回答（跳过原始 tool 结果和空内容消息）
+                        // 消息树：回合内行沿 parent 线性链（用户消息 → tool₁ → … → assistant）
+                        var chainParent = turnParentId
+                        val toolEntities = toolCallDescriptions.map { msg ->
+                            val eid = UUID.randomUUID().toString()
+                            val e = HomeMessageEntity(id = eid, conversation_id = convId, role = msg.role, content = msg.content, tool_calls_json = null, timestamp = msg.timestamp, parent_id = chainParent)
+                            chainParent = eid
+                            e
+                        }
+                        val assistantId = UUID.randomUUID().toString()
+                        val visibleEntities = toolEntities + listOf(HomeMessageEntity(id = assistantId, conversation_id = convId, role = "assistant", content = answer, tool_calls_json = null, timestamp = System.currentTimeMillis(), parent_id = chainParent))
+                        // 先推进活动 leaf 再落库：消息 Flow 重发射时路径解析必须已指向新回合，
+                        // 否则 UI 会短暂（甚至持续）停留在旧路径上。
+                        if (isActiveConversation(convId)) activeLeafId = assistantId
+                        viewModelScope.launch {
+                            try {
+                                homeChatDao.insertMessagesAndAdvanceLeaf(
+                                    messages = visibleEntities,
+                                    conversationId = convId,
+                                    title = conversationTitle.take(50).replace("\n", " "),
+                                    updatedAt = System.currentTimeMillis(),
+                                    leafId = assistantId
+                                )
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Log.e("HomeChat", "insertMessagesAndAdvanceLeaf FAILED: ${e.message}", e)
+                                if (failureFallbackFromLeafId != null) {
+                                    restoreFailureLeaf()
+                                } else if (isActiveConversation(convId)) {
+                                    activeLeafId = turnParentId
+                                    val entities = homeChatDao.getMessagesOnce(convId)
+                                    currentEntities = entities
+                                    rebuildAgentContext(entities, resolvePath(entities, turnParentId))
+                                    _uiState.update { it.copy(homeMessages = buildUiMessages(entities)) }
+                                }
+                                if (isActiveConversation(convId)) {
+                                    _uiState.update { it.copy(aiErrorMessage = "回复保存失败，请重试") }
+                                }
+                            }
+                        }
+                    },
+                    onError = onError@{ msg ->
+                        if (!isActiveConversation(convId)) return@onError
+                        setProcessing(false)
+                        _uiState.update { it.copy(aiErrorMessage = msg, homeIsLoading = false, homeStreamLine = "") }
+                        viewModelScope.launch { restoreFailureLeaf() }
+                    },
+                    onAssessment = onAssessment@{ decision, reason, extraSteps ->
+                        if (!isActiveConversation(convId)) return@onAssessment
+                        val display = if (decision == "CONTINUE") {
+                            "🔄 监督者判断任务未完成，追加 $extraSteps 轮工具调用（$reason）\n"
+                        } else {
+                            "⏹️ 监督者判断应终止：$reason\n"
+                        }
+                        appendStream(display)
+                        val assessMsg = HomeChatMessage(role = "system", content = display.trim())
+                        _uiState.update { it.copy(homeMessages = it.homeMessages + assessMsg) }
+                    }
+                )
+            }
+        } catch (e: CancellationException) {
+            restoreFailureLeaf()
+            throw e
         }
     }
 

@@ -26,12 +26,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.width
@@ -56,6 +59,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -81,7 +85,9 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
@@ -104,6 +110,7 @@ import com.lingji.app.domain.model.TodoRepeat
 import com.lingji.app.domain.provider.ProviderRegistry
 import com.lingji.app.ui.chat.HomeChatBar
 import com.lingji.app.ui.chat.HomeChatSheet
+import com.lingji.app.ui.chat.LingentPage
 import com.lingji.app.ui.components.ClipboardTooLargeDialog
 import com.lingji.app.ui.components.ChatMode
 import com.lingji.app.ui.components.DeleteConfirmDialog
@@ -118,6 +125,9 @@ import com.lingji.app.ui.components.LingjiDialogConfirmButton
 import com.lingji.app.ui.components.LingjiDialogDismissButton
 import com.lingji.app.ui.components.SubjectCard
 import com.lingji.app.ui.components.SubjectCardMinHeight
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
+import kotlin.math.abs
 import com.lingji.app.ui.components.TimeDisplay
 import com.lingji.app.ui.components.TodoRepeatDialog
 import com.lingji.app.ui.components.arrowKeyFocusGuard
@@ -129,7 +139,6 @@ import dev.chrisbanes.haze.HazeStyle
 import dev.chrisbanes.haze.HazeTint
 import dev.chrisbanes.haze.haze
 import dev.chrisbanes.haze.hazeChild
-import kotlinx.coroutines.launch
 
 private const val CLIPBOARD_SIZE_LIMIT = 100_000
 
@@ -144,11 +153,37 @@ fun SubjectGalleryScreen(
     onNoticeInboxConsumed: () -> Unit = {}
 ) {
     val uiState by viewModel.uiState.collectAsState()
-    // 信息岛：点助理提醒通知直达首页助理动态
+    // 三页重构：Lingent(0) | 笔记列表(1) | 聚合(2)。pagerState 提升到顶层，
+    // 通知直达 / 系统分享 / 碎片整理等场景需要从 ViewModel 事件触发跳页。
+    val pagerState = rememberPagerState(
+        initialPage = when (uiState.settings.homePageMode) {
+            HomePageMode.LINGENT -> 0
+            HomePageMode.AGGREGATION -> 2
+            HomePageMode.CARD_LIST -> 1
+        },
+        pageCount = { 3 }
+    )
+    // 输入附件提升到 pager 之外，滑出 Lingent 页再回来不丢图。
+    var lingentImages by remember { mutableStateOf<List<String>>(emptyList()) }
+    // 信息岛：点助理提醒通知直达 Lingent 页助理动态
     LaunchedEffect(openNoticeInbox) {
         if (openNoticeInbox) {
             viewModel.openNoticeInboxChat()
+            pagerState.scrollToPage(0)
             onNoticeInboxConsumed()
+        }
+    }
+    // ViewModel 请求跳转 Lingent 页（分享接力、碎片整理等）
+    LaunchedEffect(uiState.lingentNavRequest) {
+        if (uiState.lingentNavRequest > 0) {
+            pagerState.animateScrollToPage(0)
+            viewModel.consumeLingentNavRequest()
+        }
+    }
+    // 碎片面板只属于笔记列表页；切到 Lingent/聚合时自动收起，避免遮挡跳转后的内容。
+    LaunchedEffect(pagerState.currentPage) {
+        if (pagerState.currentPage != 1 && uiState.homeChatExpanded) {
+            viewModel.toggleHomeChat()
         }
     }
     var showAddDialog by remember { mutableStateOf(false) }
@@ -319,10 +354,6 @@ fun SubjectGalleryScreen(
                 .padding(padding)
                 .onGloballyPositioned { containerCoords = it }
         ) {
-            val pagerState = rememberPagerState(
-                initialPage = if (uiState.settings.homePageMode == HomePageMode.AGGREGATION) 1 else 0,
-                pageCount = { 2 }
-            )
             // 设置里的默认落地页变化时跳转；手动左右滑动不回写设置。
             // 信息岛：只在设置值真正变化时跳转——pagerState 会随返回栈恢复当前页，
             // 若每次重组都按设置强制跳页，从笔记返回时会被拽回默认页（例如聚合页进笔记却回到卡片页）。
@@ -333,14 +364,47 @@ fun SubjectGalleryScreen(
                 val mode = uiState.settings.homePageMode
                 if (mode == appliedHomePageMode) return@LaunchedEffect
                 appliedHomePageMode = mode
-                val target = if (mode == HomePageMode.AGGREGATION) 1 else 0
+                val target = when (mode) {
+                    HomePageMode.LINGENT -> 0
+                    HomePageMode.AGGREGATION -> 2
+                    HomePageMode.CARD_LIST -> 1
+                }
                 if (pagerState.currentPage != target) pagerState.animateScrollToPage(target)
             }
             HorizontalPager(
                 state = pagerState,
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier
+                    .fillMaxSize()
+                    .mouseDragPageSwitch(pagerState, rememberCoroutineScope())
             ) { page ->
                 if (page == 0) {
+                    LingentPage(
+                        messages = uiState.homeMessages,
+                        streamLine = uiState.homeStreamLine,
+                        isLoading = uiState.homeIsLoading,
+                        conversations = uiState.homeConversations,
+                        currentConversationId = uiState.homeCurrentConversationId,
+                        fragmentCount = uiState.homeFragments.size,
+                        errorMessage = uiState.aiErrorMessage,
+                        supportsVision = ProviderRegistry.supportsVision(uiState.settings.provider, uiState.settings.modelName),
+                        selectedImages = lingentImages,
+                        onImagesChange = { lingentImages = it },
+                        onSend = { text, images, onPersisted ->
+                            viewModel.sendHomeMessage(text, images, onMessagePersisted = onPersisted)
+                        },
+                        onNewConversation = { viewModel.startNewConversation() },
+                        onLoadConversation = { viewModel.loadConversation(it) },
+                        onDeleteConversation = { viewModel.deleteConversation(it) },
+                        onLoadConversations = { viewModel.loadHomeConversations() },
+                        onExportConversation = { uri, onResult ->
+                            viewModel.exportCurrentConversation(uri, onResult)
+                        },
+                        onEditMessage = { id, text -> viewModel.editUserMessage(id, text) },
+                        onDeleteMessage = { viewModel.deleteMessageSubtree(it) },
+                        onRetryMessage = { viewModel.retryAssistantMessage(it) },
+                        onSwitchVersion = { id, delta -> viewModel.switchMessageVersion(id, delta) }
+                    )
+                } else if (page == 1) {
                     if (uiState.subjects.isEmpty() && uiState.folders.isEmpty()) {
                         EmptySubjectState(onCreate = { showAddDialog = true })
                     } else {
@@ -605,41 +669,48 @@ fun SubjectGalleryScreen(
                             viewModel.completeTodoFromAggregation(subjectId, itemId)
                         },
                         onFragmentClick = {
-                            viewModel.setHomeChatMode(ChatMode.FRAGMENT)
+                            // 碎片输入只保留在笔记列表页：跳页并展开碎片面板
+                            scope.launch { pagerState.animateScrollToPage(1) }
                             if (!uiState.homeChatExpanded) {
                                 viewModel.toggleHomeChat()
-                                if (uiState.homeConversations.isEmpty()) {
-                                    viewModel.loadHomeConversations()
-                                }
                             }
                         }
                     )
                 }
             }
-            // 页面指示点：卡片列表 / 聚合，可点击切换
-            Row(
+            // 三页切换胶囊：Lingent | 笔记列表 | 聚合，与 pagerState 双向同步，可点击切换
+            Surface(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .padding(top = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                shape = RoundedCornerShape(percent = 50),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
             ) {
-                repeat(2) { index ->
-                    val selected = pagerState.currentPage == index
-                    Box(
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .clickable { scope.launch { pagerState.animateScrollToPage(index) } }
-                            .padding(4.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(if (selected) 8.dp else 6.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    if (selected) MaterialTheme.colorScheme.primary
-                                    else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.3f)
-                                )
-                        )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.padding(4.dp)
+                ) {
+                    val pages = listOf(
+                        stringResource(R.string.page_lingent),
+                        stringResource(R.string.page_note_list),
+                        stringResource(R.string.page_aggregation)
+                    )
+                    pages.forEachIndexed { index, label ->
+                        val selected = pagerState.currentPage == index
+                        Surface(
+                            shape = RoundedCornerShape(percent = 50),
+                            color = if (selected) MaterialTheme.colorScheme.surface
+                                else Color.Transparent,
+                            onClick = { scope.launch { pagerState.animateScrollToPage(index) } }
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (selected) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -809,7 +880,8 @@ fun SubjectGalleryScreen(
         ClipboardTooLargeDialog(onDismiss = { showClipboardTooLargeDialog = false })
     }
 
-    // Home chat overlay — Haze 背景模糊实现毛玻璃效果
+    // 碎片输入入口 —— 仅笔记列表页显示；Haze 背景模糊实现毛玻璃效果
+    if (pagerState.currentPage == 1) {
     Box(
         modifier = Modifier
             .align(Alignment.BottomCenter)
@@ -832,15 +904,11 @@ fun SubjectGalleryScreen(
             }
     ) {
         HomeChatBar(
-            currentMode = uiState.homeChatMode,
-            onModeToggle = { viewModel.setHomeChatMode(it) },
             onClick = {
                 viewModel.toggleHomeChat()
-                if (uiState.homeConversations.isEmpty()) {
-                    viewModel.loadHomeConversations()
-                }
             },
         )
+    }
     }
 
     AnimatedVisibility(
@@ -850,26 +918,12 @@ fun SubjectGalleryScreen(
         modifier = Modifier.fillMaxSize()
     ) {
         HomeChatSheet(
-            messages = uiState.homeMessages,
-            streamLine = uiState.homeStreamLine,
-            isLoading = uiState.homeIsLoading,
-            currentMode = uiState.homeChatMode,
-            conversations = uiState.homeConversations,
-            currentConversationId = uiState.homeCurrentConversationId,
             fragments = uiState.homeFragments,
-            onSend = { text, images -> viewModel.sendHomeMessage(text, images) },
-            onModeChange = { viewModel.setHomeChatMode(it) },
-            onNewConversation = { viewModel.startNewConversation() },
-            onLoadConversation = { viewModel.loadConversation(it) },
-            onDeleteConversation = { viewModel.deleteConversation(it) },
+            onRecord = { viewModel.addHomeFragment(it) },
             onDeleteFragment = { viewModel.removeHomeFragment(it) },
             onEditFragment = { index, content -> viewModel.updateHomeFragment(index, content) },
             onOrganizeFragments = { viewModel.organizeHomeFragments() },
-            onDismiss = { viewModel.toggleHomeChat() },
-            onExportConversation = { uri, onResult ->
-                viewModel.exportCurrentConversation(uri, onResult)
-            },
-            supportsVision = ProviderRegistry.supportsVision(uiState.settings.provider, uiState.settings.modelName)
+            onDismiss = { viewModel.toggleHomeChat() }
         )
     }
     }
@@ -1273,6 +1327,50 @@ private fun AddSubjectDialog(
             )
         }
     )
+}
+
+/**
+ * 信息岛：首页鼠标左右拖动切换分页。
+ * 触摸拖动由 Pager 自身处理；这里只接管鼠标指针——模拟器/鼠标场景下 Pager 默认不响应按住拖动。
+ * 若子级（Pager 或卡片长按拖拽）已消费事件则自动让位，避免双重滚动。
+ */
+private fun Modifier.mouseDragPageSwitch(
+    pagerState: PagerState,
+    scope: CoroutineScope
+): Modifier = pointerInput(pagerState) {
+    awaitEachGesture {
+        val down = awaitFirstDown(requireUnconsumed = false)
+        if (down.type != PointerType.Mouse) return@awaitEachGesture
+        val touchSlop = viewConfiguration.touchSlop
+        var totalX = 0f
+        var dragging = false
+        var aborted = false
+        while (true) {
+            val event = awaitPointerEvent()
+            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+            if (change.isConsumed) {
+                aborted = true
+                break
+            }
+            if (!change.pressed) break
+            totalX += change.positionChange().x
+            if (!dragging && abs(totalX) > touchSlop) {
+                // 按住不动超过长按阈值后应让位给卡片拖拽排序
+                if (change.uptimeMillis - down.uptimeMillis > viewConfiguration.longPressTimeoutMillis) {
+                    aborted = true
+                    break
+                }
+                dragging = true
+            }
+            if (dragging) change.consume()
+        }
+        if (dragging && !aborted && abs(totalX) >= 48.dp.toPx()) {
+            val target = pagerState.currentPage + if (totalX < 0) 1 else -1
+            if (target in 0 until pagerState.pageCount) {
+                scope.launch { pagerState.animateScrollToPage(target) }
+            }
+        }
+    }
 }
 
 

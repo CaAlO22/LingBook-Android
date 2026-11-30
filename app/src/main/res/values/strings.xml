@@ -11,6 +11,7 @@
     <string name="confirm">确认</string>
     <string name="import_label">导入</string>
     <string name="export">导出</string>
+    <string name="share_read_failed">未能读取分享内容，请重试或改分享文本</string>
 
     <!-- 内容首页 -->
     <string name="gallery_title">灵记</string>
@@ -85,6 +86,10 @@
     <string name="todo_reminder_list_notification">还有 %1$d 项待办未完成，记得处理</string>
     <string name="todo_reminder_menu_summary">列表提醒：%1$s</string>
     <string name="todo_reminder_menu_summary_repeat">%1$s · %2$s</string>
+    <!-- 信息岛：待办提醒权限引导 -->
+    <string name="todo_reminder_permission_notification">通知权限未开启，到点提醒不会弹出</string>
+    <string name="todo_reminder_permission_exact">未授予「闹钟与提醒」权限，提醒可能延迟甚至丢失</string>
+    <string name="todo_reminder_permission_open">去开启</string>
 
     <!-- 文件夹 -->
     <string name="new_folder">新建文件夹</string>
@@ -102,6 +107,11 @@
     <string name="home_settings_description">打开应用时首页默认显示的页面，左右滑动可随时切换</string>
     <string name="home_mode_card_list">卡片列表</string>
     <string name="home_mode_aggregation">聚合</string>
+    <string name="home_mode_lingent">Lingent</string>
+    <!-- 三页切换胶囊 -->
+    <string name="page_lingent">Lingent</string>
+    <string name="page_note_list">笔记列表</string>
+    <string name="page_aggregation">聚合</string>
     <string name="aggregation_todo_section">未完成待办（%1$d）</string>
     <string name="aggregation_fragment_section">未收录碎片（%1$d）</string>
     <string name="aggregation_empty">暂无未完成待办和未收录碎片</string>
@@ -426,6 +436,7 @@
 
     <!-- Home Chat -->
     <string name="home_chat_title">灵记对话</string>
+    <string name="home_fragment_bar_hint">记录一条碎片…</string>
     <string name="home_chat_placeholder">向灵记提问...</string>
     <string name="home_chat_new_conversation">新对话</string>
     <string name="home_chat_history">历史对话</string>
@@ -435,6 +446,22 @@
     <string name="home_chat_empty">开始与灵记对话吧</string>
     <string name="home_chat_mode_ask">问答</string>
     <string name="home_chat_mode_agent">Agent</string>
+    <!-- 消息操作与消息树 -->
+    <string name="msg_edit">编辑</string>
+    <string name="msg_copy">复制</string>
+    <string name="msg_retry">重试</string>
+    <string name="msg_edit_title">编辑消息</string>
+    <string name="msg_edit_resend">保存并重新生成</string>
+    <string name="msg_edit_images_kept">原消息中的图片将自动保留</string>
+    <string name="msg_delete_confirm">删除这条消息及其后续回复？此操作不可恢复。</string>
+    <string name="msg_retry_tools_hint">该回合执行过工具操作。重新生成不会撤销已执行的操作（如已创建的笔记），且可能重复执行。</string>
+    <!-- 内联 HTML 图示 -->
+    <string name="html_visual_loading">正在生成图示…</string>
+    <string name="html_visual_failed">图示渲染失败</string>
+    <string name="html_visual_retry">重试</string>
+    <string name="html_visual_interactive">点击查看可交互版本</string>
+    <string name="html_visual_title">图示</string>
+    <string name="html_visual_close">关闭</string>
 
     <!-- 删除确认 -->
     <string name="delete_fragment_confirm">确定要删除这条碎片吗？此操作不可撤销。</string>

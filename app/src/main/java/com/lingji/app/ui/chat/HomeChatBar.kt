@@ -7,7 +7,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -17,13 +16,15 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.lingji.app.R
-import com.lingji.app.ui.components.ChatMode
 import com.lingji.app.ui.components.GlassSurface
 
+/**
+ * 笔记列表页底部碎片输入入口。
+ * 三页重构后碎片输入只保留在笔记列表页，Agent 对话已独立为 Lingent 页，
+ * 因此这里不再有模式切换徽标，点击直接展开碎片面板。
+ */
 @Composable
 fun HomeChatBar(
-    currentMode: ChatMode,
-    onModeToggle: (ChatMode) -> Unit,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -42,7 +43,7 @@ fun HomeChatBar(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = stringResource(R.string.home_chat_placeholder),
+                text = stringResource(R.string.home_fragment_bar_hint),
                 modifier = Modifier
                     .weight(1f)
                     .padding(horizontal = 8.dp),
@@ -51,31 +52,6 @@ fun HomeChatBar(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            val modeLabel = when (currentMode) {
-                ChatMode.FRAGMENT -> "碎片"
-                ChatMode.AGENT -> "AGENT"
-                else -> "ASK"
-            }
-            Surface(
-                onClick = {
-                    onModeToggle(if (currentMode == ChatMode.FRAGMENT) ChatMode.AGENT else ChatMode.FRAGMENT)
-                },
-                shape = RoundedCornerShape(12.dp),
-                color = if (currentMode == ChatMode.AGENT)
-                    MaterialTheme.colorScheme.primary.copy(alpha = 0.15f)
-                else
-                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
-            ) {
-                Text(
-                    text = modeLabel,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (currentMode == ChatMode.AGENT)
-                        MaterialTheme.colorScheme.primary
-                    else
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
         }
     }
 }

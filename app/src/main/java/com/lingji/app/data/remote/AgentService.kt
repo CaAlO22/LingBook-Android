@@ -75,7 +75,9 @@ class AgentService @Inject constructor(
             )
             // 换模型或关闭思考后，剥掉历史里残留的 reasoning_content，
             // 避免把它发给不认识该字段的接口；需要时（MiMo + 思考开启）则原样保留。
-            messages.addAll(priorMessages.map { msg ->
+            // 信息岛：历史上下文中的工具图片只保留最新两张，其余用占位文本替换；用户图片不受影响。
+            val history = ToolImageInjection.pruneHistoryToolImages(priorMessages)
+            messages.addAll(history.map { msg ->
                 if (keepReasoning || msg.reasoning_content == null) msg
                 else msg.copy(reasoning_content = null)
             })
@@ -117,6 +119,7 @@ class AgentService @Inject constructor(
                     tool_calls = toolCalls
                 ))
 
+                val pendingImages = mutableListOf<com.lingji.app.data.remote.models.ImageContentPart>()
                 for (tc in toolCalls) {
                     val toolName = tc.function.name
                     val argsString = tc.function.arguments
@@ -150,8 +153,10 @@ class AgentService @Inject constructor(
                         content = result,
                         toolCallId = tc.id
                     ))
-                    ToolImageInjection.maybeInject(result, conversationImageStore, gson, messages)
+                    ToolImageInjection.imageParts(result, conversationImageStore, gson).let(pendingImages::addAll)
                 }
+                // 全部 tool 消息追加完再注入图片，避免打断 tool 消息序列
+                ToolImageInjection.appendImages(pendingImages, messages)
                 budget--
 
                 if (budget == 0 && !hasAssessed && total < MAX_TOTAL_ITERATIONS) {
@@ -172,6 +177,8 @@ class AgentService @Inject constructor(
             onAgentMessages(messages.toList())
             onToken(fallback)
             onComplete(fallback)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             onError(e.message ?: "Agent 执行失败")
         }

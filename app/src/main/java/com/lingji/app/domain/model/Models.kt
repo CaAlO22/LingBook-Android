@@ -7,8 +7,8 @@ enum class APIProvider { OPENAI, DOUBAO, XIAOMI, BAILIAN, ZHIPU, DEEPSEEK, KIMI,
 enum class SubjectType { FRAGMENT, NOTEBOOK, TODO }
 enum class HorizontalSwipeAction { NONE, TOGGLE_PREVIEW, CHANGE_PAGE }
 
-/** 首页默认落地页：卡片列表或聚合页（未完成待办 + 未收录碎片）。 */
-enum class HomePageMode { CARD_LIST, AGGREGATION }
+/** 首页默认落地页：Lingent 助理页 / 卡片列表 / 聚合页（未完成待办 + 未收录碎片）。 */
+enum class HomePageMode { LINGENT, CARD_LIST, AGGREGATION }
 
 /**
  * 思考程度。

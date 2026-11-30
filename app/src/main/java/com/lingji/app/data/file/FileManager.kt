@@ -17,12 +17,28 @@ import javax.inject.Singleton
 class FileManager @Inject constructor(
     @ApplicationContext private val context: Context
 ) {
+    private companion object {
+        const val MAX_IMPORT_CHARS = 8 * 1024 * 1024
+    }
     private val gson = Gson()
+
+    private fun java.io.Reader.readLimited(maxChars: Int): String {
+        val sb = StringBuilder()
+        val buffer = CharArray(8192)
+        while (true) {
+            val n = read(buffer)
+            if (n < 0) break
+            if (sb.length + n > maxChars) error("导入文件过大")
+            sb.append(buffer, 0, n)
+        }
+        return sb.toString()
+    }
 
     suspend fun importSubject(uri: Uri): Subject? = withContext(Dispatchers.IO) {
         runCatching {
             context.contentResolver.openInputStream(uri)?.use { stream ->
-                val text = stream.bufferedReader().readText()
+                // 限制导入体积，避免异常文件耗尽内存
+                val text = stream.bufferedReader().readLimited(MAX_IMPORT_CHARS)
                 importSubjectFromText(text)
             }
         }.getOrNull()

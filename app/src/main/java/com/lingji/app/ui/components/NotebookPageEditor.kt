@@ -226,8 +226,8 @@ fun NotebookPageEditor(
         }
         hostState.cursorPosition = focusedTextIndex?.let { index ->
             val offsetBefore = segments.offsetBefore(index)
-            val selectionStart = textFieldValues[index]?.selection?.start ?: 0
-            (offsetBefore + selectionStart).coerceIn(0, content.length)
+            val selectionEnd = textFieldValues[index]?.selection?.end ?: 0
+            (offsetBefore + selectionEnd).coerceIn(0, content.length)
         } ?: content.length
     }
 
@@ -461,7 +461,7 @@ fun NotebookPageEditor(
                                         textFieldValues[index] = newValue
                                         lastTextEditMs = System.currentTimeMillis()
                                         if (focusedTextIndex == index) {
-                                            focusedSelection = newValue.selection.start
+                                            focusedSelection = newValue.selection.end
                                         }
                                         val newContent = segments.mapIndexed { i, seg ->
                                             when {

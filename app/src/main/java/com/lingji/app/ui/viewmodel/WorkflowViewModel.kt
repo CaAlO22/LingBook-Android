@@ -157,7 +157,7 @@ class WorkflowViewModel @Inject constructor(
     fun startRun(workflowId: String, onStarted: (String) -> Unit) {
         viewModelScope.launch {
             try {
-                val runId = runner.start(workflowId)
+                val runId = runner.start(workflowId, announce = false)
                 loadWorkflows()
                 onStarted(runId)
             } catch (t: Throwable) {

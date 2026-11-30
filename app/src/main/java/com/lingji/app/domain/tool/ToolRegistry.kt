@@ -19,6 +19,7 @@ import com.lingji.app.data.repository.SubjectRepository
 import com.lingji.app.domain.tool.conversation.ConversationTools
 import com.lingji.app.domain.tool.fragment.FragmentTools
 import com.lingji.app.domain.tool.image.ConversationImageStore
+import kotlinx.coroutines.ensureActive
 import com.lingji.app.domain.tool.image.ImageTools
 import com.lingji.app.domain.tool.memory.MemoryTools
 import com.lingji.app.domain.tool.note.NoteTools
@@ -85,6 +86,8 @@ class ToolRegistry @Inject constructor(
     }
 
     suspend fun executeTool(name: String, params: JsonObject): String {
+        // 信息岛：停止后不得再产生任何新工具调用，取消异常必须向上传播
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
         if (name.startsWith("mcp__")) return mcpManager.execute(name, params)
         val tool = tools[name] ?: return toolError(
             ToolErrorCode.UNKNOWN_TOOL,
@@ -98,6 +101,7 @@ class ToolRegistry @Inject constructor(
                 is SubjectResolution.Ok -> tool.execute(resolved.params)
             }
         }.getOrElse {
+            if (it is kotlinx.coroutines.CancellationException) throw it
             toolError(
                 ToolErrorCode.EXECUTION_FAILED,
                 it.message ?: "Unknown error",
