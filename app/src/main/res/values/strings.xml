@@ -179,6 +179,9 @@
     <string name="cd_generate_index">生成索引</string>
 
     <string name="cd_remove_image">移除图片</string>
+    <string name="cd_view_image">笔记图片，点击查看大图</string>
+    <string name="image_load_failed">图片加载失败</string>
+    <string name="cd_close_image_viewer">关闭图片查看器</string>
     <string name="content_hint">在此输入页面内容…</string>
     <string name="chat_placeholder">询问 AI 关于当前页的内容…</string>
     <string name="chat_target">询问：%1$s</string>

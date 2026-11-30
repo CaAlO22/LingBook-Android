@@ -65,6 +65,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -88,6 +89,8 @@ import com.lingji.app.ui.components.ClipboardTooLargeDialog
 import com.lingji.app.ui.components.DeleteConfirmDialog
 import com.lingji.app.ui.components.FloatingInputContainer
 import com.lingji.app.ui.components.IndexSearchPanel
+import com.lingji.app.ui.components.ImageViewerHost
+import com.lingji.app.ui.components.rememberImageViewerState
 import com.lingji.app.ui.components.LingjiDialog
 import com.lingji.app.ui.components.LingjiDialogConfirmButton
 import com.lingji.app.ui.components.LingjiDialogDismissButton
@@ -127,7 +130,7 @@ fun NotebookSubjectScreen(
     }
     val pages = liveSubject.pages ?: emptyList()
 
-    var currentPageId by remember(subject.id) {
+    var currentPageId by rememberSaveable(subject.id) {
         val remembered = subject.lastOpenedPageId
         val initial = if (remembered != null && pages.any { it.id == remembered }) remembered else pages.lastOrNull()?.id
         mutableStateOf(initial)
@@ -210,11 +213,17 @@ fun NotebookSubjectScreen(
     var debugDir by remember { mutableStateOf("—") }
     var debugAmount by remember { mutableStateOf("—") }
 
-    val editorHostState = rememberNotebookPageEditorHostState()
+    var savedIsPreview by rememberSaveable(subject.id) { mutableStateOf(false) }
+    val editorHostState = rememberNotebookPageEditorHostState(
+        initialPreview = savedIsPreview,
+        resetKey = subject.id
+    )
+    val imageViewerState = rememberImageViewerState()
     val imagePickerState = rememberImagePickerState()
 
     // 预览/编辑模式切换时清除陈旧的光标坐标，防止光标跟随逻辑基于旧坐标触发多余滚动。
     LaunchedEffect(editorHostState.isPreview) {
+        savedIsPreview = editorHostState.isPreview
         debugCursorY = 0f
     }
 
@@ -594,7 +603,12 @@ fun NotebookSubjectScreen(
                             },
                             onPageChange = { pageId -> currentPageId = pageId },
                             onCursorYChange = { debugCursorY = it },
-                            onDebugInfo = { debugScrollInfo = it }
+                            onDebugInfo = { debugScrollInfo = it },
+                            onImageClick = { _, ordinal ->
+                                currentPageId?.let { pageId ->
+                                    imageViewerState.open(pageId, ordinal)
+                                }
+                            }
                         )
                     }
                 }
@@ -602,6 +616,8 @@ fun NotebookSubjectScreen(
             }
         }
     }
+
+    ImageViewerHost(state = imageViewerState, pages = pages)
 
     if (showSearch) {
         IndexSearchPanel(

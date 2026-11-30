@@ -1,10 +1,9 @@
 package com.lingji.app.ui.components
 
-import android.graphics.BitmapFactory
-import android.util.Base64
 import android.util.Log
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Box
@@ -25,6 +24,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.BrokenImage
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -32,6 +32,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -54,12 +55,14 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.lingji.app.R
 import com.lingji.app.domain.model.NotebookPage
@@ -83,9 +86,8 @@ private fun imageMarkdown(url: String): String = "![图片]($url)"
 private fun parsePageContent(content: String): List<PageSegment> {
     if (content.isEmpty()) return listOf(PageSegment.Text(""))
     val result = mutableListOf<PageSegment>()
-    val regex = "!\\[.*?\\]\\((data:image/[^)]+)\\)".toRegex()
     var lastIndex = 0
-    regex.findAll(content).forEach { match ->
+    NOTEBOOK_IMAGE_REGEX.findAll(content).forEach { match ->
         if (match.range.first > lastIndex) {
             result.add(PageSegment.Text(content.substring(lastIndex, match.range.first)))
         }
@@ -121,7 +123,7 @@ private fun List<PageSegment>.offsetBefore(textIndex: Int): Int {
 /**
  * 用于将 [NotebookPageEditor] 内部的撤销/重做等操作暴露给外部宿主的状态持有者。
  */
-class NotebookPageEditorHostState internal constructor() {
+class NotebookPageEditorHostState internal constructor(initialPreview: Boolean = false) {
     var onUndo by mutableStateOf<(() -> Unit)?>(null)
         internal set
     var onRedo by mutableStateOf<(() -> Unit)?>(null)
@@ -132,7 +134,7 @@ class NotebookPageEditorHostState internal constructor() {
         internal set
     var isDirty by mutableStateOf(false)
         internal set
-    var isPreview by mutableStateOf(false)
+    var isPreview by mutableStateOf(initialPreview)
         internal set
     var cursorPosition by mutableStateOf(0)
         internal set
@@ -155,7 +157,12 @@ class NotebookPageEditorHostState internal constructor() {
 }
 
 @Composable
-fun rememberNotebookPageEditorHostState(): NotebookPageEditorHostState = remember { NotebookPageEditorHostState() }
+fun rememberNotebookPageEditorHostState(
+    initialPreview: Boolean = false,
+    resetKey: Any? = Unit
+): NotebookPageEditorHostState = remember(resetKey) {
+    NotebookPageEditorHostState(initialPreview)
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -168,7 +175,8 @@ fun NotebookPageEditor(
     hostState: NotebookPageEditorHostState = remember { NotebookPageEditorHostState() },
     modifier: Modifier = Modifier,
     onCursorYChange: ((Float) -> Unit)? = null,
-    onDebugInfo: ((String) -> Unit)? = null
+    onDebugInfo: ((String) -> Unit)? = null,
+    onImageClick: ((String, Int) -> Unit)? = null
 ) {
     val undoManager = remember(page.id) { UndoManager(PageEditState(page.title, page.content)) }
     val editState = undoManager.value
@@ -176,6 +184,9 @@ fun NotebookPageEditor(
     val content = editState.content
     val isDirty = page.indexedAt <= 0 || page.updatedAt > page.indexedAt
     val isPreview = hostState.isPreview
+    val windowClass = rememberNotebookWindowClass()
+    val configuration = LocalConfiguration.current
+    val isWindowLandscape = configuration.screenWidthDp > configuration.screenHeightDp
 
     val segments = remember(content) { parsePageContent(content) }
     val textFieldValues = remember { mutableStateMapOf<Int, TextFieldValue>() }
@@ -275,6 +286,13 @@ fun NotebookPageEditor(
         // 则平滑滚回该位置。光标跟随产生的程序滚动不影响恢复。
         val density = LocalDensity.current
         val imeVisible = WindowInsets.ime.getBottom(density) > 0
+        var scrollViewportHeight by remember { mutableStateOf(0.dp) }
+        val effectiveViewportHeight = if (scrollViewportHeight > 0.dp) {
+            scrollViewportHeight
+        } else {
+            maxHeight
+        }
+        val maxInlineImageWidth = (maxWidth - 24.dp).coerceAtLeast(0.dp)
         var scrollBeforeIme by remember { mutableStateOf<Int?>(null) }
         var userScrolledWhileIme by remember { mutableStateOf(false) }
         // 文本区至少撑满剩余可视空间，保证内容短时也能沉浸在输入栏后方。
@@ -412,6 +430,7 @@ fun NotebookPageEditor(
                         hostState.scrollViewportTop = top
                         hostState.scrollViewportBottom =
                             top + coords.size.height.toFloat()
+                        scrollViewportHeight = with(density) { coords.size.height.toDp() }
                     }
                     // 信息岛：键鼠场景下的滚轮浏览——滚轮滚动不经过触摸拖动，
                     // 编辑器不会自动失焦，光标保持机制会把内容一次次拉回去与滚轮打架。
@@ -443,7 +462,17 @@ fun NotebookPageEditor(
                     ) {
                         MarkdownView(
                             markdown = content,
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier.fillMaxWidth(),
+                            onImageClick = onImageClick,
+                            maxImageHeightPx = with(density) {
+                                (effectiveViewportHeight * INLINE_IMAGE_VIEWPORT_FRACTION).roundToPx()
+                            },
+                            limitImageHeight = remember(windowClass, isWindowLandscape) {
+                                { imageWidth: Int, imageHeight: Int ->
+                                    windowClass == NotebookWindowClass.EXPANDED ||
+                                        (isWindowLandscape && imageWidth >= imageHeight)
+                                }
+                            }
                         )
                     }
                 } else {
@@ -453,6 +482,7 @@ fun NotebookPageEditor(
                             .padding(start = 12.dp, end = 12.dp, bottom = 10.dp)
                     ) {
                         var textFieldCount = 0
+                        var imageOrdinal = 0
                         segments.forEachIndexed { index, segment ->
                             when (segment) {
                                 is PageSegment.Text -> {
@@ -547,8 +577,15 @@ fun NotebookPageEditor(
                                     )
                                 }
                                 is PageSegment.Image -> {
+                                    val ordinal = imageOrdinal++
                                     ImageCard(
                                         imageUrl = segment.url,
+                                        ordinal = ordinal,
+                                        maxContentWidth = maxInlineImageWidth,
+                                        viewportHeight = effectiveViewportHeight,
+                                        windowClass = windowClass,
+                                        isWindowLandscape = isWindowLandscape,
+                                        onImageClick = onImageClick,
                                         onRemove = {
                                             val newSegments = segments.toMutableList().apply {
                                                 removeAt(index)
@@ -626,36 +663,74 @@ private fun UnderlinedTitleField(
 @Composable
 private fun ImageCard(
     imageUrl: String,
+    ordinal: Int,
+    maxContentWidth: Dp,
+    viewportHeight: Dp,
+    windowClass: NotebookWindowClass,
+    isWindowLandscape: Boolean,
+    onImageClick: ((String, Int) -> Unit)?,
     onRemove: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var bitmap by remember(imageUrl) { mutableStateOf<android.graphics.Bitmap?>(null) }
+    var loadFailed by remember(imageUrl) { mutableStateOf(false) }
 
     LaunchedEffect(imageUrl) {
+        bitmap = null
+        loadFailed = false
         bitmap = withContext(Dispatchers.IO) {
-            decodeBase64Image(imageUrl)
+            decodeBase64Image(imageUrl, maxDimension = 720)
         }
+        loadFailed = bitmap == null
+    }
+    DisposableEffect(bitmap) {
+        onDispose { bitmap?.takeIf { !it.isRecycled }?.recycle() }
     }
 
-    BoxWithConstraints(
+    val targetSize = bitmap?.takeIf { !it.isRecycled }?.let { bmp ->
+        computeInlineImageSize(
+            imageWidthPx = bmp.width,
+            imageHeightPx = bmp.height,
+            maxWidth = maxContentWidth,
+            viewportHeight = viewportHeight,
+            windowClass = windowClass,
+            isWindowLandscape = isWindowLandscape
+        )
+    }
+    val displayHeight = targetSize?.takeIf { it.width > 0.dp && it.height > 0.dp }?.height
+
+    Box(
         modifier = modifier
             .fillMaxWidth()
-            .heightIn(min = 120.dp)
+            .heightIn(min = if (displayHeight != null) 36.dp else 120.dp)
             .clip(RoundedCornerShape(12.dp))
-            .background(MaterialTheme.colorScheme.surfaceVariant),
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .clickable(enabled = onImageClick != null) {
+                onImageClick?.invoke(imageUrl, ordinal)
+            },
         contentAlignment = Alignment.Center
     ) {
         bitmap?.let { bmp ->
-            if (!bmp.isRecycled) {
-                val aspectRatio = bmp.width.toFloat() / bmp.height.toFloat().coerceAtLeast(0.001f)
-                val targetHeight = (maxWidth / aspectRatio).coerceAtLeast(120.dp)
+            if (!bmp.isRecycled && targetSize != null && displayHeight != null) {
                 Image(
                     bitmap = bmp.asImageBitmap(),
-                    contentDescription = stringResource(R.string.cd_remove_image),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(targetHeight),
+                    contentDescription = stringResource(R.string.cd_view_image),
+                    modifier = Modifier.size(targetSize.width, targetSize.height),
                     contentScale = ContentScale.Fit
+                )
+            }
+        }
+        if (loadFailed) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Icon(
+                    imageVector = Icons.Default.BrokenImage,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = stringResource(R.string.image_load_failed),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }
@@ -676,32 +751,5 @@ private fun ImageCard(
             }
         }
     }
-}
-
-private fun decodeBase64Image(imageUrl: String): android.graphics.Bitmap? {
-    return try {
-        val base64Part = imageUrl.substringAfter(",", "")
-        if (base64Part.isEmpty()) return null
-        val bytes = Base64.decode(base64Part, Base64.DEFAULT)
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-        val options = BitmapFactory.Options().apply {
-            inSampleSize = calculateInSampleSize(bounds.outWidth, bounds.outHeight, 720)
-        }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
-    } catch (e: Throwable) {
-        e.printStackTrace()
-        null
-    }
-}
-
-private fun calculateInSampleSize(width: Int, height: Int, maxDimension: Int): Int {
-    var inSampleSize = 1
-    val halfWidth = width / 2
-    val halfHeight = height / 2
-    while (halfWidth / inSampleSize >= maxDimension || halfHeight / inSampleSize >= maxDimension) {
-        inSampleSize *= 2
-    }
-    return inSampleSize.coerceAtLeast(1)
 }
 
