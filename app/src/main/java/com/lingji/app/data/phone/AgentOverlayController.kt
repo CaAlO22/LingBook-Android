@@ -284,9 +284,15 @@ class AgentOverlayController @Inject constructor(
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .addAction(0, context.getString(R.string.agent_overlay_stop), stopIntent)
             .build()
-        runCatching { manager.notify(NOTIFICATION_ID, notification) }
-        notificationShown = true
-        lastNotificationText = text
+        try {
+            manager.notify(NOTIFICATION_ID, notification)
+            notificationShown = true
+            lastNotificationText = text
+        } catch (_: SecurityException) {
+            // 权限可能在检查后撤销；保持未展示状态，下次状态更新再重试。
+            notificationShown = false
+            lastNotificationText = null
+        }
     }
 
     private fun cancelNotification() {

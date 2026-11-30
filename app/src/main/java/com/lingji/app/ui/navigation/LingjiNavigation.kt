@@ -298,7 +298,7 @@ fun LingjiNavigation(
     val currentEntry by navController.currentBackStackEntryAsState()
     val canPopBack = currentEntry != null && navController.previousBackStackEntry != null
     DisposableEffect(activity, canPopBack) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && activity != null && canPopBack) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && activity != null && canPopBack) {
             val backPressedDispatcher = activity.onBackPressedDispatcher
             val invokedDispatcher = activity.onBackInvokedDispatcher
             val callback = object : OnBackAnimationCallback {
