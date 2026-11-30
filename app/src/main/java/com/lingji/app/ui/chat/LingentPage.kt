@@ -12,6 +12,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -73,6 +74,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.lingji.app.R
 import com.lingji.app.data.db.entities.HomeConversationEntity
+import com.lingji.app.data.db.entities.ImpressionEntity
 import com.lingji.app.ui.chat.html.HtmlPendingCard
 import com.lingji.app.ui.chat.html.HtmlVisualView
 import com.lingji.app.ui.chat.html.MessageSegment
@@ -82,6 +84,7 @@ import com.lingji.app.ui.components.DropdownMenu
 import com.lingji.app.ui.components.DropdownMenuItem
 import com.lingji.app.ui.components.GlassOutlinedTextField
 import com.lingji.app.ui.components.GlassSurface
+import com.lingji.app.ui.components.ImpressionCard
 import com.lingji.app.ui.components.LingjiDialog
 import com.lingji.app.ui.components.LingjiDialogConfirmButton
 import com.lingji.app.ui.components.LingjiDialogDismissButton
@@ -157,6 +160,10 @@ fun LingentPage(
     onDeleteMessage: (String) -> Unit,
     onRetryMessage: (String) -> Unit,
     onSwitchVersion: (String, Int) -> Unit,
+    onMarkNotUrgent: (HomeChatMessage) -> Unit = { },
+    impression: ImpressionEntity? = null,
+    onDismissImpression: () -> Unit = { },
+    onCorrectImpression: (String) -> Unit = { },
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -411,6 +418,16 @@ fun LingentPage(
                 state = listState,
                 modifier = Modifier.fillMaxSize()
             ) {
+                impression?.let { card ->
+                    item(key = "__impression__") {
+                        ImpressionCard(
+                            impression = card,
+                            onDismiss = onDismissImpression,
+                            onCorrect = onCorrectImpression,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp)
+                        )
+                    }
+                }
                 if (!errorMessage.isNullOrBlank()) {
                     item {
                         Surface(
@@ -460,8 +477,15 @@ fun LingentPage(
                             horizontalAlignment = if (isUser) Alignment.End
                                 else Alignment.Start
                         ) {
+                            val sourceLabel = when (msg.proactiveType) {
+                                "PASSIVE" -> stringResource(R.string.say_source_passive)
+                                "CHAT" -> stringResource(R.string.say_source_chat)
+                                "URGENT" -> stringResource(R.string.say_source_urgent)
+                                "NOTICE" -> stringResource(R.string.say_source_notice)
+                                else -> null
+                            }
                             Text(
-                                text = if (isUser) "你" else "灵记",
+                                text = if (isUser) "你" else if (sourceLabel != null) "灵记 · $sourceLabel" else "灵记",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (isUser) MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
                                     else MaterialTheme.colorScheme.tertiary.copy(alpha = 0.8f),
@@ -567,6 +591,17 @@ fun LingentPage(
                                             )
                                         }
                                     } else if (!isUser) {
+                                        if (msg.proactiveLevel == "URGENT" && msg.eventKey != null) {
+                                            TextButton(
+                                                onClick = { onMarkNotUrgent(msg) },
+                                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                                            ) {
+                                                Text(
+                                                    text = stringResource(R.string.say_not_urgent),
+                                                    style = MaterialTheme.typography.labelSmall
+                                                )
+                                            }
+                                        }
                                         IconButton(
                                             onClick = { context.copyPlainText(msg.content) },
                                             modifier = Modifier.size(24.dp)

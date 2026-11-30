@@ -63,6 +63,7 @@ class ScopedToolRegistry(
             "get_study_plan", "update_study_plan",
             "get_page_index", "search_pages",
             "remember", "search_memory", "forget_memory",
+            "query_diary", "search_habits", "revise_habit", "retire_habit",
             "notice", "list_notices", "cancel_notice"
         )
     }

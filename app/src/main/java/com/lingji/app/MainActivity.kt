@@ -22,6 +22,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.lifecycleScope
+import com.lingji.app.data.file.FileManager
+import com.lingji.app.data.file.PdfImportResult
 import com.lingji.app.data.share.SharedContentReader
 import com.lingji.app.data.share.SharedPayload
 import com.lingji.app.ui.components.UpdateDialog
@@ -46,6 +48,7 @@ class MainActivity : ComponentActivity() {
     @Inject lateinit var mcpManager: McpManager
     @Inject lateinit var agentRunStatusStore: AgentRunStatusStore
     @Inject lateinit var sharedContentReader: SharedContentReader
+    @Inject lateinit var fileManager: FileManager
 
     // 信息岛：点助理提醒通知直达首页助理动态
     private val openNoticeInbox = MutableStateFlow(false)
@@ -193,18 +196,63 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** 信息岛：系统分享——把 ACTION_SEND / ACTION_SEND_MULTIPLE 的分享内容交给读取器解析。 */
+    /** 信息岛：系统分享——PDF 导入为笔记本，其余内容继续交给 Agent。 */
     private fun handleShareIntent(intent: Intent?) {
         if (intent == null) return
         if (intent.action != Intent.ACTION_SEND && intent.action != Intent.ACTION_SEND_MULTIPLE) return
-        // URI 读取权限只随本次 Intent 授予，拿到后立刻读取
+        // URI 读取权限只随本次 Intent 授予，拿到后立刻处理
         lifecycleScope.launch {
             try {
-                val payload = sharedContentReader.read(intent)
+                val pdfUris = sharedContentReader.getStreamUris(intent)
+                    .filter { fileManager.isPdf(it) }
+                    .distinct()
+                var importedPdfCount = 0
+                var failedPdfCount = 0
+                var firstFailureMessage: String? = null
+                for (uri in pdfUris) {
+                    when (val result = fileManager.importPdfSubject(uri)) {
+                        is PdfImportResult.Success -> importedPdfCount++
+                        is PdfImportResult.Failure -> {
+                            failedPdfCount++
+                            if (firstFailureMessage == null) firstFailureMessage = result.message
+                        }
+                    }
+                }
+
+                // PDF 已单独落库，不再重复渲染给 Agent；同一分享中的文本/其他附件仍按原流程处理。
+                val payload = sharedContentReader.read(intent, excludedUris = pdfUris.toSet())
                 if (payload != null) {
                     sharedPayload.value = payload
-                } else {
-                    Toast.makeText(this@MainActivity, R.string.share_read_failed, Toast.LENGTH_LONG).show()
+                } else if (pdfUris.isNotEmpty()) {
+                    // 空 payload 仅用于触发导航回到首页，让导入结果可见。
+                    sharedPayload.value = SharedPayload()
+                }
+
+                when {
+                    importedPdfCount > 0 && failedPdfCount > 0 -> {
+                        val message = getString(
+                            R.string.pdf_import_partial_success,
+                            importedPdfCount,
+                            failedPdfCount,
+                            firstFailureMessage ?: getString(R.string.pdf_import_failed)
+                        )
+                        Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
+                    }
+                    importedPdfCount > 0 -> Toast.makeText(
+                        this@MainActivity,
+                        getString(R.string.pdf_import_share_success, importedPdfCount),
+                        Toast.LENGTH_LONG
+                    ).show()
+                    failedPdfCount > 0 -> Toast.makeText(
+                        this@MainActivity,
+                        firstFailureMessage ?: getString(R.string.pdf_import_failed),
+                        Toast.LENGTH_LONG
+                    ).show()
+                    payload == null -> Toast.makeText(
+                        this@MainActivity,
+                        R.string.share_read_failed,
+                        Toast.LENGTH_LONG
+                    ).show()
                 }
             } catch (e: CancellationException) {
                 throw e

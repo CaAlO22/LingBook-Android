@@ -46,8 +46,53 @@ interface HomeChatDao {
     @Query("SELECT * FROM home_messages WHERE conversation_id = :conversationId ORDER BY timestamp ASC")
     fun getMessages(conversationId: String): Flow<List<HomeMessageEntity>>
 
+    /** Lingent 胶囊未读点：只统计助理动态中有结构化来源的主动消息。 */
+    @Query("SELECT COUNT(*) FROM home_messages WHERE conversation_id = 'agent-notice-inbox' AND proactive_type != '' AND read_at = 0")
+    fun observeUnreadProactiveCount(): Flow<Int>
+
+    /** 打开 Lingent 页即清除主动消息未读，不要求当前会话切到助理动态。 */
+    @Query("UPDATE home_messages SET read_at = :now WHERE conversation_id = 'agent-notice-inbox' AND proactive_type != '' AND read_at = 0")
+    suspend fun markProactiveRead(now: Long): Int
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertMessage(message: HomeMessageEntity)
+
+    /** event_key 唯一索引去重；返回 Room 的 rowId，冲突时为 -1。 */
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertMessageIgnore(message: HomeMessageEntity): Long
+
+    /**
+     * 主动消息统一写入助理动态，并按 event_key 去重。会话创建、消息插入与活动路径推进同事务。
+     */
+    @Transaction
+    suspend fun appendProactiveMessageIfAbsent(message: HomeMessageEntity, inboxTitle: String): Boolean {
+        val now = System.currentTimeMillis()
+        val existing = getConversationById(NoticeInboxConversationId)
+        if (existing == null) {
+            insertConversation(
+                HomeConversationEntity(
+                    id = NoticeInboxConversationId,
+                    title = inboxTitle,
+                    created_at = now,
+                    updated_at = now
+                )
+            )
+        }
+        val row = message.copy(parent_id = message.parent_id ?: existing?.active_leaf_id)
+        val inserted = insertMessageIgnore(row)
+        if (inserted <= 0) return false
+        updateConversationTitleAndLeaf(
+            id = NoticeInboxConversationId,
+            title = inboxTitle,
+            updatedAt = row.updatedAt,
+            leafId = row.id
+        )
+        return true
+    }
+
+    companion object {
+        const val NoticeInboxConversationId = "agent-notice-inbox"
+    }
 
     /** 消息树：插入消息与推进活动 leaf 必须同事务，避免进程中断后新消息被旧路径隐藏。 */
     @Transaction
@@ -116,6 +161,9 @@ interface HomeChatDao {
 
     @Query("SELECT * FROM home_messages WHERE id = :id LIMIT 1")
     suspend fun getMessageById(id: String): HomeMessageEntity?
+
+    @Query("SELECT * FROM home_messages WHERE event_key = :eventKey LIMIT 1")
+    suspend fun getMessageByEventKey(eventKey: String): HomeMessageEntity?
 
     /** 覆盖本地恢复前清空会话数据；先删消息再删会话，避免外键级联与顺序依赖。 */
     @Query("DELETE FROM home_messages")

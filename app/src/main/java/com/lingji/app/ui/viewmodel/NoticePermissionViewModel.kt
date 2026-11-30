@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.lingji.app.data.dream.DreamScheduler
 import com.lingji.app.data.reminder.NoticePermissionHelper
 import com.lingji.app.data.reminder.NoticeScheduler
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -16,7 +17,8 @@ import javax.inject.Inject
 @HiltViewModel
 class NoticePermissionViewModel @Inject constructor(
     @ApplicationContext private val context: Context,
-    private val noticeScheduler: NoticeScheduler
+    private val noticeScheduler: NoticeScheduler,
+    private val dreamScheduler: DreamScheduler
 ) : ViewModel() {
 
     private val _showGuidance = MutableStateFlow(false)
@@ -24,7 +26,10 @@ class NoticePermissionViewModel @Inject constructor(
 
     /** 应用打开：补执行到期的 self 通知（保底轨），并按需弹一次权限引导。 */
     fun onAppOpened() {
-        viewModelScope.launch { noticeScheduler.deliverDueSelfNotices() }
+        viewModelScope.launch {
+            noticeScheduler.deliverDueSelfNotices()
+            dreamScheduler.onAppOpened()
+        }
         _showGuidance.value = NoticePermissionHelper.shouldShowGuidance(context)
     }
 

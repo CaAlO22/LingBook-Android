@@ -73,6 +73,18 @@ data class AISettings(
     val agentTemperature: Double = 0.2,
     val horizontalSwipeAction: HorizontalSwipeAction = HorizontalSwipeAction.TOGGLE_PREVIEW,
     val homePageMode: HomePageMode = HomePageMode.CARD_LIST,
+    /** 灵记想说：关闭后不触发 dream，也不投递主动消息。 */
+    val dreamEnabled: Boolean = true,
+    /** 闲聊级主动消息开关；被动气泡不受此开关影响。 */
+    val chatSayEnabled: Boolean = true,
+    /** 紧急级主动消息开关。 */
+    val urgentSayEnabled: Boolean = true,
+    /** 应用内免打扰时段。 */
+    val dndEnabled: Boolean = false,
+    val dndStartMinutes: Int = 22 * 60,
+    val dndEndMinutes: Int = 8 * 60,
+    /** 停笔后多久触发一次 dream，默认 30 分钟。 */
+    val dreamDebounceMinutes: Int = 30,
     /** 辅助模型配置，由 [assistantModelId] 解析得到；为空表示未启用。 */
     val assistantModel: ModelConfig? = null
 )

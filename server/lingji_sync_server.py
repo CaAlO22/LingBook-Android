@@ -103,6 +103,7 @@ TABLES = {
     "folders": ("id", "updatedAt"),
     "home_conversations": ("id", "updated_at"),
     "home_messages": ("id", "updatedAt"),
+    "diary": ("id", "updatedAt"),
     "subject_summaries": ("subjectId", "updatedAt"),
     "todo_items": ("id", "updatedAt"),
     "model_configs": ("id", "updatedAt"),
@@ -114,8 +115,8 @@ MAX_BODY_BYTES = 64 * 1024 * 1024  # 64 MB
 
 # 同步数据结构版本。新增/删除下面 TABLES 里的表、或改变字段语义时必须 +1；
 # 客户端同步前会读 /api/ping 的 schemaVersion，低于自己就拒绝同步。
-# v2：文件夹支持嵌套（folders.parentId）；服务器按客户端版本做兼容处理。
-SCHEMA_VERSION = 2
+# v4：日记新增编辑/摘要失效字段；习惯、印象、审计与 dream 状态仍是设备本地数据。
+SCHEMA_VERSION = 4
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS entities (

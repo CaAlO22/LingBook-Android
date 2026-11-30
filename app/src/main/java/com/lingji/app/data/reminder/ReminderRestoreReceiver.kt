@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.util.Log
+import com.lingji.app.data.dream.DreamScheduler
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -20,6 +21,7 @@ class ReminderRestoreReceiver : BroadcastReceiver() {
 
     @Inject lateinit var scheduler: TodoReminderScheduler
     @Inject lateinit var noticeScheduler: NoticeScheduler
+    @Inject lateinit var dreamScheduler: DreamScheduler
 
     override fun onReceive(context: Context, intent: Intent) {
         // 显式广播不受 intent-filter 限制，必须校验 action，避免任意应用触发重排
@@ -29,6 +31,7 @@ class ReminderRestoreReceiver : BroadcastReceiver() {
             try {
                 scheduler.refreshAll()
                 noticeScheduler.restoreAll()
+                dreamScheduler.restore()
             } catch (t: Throwable) {
                 Log.w("TodoReminder", "restore reminders failed", t)
             } finally {

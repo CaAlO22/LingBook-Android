@@ -56,7 +56,9 @@ object AppModule {
                 LingjiDatabase.MIGRATION_28_29,
                 LingjiDatabase.MIGRATION_29_30,
                 LingjiDatabase.MIGRATION_30_31,
-                LingjiDatabase.MIGRATION_31_32
+                LingjiDatabase.MIGRATION_31_32,
+                LingjiDatabase.MIGRATION_32_33,
+                LingjiDatabase.MIGRATION_33_34
             )
             .addCallback(
                 object : RoomDatabase.Callback() {
@@ -117,4 +119,31 @@ object AppModule {
 
     @Provides
     fun provideMcpServerDao(database: LingjiDatabase) = database.mcpServerDao()
+
+    @Provides
+    fun provideDreamStateDao(database: LingjiDatabase) = database.dreamStateDao()
+
+    @Provides
+    fun provideSayCandidateDao(database: LingjiDatabase) = database.sayCandidateDao()
+
+    @Provides
+    fun provideDiaryDao(database: LingjiDatabase) = database.diaryDao()
+
+    @Provides
+    fun provideDiaryRevisionDao(database: LingjiDatabase) = database.diaryRevisionDao()
+
+    @Provides
+    fun provideHabitAuditDao(database: LingjiDatabase) = database.habitAuditDao()
+
+    @Provides
+    fun provideImpressionDao(database: LingjiDatabase) = database.impressionDao()
+
+    @Provides
+    fun provideProfileClueDao(database: LingjiDatabase) = database.profileClueDao()
+
+    @Provides
+    fun provideHabitDao(database: LingjiDatabase) = database.habitDao()
+
+    @Provides
+    fun provideDreamContentDao(database: LingjiDatabase) = database.dreamContentDao()
 }

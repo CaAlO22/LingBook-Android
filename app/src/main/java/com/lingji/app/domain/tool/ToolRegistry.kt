@@ -5,10 +5,13 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.lingji.app.data.db.dao.AgentMemoryDao
 import com.lingji.app.data.db.dao.AgentNoticeDao
+import com.lingji.app.data.db.dao.DiaryDao
+import com.lingji.app.data.db.dao.HabitDao
 import com.lingji.app.data.db.dao.HomeChatDao
 import com.lingji.app.data.db.dao.SubjectSummaryDao
 import com.lingji.app.data.db.dao.WorkflowDao
 import com.lingji.app.data.db.dao.WorkflowRunDao
+import com.lingji.app.data.dream.HabitMaintenance
 import com.lingji.app.data.mcp.McpManager
 import com.lingji.app.data.phone.ScreenCaptureManager
 import com.lingji.app.data.remote.IndexService
@@ -21,6 +24,8 @@ import com.lingji.app.domain.tool.fragment.FragmentTools
 import com.lingji.app.domain.tool.image.ConversationImageStore
 import kotlinx.coroutines.ensureActive
 import com.lingji.app.domain.tool.image.ImageTools
+import com.lingji.app.domain.tool.memory.DiaryTools
+import com.lingji.app.domain.tool.memory.HabitTools
 import com.lingji.app.domain.tool.memory.MemoryTools
 import com.lingji.app.domain.tool.note.NoteTools
 import com.lingji.app.domain.tool.notice.NoticeTools
@@ -54,6 +59,9 @@ class ToolRegistry @Inject constructor(
     workflowRunner: Lazy<WorkflowRunner>,
     homeChatDao: HomeChatDao,
     private val mcpManager: McpManager,
+    private val diaryDao: DiaryDao,
+    private val habitDao: HabitDao,
+    private val habitMaintenance: HabitMaintenance,
     @ApplicationContext context: Context
 ) {
     private val tools: Map<String, Tool> = buildList {
@@ -65,6 +73,8 @@ class ToolRegistry @Inject constructor(
         addAll(ImageTools.create(subjectRepository, conversationImageStore))
         addAll(SearchTools.create(subjectRepository, llmService, settingsRepository, subjectSummaryDao, indexService))
         addAll(MemoryTools.create(agentMemoryDao))
+        addAll(DiaryTools.create(diaryDao))
+        addAll(HabitTools.create(habitDao, habitMaintenance))
         addAll(NoticeTools.create(agentNoticeDao, noticeScheduler, context))
         addAll(PhoneTools.create(context, conversationImageStore, settingsRepository, screenCaptureManager))
         addAll(WorkflowTools.create(workflowDao, workflowRunDao, workflowRunner, conversationImageStore))

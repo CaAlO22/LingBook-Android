@@ -4,6 +4,7 @@ import android.util.Log
 import com.google.gson.Gson
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
+import com.lingji.app.data.db.dao.DiaryDao
 import com.lingji.app.data.db.dao.FragmentDao
 import com.lingji.app.data.db.dao.FolderDao
 import com.lingji.app.data.db.dao.HomeChatDao
@@ -76,6 +77,7 @@ class SyncRepository @Inject constructor(
     private val pageDao: NotebookPageDao,
     private val folderDao: FolderDao,
     private val homeChatDao: HomeChatDao,
+    private val diaryDao: DiaryDao,
     private val summaryDao: SubjectSummaryDao,
     private val tombstoneDao: SyncTombstoneDao,
     private val todoItemDao: TodoItemDao,
@@ -168,6 +170,7 @@ class SyncRepository @Inject constructor(
                 pulled += applySubjects(changes, onlyIfNewer = mergeLocal)
                 pulled += applyConversations(changes, onlyIfNewer = mergeLocal)
                 pulled += applyMessages(changes, onlyIfNewer = mergeLocal)
+                pulled += applyDiaries(changes, onlyIfNewer = mergeLocal)
                 pulled += applyFragments(changes, onlyIfNewer = mergeLocal)
                 pulled += applyPages(changes, onlyIfNewer = mergeLocal)
                 pulled += applySummaries(changes, onlyIfNewer = mergeLocal)
@@ -210,6 +213,7 @@ class SyncRepository @Inject constructor(
                         pulled += applySubjects(pushedChanges, onlyIfNewer = true)
                         pulled += applyConversations(pushedChanges, onlyIfNewer = true)
                         pulled += applyMessages(pushedChanges, onlyIfNewer = true)
+                        pulled += applyDiaries(pushedChanges, onlyIfNewer = true)
                         pulled += applyFragments(pushedChanges, onlyIfNewer = true)
                         pulled += applyPages(pushedChanges, onlyIfNewer = true)
                         pulled += applySummaries(pushedChanges, onlyIfNewer = true)
@@ -303,6 +307,7 @@ class SyncRepository @Inject constructor(
                 if (notesOn) homeChatDao.getConversationsUpdatedSince(wmNotes) else emptyList()
             val messages =
                 if (notesOn) homeChatDao.getMessagesUpdatedSince(wmNotes) else emptyList()
+            val diaries = if (notesOn) diaryDao.getUpdatedSince(wmNotes) else emptyList()
             val summaries = if (notesOn) summaryDao.getUpdatedSince(wmNotes) else emptyList()
             val todoItems = if (notesOn) todoItemDao.getUpdatedSince(wmNotes) else emptyList()
             val modelConfigs =
@@ -331,7 +336,8 @@ class SyncRepository @Inject constructor(
                     addEntityArray(TBL_PAGES, pages)
                     addEntityArray(TBL_FOLDERS, folders)
                     addEntityArray(TBL_CONVERSATIONS, conversations)
-                    addEntityArray(TBL_MESSAGES, messages)
+                    addEntityArray(TBL_MESSAGES, messages.map { it.copy(read_at = 0) })
+                    addEntityArray(TBL_DIARY, diaries)
                     addEntityArray(TBL_SUMMARIES, summaries)
                     addEntityArray(TBL_TODOS, todoItems)
                     addEntityArray(TBL_MODEL_CONFIGS, modelConfigs)
@@ -378,6 +384,7 @@ class SyncRepository @Inject constructor(
                         folders.maxOfOrNull { it.updatedAt },
                         conversations.maxOfOrNull { it.updated_at },
                         messages.maxOfOrNull { it.updatedAt },
+                        diaries.maxOfOrNull { it.updatedAt },
                         summaries.maxOfOrNull { it.updatedAt },
                         todoItems.maxOfOrNull { it.updatedAt },
                         noteTombstones.maxOfOrNull { it.deletedAt }
@@ -405,6 +412,7 @@ class SyncRepository @Inject constructor(
                 pulled += applySubjects(changes)
                 pulled += applyConversations(changes)
                 pulled += applyMessages(changes)
+                pulled += applyDiaries(changes)
                 pulled += applyFragments(changes)
                 pulled += applyPages(changes)
                 pulled += applySummaries(changes)
@@ -447,7 +455,7 @@ class SyncRepository @Inject constructor(
             if (notesOn) reminderScheduler.refreshAll()
 
             val pushed = subjects.size + fragments.size + pages.size + folders.size +
-                conversations.size + messages.size + summaries.size + todoItems.size +
+                conversations.size + messages.size + diaries.size + summaries.size + todoItems.size +
                 modelConfigs.size + tombstones.size + if (pushTokens) 1 else 0
             return SyncResult.Success(
                 pushed = pushed,
@@ -562,12 +570,45 @@ class SyncRepository @Inject constructor(
         for (json in entityRows(changes, TBL_MESSAGES)) {
             runCatching {
                 val entity = gson.fromJson(json, HomeMessageEntity::class.java)
-                if (onlyIfNewer && (homeChatDao.getMessageById(entity.id)?.updatedAt ?: -1L) >= entity.updatedAt) {
+                // Gson 不执行 Kotlin 默认构造：旧客户端 payload 缺少新增字符串字段时会留下 null。
+                @Suppress("SENSELESS_COMPARISON")
+                val normalized = entity.copy(
+                    proactive_type = entity.proactive_type ?: "",
+                    proactive_level = entity.proactive_level ?: "",
+                    read_at = 0
+                )
+                val localById = homeChatDao.getMessageById(normalized.id)
+                val local = localById ?: normalized.event_key
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { homeChatDao.getMessageByEventKey(it) }
+                if (onlyIfNewer && (local?.updatedAt ?: -1L) >= normalized.updatedAt) {
                     return@runCatching
                 }
                 // 外键约束：会话不存在（如已被删除）时跳过，避免崩溃
-                if (homeChatDao.getConversationById(entity.conversation_id) == null) return@runCatching
-                homeChatDao.insertMessage(entity)
+                if (homeChatDao.getConversationById(normalized.conversation_id) == null) return@runCatching
+                // read_at 是设备级状态，不随云端覆盖；同一事件跨设备 id 不同时保留本地主键，
+                // 避免 REPLACE 删除旧消息、丢失已读状态或让会话叶子指向不存在的消息。
+                val merged = if (local != null) {
+                    normalized.copy(id = local.id, read_at = local.read_at)
+                } else {
+                    normalized
+                }
+                homeChatDao.insertMessage(merged)
+                count++
+            }
+        }
+        return count
+    }
+
+    private suspend fun applyDiaries(changes: JsonObject, onlyIfNewer: Boolean = false): Int {
+        var count = 0
+        for (json in entityRows(changes, TBL_DIARY)) {
+            runCatching {
+                val entity = gson.fromJson(json, com.lingji.app.data.db.entities.DiaryEntity::class.java)
+                if (onlyIfNewer && (diaryDao.getById(entity.id)?.updatedAt ?: -1L) >= entity.updatedAt) {
+                    return@runCatching
+                }
+                diaryDao.upsert(entity)
                 count++
             }
         }
@@ -690,6 +731,7 @@ class SyncRepository @Inject constructor(
             TBL_FOLDERS -> folderDao.deleteById(id)
             TBL_CONVERSATIONS -> homeChatDao.deleteConversation(id) // FK 级联删消息
             TBL_MESSAGES -> homeChatDao.deleteMessageById(id)
+            TBL_DIARY -> diaryDao.deleteById(id)
             TBL_SUMMARIES -> summaryDao.deleteBySubjectId(id)
             TBL_TODOS -> {
                 todoItemDao.deleteById(id)
@@ -755,6 +797,7 @@ class SyncRepository @Inject constructor(
             // 先删消息再删会话，避免外键级联顺序依赖
             homeChatDao.deleteAllMessages()
             homeChatDao.deleteAllConversations()
+            diaryDao.deleteAll()
             fragmentDao.deleteAll()
             pageDao.deleteAll()
             summaryDao.deleteAll()
@@ -788,7 +831,10 @@ class SyncRepository @Inject constructor(
                 rows += SyncRow(TBL_CONVERSATIONS, it.id, it.updated_at, it)
             }
             homeChatDao.getAllMessagesOnce().forEach {
-                rows += SyncRow(TBL_MESSAGES, it.id, it.updatedAt, it)
+                rows += SyncRow(TBL_MESSAGES, it.id, it.updatedAt, it.copy(read_at = 0))
+            }
+            diaryDao.getAllOnce().forEach {
+                rows += SyncRow(TBL_DIARY, it.id, it.updatedAt, it)
             }
             summaryDao.getAll().forEach {
                 rows += SyncRow(TBL_SUMMARIES, it.subjectId, it.updatedAt, it)
@@ -872,6 +918,7 @@ class SyncRepository @Inject constructor(
         TBL_FOLDERS -> folderDao.getFolderById(id)?.updatedAt
         TBL_CONVERSATIONS -> homeChatDao.getConversationById(id)?.updated_at
         TBL_MESSAGES -> homeChatDao.getMessageById(id)?.updatedAt
+        TBL_DIARY -> diaryDao.getById(id)?.updatedAt
         TBL_SUMMARIES -> summaryDao.getBySubjectId(id)?.updatedAt
         TBL_TODOS -> todoItemDao.getByIdOnce(id)?.updatedAt
         TBL_MODEL_CONFIGS -> modelConfigDao.getById(id)?.updatedAt
@@ -888,6 +935,7 @@ class SyncRepository @Inject constructor(
         const val TBL_FOLDERS = "folders"
         const val TBL_CONVERSATIONS = "home_conversations"
         const val TBL_MESSAGES = "home_messages"
+        const val TBL_DIARY = "diary"
         const val TBL_SUMMARIES = "subject_summaries"
         const val TBL_TODOS = "todo_items"
         const val TBL_MODEL_CONFIGS = "model_configs"
@@ -899,7 +947,7 @@ class SyncRepository @Inject constructor(
         /** 笔记类表集合：用于按类别汇总水位线与最大时间戳。 */
         private val NOTES_TABLES = setOf(
             TBL_SUBJECTS, TBL_FRAGMENTS, TBL_PAGES, TBL_FOLDERS,
-            TBL_CONVERSATIONS, TBL_MESSAGES, TBL_SUMMARIES, TBL_TODOS
+            TBL_CONVERSATIONS, TBL_MESSAGES, TBL_DIARY, TBL_SUMMARIES, TBL_TODOS
         )
         private val MODEL_TABLES = setOf(TBL_MODEL_CONFIGS)
         private val TOKEN_TABLES = setOf(TBL_APP_SETTINGS)

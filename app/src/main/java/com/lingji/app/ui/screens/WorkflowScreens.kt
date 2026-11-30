@@ -17,7 +17,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
@@ -60,6 +62,9 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import coil.compose.AsyncImage
 import com.lingji.app.R
+import com.lingji.app.ui.components.MarkdownView
+import com.lingji.app.ui.components.ModeChip
+import com.lingji.app.ui.components.WorkflowMarkdownVisualTransformation
 import com.lingji.app.ui.viewmodel.WorkflowViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -225,6 +230,11 @@ fun WorkflowEditScreen(
     val scope = rememberCoroutineScope()
     var editingNode by remember { mutableIntStateOf(-1) }
     var nodeDraft by remember { mutableStateOf(WorkflowViewModel.NodeDraft()) }
+    var nodePreview by remember { mutableStateOf(false) }
+    val imagePlaceholder = stringResource(R.string.workflow_image_placeholder)
+    val markdownTransformation = remember(imagePlaceholder) {
+        WorkflowMarkdownVisualTransformation(imagePlaceholder)
+    }
 
     LaunchedEffect(workflowId) { viewModel.openEditor(workflowId) }
     LaunchedEffect(message) {
@@ -367,6 +377,7 @@ fun WorkflowEditScreen(
                         IconButton(onClick = {
                             editingNode = index
                             nodeDraft = node
+                            nodePreview = false
                         }) { Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(18.dp)) }
                         IconButton(onClick = {
                             viewModel.updateEditor {
@@ -383,6 +394,7 @@ fun WorkflowEditScreen(
                         viewModel.updateEditor { it.copy(nodes = it.nodes + WorkflowViewModel.NodeDraft()) }
                         editingNode = newIndex
                         nodeDraft = WorkflowViewModel.NodeDraft()
+                        nodePreview = false
                     },
                     modifier = Modifier.fillMaxWidth()
                 ) {
@@ -396,7 +408,10 @@ fun WorkflowEditScreen(
 
     if (editingNode >= 0) {
         AlertDialog(
-            onDismissRequest = { editingNode = -1 },
+            onDismissRequest = {
+                editingNode = -1
+                nodePreview = false
+            },
             title = { Text(stringResource(R.string.workflow_node_edit_title)) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -407,14 +422,60 @@ fun WorkflowEditScreen(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
-                    OutlinedTextField(
-                        value = nodeDraft.markdown,
-                        onValueChange = { nodeDraft = nodeDraft.copy(markdown = it) },
-                        label = { Text(stringResource(R.string.workflow_node_markdown_hint)) },
-                        minLines = 8,
-                        maxLines = 14,
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(percent = 50),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+                        ) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.padding(2.dp)
+                            ) {
+                                ModeChip(
+                                    label = stringResource(R.string.workflow_mode_edit),
+                                    selected = !nodePreview,
+                                    onClick = { nodePreview = false }
+                                )
+                                ModeChip(
+                                    label = stringResource(R.string.workflow_mode_preview),
+                                    selected = nodePreview,
+                                    onClick = { nodePreview = true }
+                                )
+                            }
+                        }
+                    }
+                    if (nodePreview) {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 200.dp, max = 360.dp),
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(12.dp)
+                            ) {
+                                MarkdownView(
+                                    markdown = nodeDraft.markdown,
+                                    textColor = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        }
+                    } else {
+                        OutlinedTextField(
+                            value = nodeDraft.markdown,
+                            onValueChange = { nodeDraft = nodeDraft.copy(markdown = it) },
+                            label = { Text(stringResource(R.string.workflow_node_markdown_hint)) },
+                            visualTransformation = markdownTransformation,
+                            minLines = 8,
+                            maxLines = 14,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(onClick = {
                             nodeDraft = nodeDraft.copy(markdown = com.lingji.app.domain.workflow.WorkflowMarkdown.TEMPLATE)
@@ -439,10 +500,14 @@ fun WorkflowEditScreen(
                         it.copy(nodes = it.nodes.mapIndexed { i, n -> if (i == index) nodeDraft else n })
                     }
                     editingNode = -1
+                    nodePreview = false
                 }) { Text(stringResource(android.R.string.ok)) }
             },
             dismissButton = {
-                TextButton(onClick = { editingNode = -1 }) { Text(stringResource(android.R.string.cancel)) }
+                TextButton(onClick = {
+                    editingNode = -1
+                    nodePreview = false
+                }) { Text(stringResource(android.R.string.cancel)) }
             }
         )
     }

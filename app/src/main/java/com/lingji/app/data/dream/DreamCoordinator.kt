@@ -1,0 +1,420 @@
+package com.lingji.app.data.dream
+
+import androidx.room.withTransaction
+import com.google.gson.Gson
+import com.lingji.app.data.db.LingjiDatabase
+import com.lingji.app.data.db.dao.AgentMemoryDao
+import com.lingji.app.data.db.dao.AgentNoticeDao
+import com.lingji.app.data.db.dao.DiaryDao
+import com.lingji.app.data.db.dao.DreamContentDao
+import com.lingji.app.data.db.dao.DreamStateDao
+import com.lingji.app.data.db.dao.HabitDao
+import com.lingji.app.data.db.dao.HomeChatDao
+import com.lingji.app.data.db.dao.SayCandidateDao
+import com.lingji.app.data.db.entities.AgentMemoryEntity
+import com.lingji.app.data.db.entities.AgentNoticeEntity
+import com.lingji.app.data.db.entities.DiaryEntity
+import com.lingji.app.data.db.entities.DreamStateEntity
+import com.lingji.app.data.db.entities.HomeMessageEntity
+import com.lingji.app.data.db.entities.SayCandidateEntity
+import com.lingji.app.data.remote.LLMService
+import com.lingji.app.data.repository.SettingsRepository
+import com.lingji.app.domain.dream.DailyQuotaSampler
+import com.lingji.app.domain.dream.DreamDiary
+import com.lingji.app.domain.dream.DreamInputBuilder
+import com.lingji.app.domain.dream.DreamInputItem
+import com.lingji.app.domain.dream.DreamOutput
+import com.lingji.app.domain.dream.DreamOutputParser
+import com.lingji.app.domain.dream.DreamPrompt
+import com.lingji.app.domain.dream.DreamSayIdea
+import com.lingji.app.domain.dream.HabitApplyResult
+import com.lingji.app.domain.dream.HabitPolicy
+import com.lingji.app.domain.dream.HabitProposalError
+import com.lingji.app.domain.dream.HabitProposalException
+import kotlinx.coroutines.sync.withLock
+import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.time.LocalDate
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+import javax.inject.Inject
+import javax.inject.Singleton
+
+/** dream 的唯一执行入口：先校验模型输出，再在 Room 事务内落库并推进水位线。 */
+@Singleton
+class DreamCoordinator @Inject constructor(
+    private val database: LingjiDatabase,
+    private val contentDao: DreamContentDao,
+    private val stateDao: DreamStateDao,
+    private val candidateDao: SayCandidateDao,
+    private val diaryDao: DiaryDao,
+    private val habitDao: HabitDao,
+    private val habitMaintenance: HabitMaintenance,
+    private val memoryDao: AgentMemoryDao,
+    private val noticeDao: AgentNoticeDao,
+    private val homeChatDao: HomeChatDao,
+    private val settingsRepository: SettingsRepository,
+    private val llmService: LLMService,
+    private val delivery: SayDeliveryCoordinator,
+    private val executionGate: DreamExecutionGate
+) {
+    private val gson = Gson()
+    private val dateFormat = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
+    private val timeFormat = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
+
+    suspend fun run(reason: String): DreamRunResult = executionGate.mutex.withLock {
+        val settings = settingsRepository.getSettingsOnce()
+        if (!settings.dreamEnabled) return DreamRunResult.Skipped("dream 已关闭")
+        if (settings.apiKey.isBlank() || settings.baseUrl.isBlank() || settings.modelName.isBlank()) {
+            return DreamRunResult.Skipped("AI 未配置")
+        }
+
+        val now = System.currentTimeMillis()
+        val state = stateDao.getOnce() ?: DreamStateEntity(
+            id = 1,
+            watermark = now,
+            lastDreamAt = 0,
+            quotaDate = "",
+            chatQuota = 0,
+            chatUsed = 0,
+            lastImportanceAt = 0,
+            lastDailyAt = now
+        ).also { stateDao.upsert(it) }
+        val snapshotAt = now
+        val today = dateFormat.format(Date(snapshotAt))
+        val dailyRun = reason == REASON_DAILY ||
+            (reason == REASON_CATCHUP && !isSameDay(state.lastDailyAt, snapshotAt))
+        val since = if (dailyRun) {
+            state.lastDailyAt.takeIf { it > 0 } ?: state.watermark
+        } else {
+            state.watermark
+        }
+        val latest = contentDao.latestContentAt() ?: 0L
+        val hasNewContent = latest > since && latest <= snapshotAt
+        val quota = if (state.quotaDate == today) state.chatQuota else DailyQuotaSampler.sample()
+
+        if (!hasNewContent && !dailyRun) return DreamRunResult.Skipped("没有新内容")
+
+        val inputItems = loadItems(since, snapshotAt).filter { it.text.isNotBlank() }
+        if (inputItems.isEmpty() && !dailyRun) {
+            database.withTransaction {
+                stateDao.initializeQuota(today, quota)
+                stateDao.complete(snapshotAt, snapshotAt)
+            }
+            return DreamRunResult.Completed(0, 0, 0, 0)
+        }
+        val batch = DreamInputBuilder.buildBatch(inputItems)
+        if (batch.itemCount == 0 && batch.nextPendingAt != null) {
+            return DreamRunResult.Skipped("单条内容超出 dream 输入预算，保留水位线等待后续处理")
+        }
+        val pendingAt = batch.nextPendingAt
+        val nextWatermark = pendingAt?.let { (it - 1).coerceAtLeast(since) } ?: snapshotAt
+        val hasBacklog = nextWatermark < snapshotAt
+        val input = batch.input
+        val context = if (dailyRun) buildDailyContext(today) else ""
+        val prompt = DreamPrompt.user(
+            input = input,
+            nowText = timeFormat.format(Date(snapshotAt)),
+            diaryDate = today,
+            quota = quota,
+            daily = dailyRun,
+            context = context
+        )
+        val raw = llmService.generate(prompt, settings, systemPrompt = DreamPrompt.system)
+        val output = parseWithOneRepair(raw, prompt, settings, dailyRun, today)
+        val deliverySettings = settingsRepository.getSettingsOnce()
+        if (!deliverySettings.dreamEnabled) return DreamRunResult.Skipped("dream 已关闭")
+
+        val writeResult = try {
+            persist(output, dailyRun, today, quota, nextWatermark, snapshotAt, deliverySettings)
+        } catch (identity: HabitProposalException) {
+            // 身份闸门拒绝是结构化、可修复的错误；给模型一次改成 touch/revise 的机会。
+            val repair = "上一次输出被应用的身份/证据闸门拒绝。请只重新输出完整 JSON 对象，不要解释。\n" +
+                "结构化错误：${gson.toJson(identity.errors)}\n" +
+                "如果错误包含 candidates，必须复用候选 key 改为 touch 或 revise；不要再次 create。\n\n$prompt"
+            val repairedRaw = llmService.generate(repair, settings, systemPrompt = DreamPrompt.system)
+            val repaired = parseWithOneRepair(repairedRaw, repair, settings, dailyRun, today)
+            persist(repaired, dailyRun, today, quota, nextWatermark, snapshotAt, deliverySettings)
+        }
+        writeResult.notices.forEach { delivery.scheduleNotice(it) }
+        delivery.scheduleNextChat(snapshotAt)
+        DreamRunResult.Completed(
+            memories = writeResult.memoryCount,
+            passiveMessages = writeResult.passiveCount,
+            chatCandidates = writeResult.candidateCount,
+            urgent = writeResult.urgentCount,
+            habits = writeResult.habitCount,
+            hasBacklog = hasBacklog
+        )
+    }
+
+    private suspend fun persist(
+        output: DreamOutput,
+        dailyRun: Boolean,
+        today: String,
+        quota: Int,
+        nextWatermark: Long,
+        snapshotAt: Long,
+        deliverySettings: com.lingji.app.domain.model.AISettings
+    ): DreamWriteResult {
+        val notices = mutableListOf<AgentNoticeEntity>()
+        var memoryCount = 0
+        var passiveCount = 0
+        var candidateCount = 0
+        var urgentCount = 0
+        var habitCount = 0
+
+        database.withTransaction {
+            // 日记先落库，习惯证据校验才能引用本次生成的今天。
+            output.diary?.let { diary -> appendDiary(diary, snapshotAt) }
+            if (dailyRun && output.habits.isNotEmpty()) {
+                val result = habitMaintenance.applyActions(output.habits, snapshotAt)
+                if (result.errors.isNotEmpty()) throw HabitProposalException(result.errors)
+                habitCount = result.applied
+            }
+            output.memories.forEach { memory ->
+                val entity = AgentMemoryEntity(
+                    id = UUID.randomUUID().toString(),
+                    content = memory.content,
+                    category = memory.category,
+                    createdAt = snapshotAt,
+                    updatedAt = snapshotAt
+                )
+                if (memoryDao.insertIfAllowed(entity, PROFILE_LIMIT) == 1) memoryCount++
+            }
+            output.confirmations.forEach { question ->
+                val key = "confirm:$today:${hash(question)}"
+                if (appendMessage("system", question, "NOTICE", "SYSTEM", key, snapshotAt)) passiveCount++
+            }
+            output.passive?.let { idea ->
+                if (appendMessage("assistant", idea.content, "PASSIVE", "SYSTEM", idea.eventKey, snapshotAt)) {
+                    passiveCount++
+                }
+            }
+            if (deliverySettings.chatSayEnabled && quota > 0) {
+                output.chatCandidates.forEach { idea ->
+                    if (candidateDao.getByEventKey(idea.eventKey) == null &&
+                        candidateDao.insertIgnore(idea.toCandidate(snapshotAt, "POOL", null)) > 0
+                    ) candidateCount++
+                }
+            }
+            if (deliverySettings.urgentSayEnabled) {
+                output.urgent.forEach { idea ->
+                    if (candidateDao.getByEventKey(idea.eventKey) != null) return@forEach
+                    val noticeId = idea.eventKey
+                    val notice = AgentNoticeEntity(
+                        id = noticeId,
+                        target = "user",
+                        content = idea.content,
+                        triggerAt = snapshotAt,
+                        status = "pending",
+                        result = null,
+                        createdAt = snapshotAt,
+                        updatedAt = snapshotAt
+                    )
+                    candidateDao.insertIgnore(
+                        idea.toCandidate(snapshotAt, "SCHEDULED", noticeId).copy(id = noticeId)
+                    )
+                    noticeDao.insert(notice)
+                    notices += notice
+                    urgentCount++
+                }
+            }
+            habitMaintenance.runPostDreamLifecycle(snapshotAt)
+            if (dailyRun) {
+                habitMaintenance.clearActiveNeedsRecheck(snapshotAt)
+            }
+            stateDao.initializeQuota(today, quota)
+            // 只推进到本批次完整覆盖的位置；预算留下的内容下一轮继续。
+            if (dailyRun) stateDao.completeDaily(nextWatermark, snapshotAt, nextWatermark)
+            else stateDao.complete(nextWatermark, snapshotAt)
+        }
+        return DreamWriteResult(memoryCount, passiveCount, candidateCount, urgentCount, habitCount, notices)
+    }
+
+    private suspend fun parseWithOneRepair(
+        raw: String,
+        prompt: String,
+        settings: com.lingji.app.domain.model.AISettings,
+        daily: Boolean,
+        diaryDate: String
+    ): DreamOutput {
+        fun validate(output: DreamOutput): DreamOutput {
+            if (daily && output.diary == null) throw IllegalArgumentException("每日整理必须返回 diary")
+            if (daily && output.diary?.date != diaryDate) {
+                throw IllegalArgumentException("diary.date 必须等于本次日记归属日期")
+            }
+            return output
+        }
+        return try {
+            validate(DreamOutputParser.parse(raw))
+        } catch (first: Exception) {
+            val repair = "上一次输出无法解析或未满足约束：${first.message}\n" +
+                "请只重新输出完整 JSON 对象，不要解释。每日模式必须有 diary，date 必须为 $diaryDate。\n\n$prompt"
+            val repaired = llmService.generate(repair, settings, systemPrompt = DreamPrompt.system)
+            validate(DreamOutputParser.parse(repaired))
+        }
+    }
+
+    private suspend fun buildDailyContext(today: String): String = buildString {
+        val sinceDate = LocalDate.parse(today).minusDays(HabitPolicy.DIARY_WINDOW_DAYS - 1).toString()
+        append("【过去 12 天日记全文】\n")
+        val diaries = diaryDao.getSinceDate(sinceDate)
+        append(diaries.joinToString("\n") { diary ->
+            "- [${diary.date}] ${diary.body}${if (diary.summary.isNotBlank()) " 摘要：${diary.summary}" else ""}"
+        }.ifBlank { "（暂无）" }).append('\n')
+
+        val recheckHabits = habitDao.getActiveNeedingRecheck()
+        if (recheckHabits.isNotEmpty()) {
+            val dates = recheckHabits.flatMap { habit ->
+                runCatching {
+                    gson.fromJson(habit.evidenceJson, Array<String>::class.java)?.toList().orEmpty()
+                }.getOrDefault(emptyList())
+            }.distinct()
+            val editedDiaries = if (dates.isEmpty()) emptyList() else diaryDao.getByDates(dates)
+            append("\n【编辑事件驱动的定点复核日记】\n")
+            append(editedDiaries.joinToString("\n") { "- [${it.date}] ${it.body}" }.ifBlank { "（暂无）" })
+            append("\n涉及习惯：")
+            append(recheckHabits.joinToString("、") { "[${it.key}] ${it.statement}" })
+            append('\n')
+        }
+
+        append("\n【现有 active habits top-30】\n")
+        val habits = habitDao.getActiveTop(HabitPolicy.ACTIVE_TOP_K)
+        append(habits.joinToString("\n") { habit ->
+            "- [${habit.key}] score=${"%.2f".format(habit.score)}；support_days=${habit.supportDays}；last_seen=${habit.lastSeen}；${habit.statement}；触发=${habit.triggerJson}"
+        }.ifBlank { "（暂无）" })
+    }
+
+    private suspend fun appendDiary(diary: DreamDiary, now: Long) {
+        val existing = diaryDao.getByDate(diary.date)
+        if (existing == null) {
+            diaryDao.upsert(
+                DiaryEntity(
+                    // 日期是跨设备唯一键；确定性 id 避免两台设备为同一天生成不同主键。
+                    id = "diary:${diary.date}",
+                    date = diary.date,
+                    body = diary.body,
+                    summary = diary.summary,
+                    createdAt = now,
+                    updatedAt = now
+                )
+            )
+        } else if (existing.summaryStale) {
+            // 用户正文永远不被 agent 覆盖；只重生成失效摘要。
+            diaryDao.regenerateSummary(existing.id, diary.summary, now)
+        }
+    }
+
+    private fun isSameDay(first: Long, second: Long) =
+        dateFormat.format(Date(first)) == dateFormat.format(Date(second))
+
+    private suspend fun loadItems(since: Long, snapshotAt: Long): List<DreamInputItem> = buildList {
+        contentDao.subjectsSince(since, snapshotAt).forEach {
+            add(DreamInputItem("笔记", it.id, it.updatedAt, it.text))
+        }
+        contentDao.pagesSince(since, snapshotAt).forEach {
+            add(DreamInputItem("笔记", it.id, it.updatedAt, it.text))
+        }
+        contentDao.fragmentsSince(since, snapshotAt).forEach {
+            add(DreamInputItem("碎片", it.id, it.updatedAt, it.text))
+        }
+        contentDao.homeFragmentsSince(since, snapshotAt).forEach {
+            add(DreamInputItem("碎片", it.id, it.updatedAt, it.text))
+        }
+        contentDao.todosSince(since, snapshotAt).forEach {
+            add(DreamInputItem("待办", it.id, it.updatedAt, it.text))
+        }
+        contentDao.messagesSince(since, snapshotAt).forEach {
+            add(DreamInputItem("对话", it.id, it.updatedAt, it.text))
+        }
+        contentDao.workflowsSince(since, snapshotAt).forEach {
+            add(DreamInputItem("工作流", it.id, it.updatedAt, it.text))
+        }
+        contentDao.workflowRunsSince(since, snapshotAt).forEach {
+            add(DreamInputItem("工作流运行", it.id, it.updatedAt, it.text))
+        }
+        contentDao.workflowMessagesSince(since, snapshotAt).forEach {
+            add(DreamInputItem("工作流运行", it.id, it.updatedAt, it.text))
+        }
+    }
+
+    private suspend fun appendMessage(
+        role: String,
+        content: String,
+        type: String,
+        level: String,
+        eventKey: String,
+        now: Long
+    ): Boolean = homeChatDao.appendProactiveMessageIfAbsent(
+        message = HomeMessageEntity(
+            id = UUID.randomUUID().toString(),
+            conversation_id = INBOX_CONVERSATION_ID,
+            role = role,
+            content = content,
+            tool_calls_json = null,
+            timestamp = now,
+            updatedAt = now,
+            proactive_type = type,
+            proactive_level = level,
+            event_key = eventKey,
+            read_at = 0
+        ),
+        inboxTitle = "助理动态"
+    )
+
+    private fun DreamSayIdea.toCandidate(now: Long, status: String, noticeId: String?) = SayCandidateEntity(
+        id = eventKey,
+        content = content,
+        level = eventKey.substringBefore(':'),
+        eventKey = eventKey,
+        score = score,
+        createdAt = now,
+        expiresAt = now + CANDIDATE_TTL_MS,
+        deliverAt = deliverAt,
+        status = status,
+        noticeId = noticeId,
+        blockedDay = null,
+        updatedAt = now
+    )
+
+    private fun hash(text: String): String = MessageDigest.getInstance("SHA-256")
+        .digest(text.toByteArray())
+        .take(10)
+        .joinToString("") { "%02x".format(it) }
+
+    private data class DreamWriteResult(
+        val memoryCount: Int,
+        val passiveCount: Int,
+        val candidateCount: Int,
+        val urgentCount: Int,
+        val habitCount: Int,
+        val notices: List<AgentNoticeEntity>
+    )
+
+    companion object {
+        const val REASON_DAILY = "daily"
+        const val REASON_DEBOUNCE = "debounce"
+        const val REASON_IMPORTANCE = "importance"
+        const val REASON_CATCHUP = "catchup"
+        const val REASON_DEEP_SLEEP = "deep_sleep"
+        const val INBOX_CONVERSATION_ID = "agent-notice-inbox"
+        private const val PROFILE_LIMIT = 20
+        private const val CANDIDATE_TTL_MS = 24L * 60 * 60 * 1000
+    }
+}
+
+sealed interface DreamRunResult {
+    data class Skipped(val reason: String) : DreamRunResult
+    data class Completed(
+        val memories: Int,
+        val passiveMessages: Int,
+        val chatCandidates: Int,
+        val urgent: Int,
+        @Deprecated("episode 层已废除，保留字段兼容旧调用方")
+        val episodes: Int = 0,
+        val habits: Int = 0,
+        val hasBacklog: Boolean = false
+    ) : DreamRunResult
+}

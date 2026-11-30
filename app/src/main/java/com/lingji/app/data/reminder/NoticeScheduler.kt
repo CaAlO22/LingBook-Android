@@ -17,8 +17,10 @@ import com.lingji.app.MainActivity
 import com.lingji.app.R
 import com.lingji.app.data.db.dao.AgentNoticeDao
 import com.lingji.app.data.db.entities.AgentNoticeEntity
+import com.lingji.app.data.dream.SayDeliveryCoordinator
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
+import javax.inject.Provider
 import javax.inject.Singleton
 
 /**
@@ -31,7 +33,8 @@ import javax.inject.Singleton
 @Singleton
 class NoticeScheduler @Inject constructor(
     @ApplicationContext private val context: Context,
-    private val noticeDao: AgentNoticeDao
+    private val noticeDao: AgentNoticeDao,
+    private val sayDelivery: Provider<SayDeliveryCoordinator>
 ) {
 
     companion object {
@@ -72,9 +75,9 @@ class NoticeScheduler @Inject constructor(
         noticeDao.getPendingOnce().forEach { notice ->
             when {
                 notice.triggerAt > now -> schedule(notice)
+                isSayNotice(notice.id) -> sayDelivery.get().handleAlarm(notice.id)
                 notice.target == "user" -> {
-                    noticeDao.updateStatus(notice.id, "done", null, now)
-                    notifyUser(notice)
+                    if (noticeDao.claimDone(notice.id, now) == 1) notifyUser(notice)
                 }
                 // 过期的 self 通知留给应用打开时的 deliverDueSelfNotices
             }
@@ -85,14 +88,20 @@ class NoticeScheduler @Inject constructor(
     suspend fun handleAlarm(id: String) {
         val notice = noticeDao.getByIdOnce(id) ?: return
         if (notice.status != "pending") return
+        if (isSayNotice(id)) {
+            sayDelivery.get().handleAlarm(id)
+            return
+        }
         val now = System.currentTimeMillis()
         if (notice.target == "user") {
-            noticeDao.updateStatus(id, "done", null, now)
-            notifyUser(notice)
+            if (noticeDao.claimDone(id, now) == 1) notifyUser(notice)
         } else {
             startExecution(id)
         }
     }
+
+    private fun isSayNotice(id: String): Boolean =
+        id.startsWith("say:") || id.startsWith("urgent:")
 
     /** 应用回到前台时补执行到期未跑的 self 通知（保底轨）。 */
     suspend fun deliverDueSelfNotices() {
@@ -131,6 +140,15 @@ class NoticeScheduler @Inject constructor(
 
     fun notifyResult(title: String, text: String) {
         notify(notificationId = ("notice-result:${System.currentTimeMillis()}").hashCode(), title = title, text = text)
+    }
+
+    /** 灵记想说：闲聊与紧急共用通知渠道，标题区分级别。 */
+    fun notifyProactive(urgent: Boolean, text: String) {
+        notify(
+            notificationId = ("say:${System.currentTimeMillis()}:${text.hashCode()}").hashCode(),
+            title = context.getString(if (urgent) R.string.say_urgent_title else R.string.say_chat_title),
+            text = text
+        )
     }
 
     private fun notify(notificationId: Int, title: String, text: String) {

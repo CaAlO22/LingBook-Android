@@ -13,7 +13,10 @@ import com.lingji.app.data.db.entities.HomeConversationEntity
 import com.lingji.app.data.db.entities.HomeFragmentEntity
 import com.lingji.app.data.db.entities.HomeMessageEntity
 import com.lingji.app.data.db.entities.SyncTombstoneEntity
+import com.lingji.app.data.dream.DreamScheduler
+import com.lingji.app.data.dream.SayDeliveryCoordinator
 import com.lingji.app.data.file.FileManager
+import com.lingji.app.data.file.SubjectImportResult
 import com.lingji.app.data.edit.EditBatch
 import com.lingji.app.data.remote.AgentService
 import com.lingji.app.data.remote.HomeAgentService
@@ -80,7 +83,9 @@ class SubjectViewModel @Inject constructor(
     private val conversationImageStore: ConversationImageStore,
     private val syncTombstoneDao: SyncTombstoneDao,
     private val agentRunStatusStore: AgentRunStatusStore,
-    private val workflowRunner: com.lingji.app.domain.workflow.WorkflowRunner
+    private val workflowRunner: com.lingji.app.domain.workflow.WorkflowRunner,
+    private val dreamScheduler: DreamScheduler,
+    private val sayDeliveryCoordinator: SayDeliveryCoordinator
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(SubjectUiState())
@@ -121,6 +126,12 @@ class SubjectViewModel @Inject constructor(
                 )
             }
         }.launchIn(viewModelScope)
+
+        viewModelScope.launch {
+            homeChatDao.observeUnreadProactiveCount().collect { count ->
+                _uiState.update { it.copy(unreadProactiveCount = count) }
+            }
+        }
 
         // 全局悬浮岛：把应用内的运行岛状态同步出去（应用退到后台后仍可展示）
         viewModelScope.launch {
@@ -956,7 +967,20 @@ class SubjectViewModel @Inject constructor(
     }
 
     fun saveSettings(settings: AISettings) {
-        viewModelScope.launch { settingsRepository.save(settings) }
+        viewModelScope.launch {
+            settingsRepository.save(settings)
+            dreamScheduler.reconcileSettings()
+        }
+    }
+
+    /** Lingent 页可见即清未读，不要求用户正在看助理动态会话。 */
+    fun markLingentVisible() {
+        viewModelScope.launch { homeChatDao.markProactiveRead(System.currentTimeMillis()) }
+    }
+
+    fun markNotUrgent(message: HomeChatMessage) {
+        val key = message.eventKey ?: return
+        viewModelScope.launch { sayDeliveryCoordinator.markNotUrgent(key, message.content) }
     }
 
     fun testConnection(onResult: (Pair<Boolean, String>) -> Unit) {
@@ -1062,10 +1086,15 @@ class SubjectViewModel @Inject constructor(
         }
     }
 
-    suspend fun importSubject(uri: Uri): Boolean {
-        val imported = fileManager.importSubject(uri) ?: return false
-        importSubject(imported)
-        return true
+    suspend fun importSubject(uri: Uri): SubjectImportResult {
+        val result = fileManager.importSubject(uri)
+        if (result is SubjectImportResult.Success) {
+            result.subject?.let { importSubject(it) }
+            result.subjectId?.let { subjectId ->
+                _uiState.update { it.copy(currentSubjectId = subjectId) }
+            }
+        }
+        return result
     }
 
     suspend fun importSubject(text: String): Boolean {
@@ -1302,6 +1331,7 @@ class SubjectViewModel @Inject constructor(
         }
 
         fun isProactiveMessage(e: HomeMessageEntity): Boolean {
+            if (e.proactive_type.isNotEmpty()) return true
             var cur = e
             val seen = mutableSetOf<String>()
             var hasUserAncestor = false
@@ -1345,7 +1375,10 @@ class SubjectViewModel @Inject constructor(
                 id = e.id, role = e.role, content = e.content,
                 toolCallsJson = e.tool_calls_json, timestamp = e.timestamp,
                 versionIndex = idx, versionCount = count, turnHasTools = hasTools,
-                isProactive = e.role != "user" && isProactiveMessage(e)
+                isProactive = e.role != "user" && isProactiveMessage(e),
+                proactiveType = e.proactive_type,
+                proactiveLevel = e.proactive_level,
+                eventKey = e.event_key
             )
         }
     }

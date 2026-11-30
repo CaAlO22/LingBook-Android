@@ -15,8 +15,8 @@ package com.lingji.app.data.sync
  */
 object SyncProtocol {
 
-    /** 本端同步数据结构版本。v2：文件夹支持嵌套（folders.parentId）。 */
-    const val SCHEMA_VERSION = 2
+    /** 本端同步数据结构版本。v4：日记新增编辑/摘要失效字段；习惯、印象与审计仍为设备本地。 */
+    const val SCHEMA_VERSION = 4
 
     /**
      * 加版本号之前的客户端 / 服务器协议按 1 处理。

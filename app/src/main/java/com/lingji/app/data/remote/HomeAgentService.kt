@@ -4,6 +4,8 @@ import com.google.gson.Gson
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.lingji.app.data.db.dao.AgentMemoryDao
+import com.lingji.app.data.db.dao.DiaryDao
+import com.lingji.app.data.db.dao.HabitDao
 import com.lingji.app.data.remote.models.ChatMessage
 import com.lingji.app.data.remote.models.ChatResponse
 import com.lingji.app.data.remote.models.ContentPart
@@ -12,6 +14,7 @@ import com.lingji.app.data.remote.models.ImageUrl
 import com.lingji.app.data.remote.models.TextContentPart
 import com.lingji.app.data.repository.SettingsRepository
 import com.lingji.app.domain.agent.SystemPromptBuilder
+import com.lingji.app.domain.dream.HabitPolicy
 import com.lingji.app.domain.provider.ProviderRegistry
 import com.lingji.app.domain.tool.ToolRegistry
 import com.lingji.app.domain.tool.agent.SubagentTool
@@ -29,6 +32,8 @@ class HomeAgentService @Inject constructor(
     private val settingsRepository: SettingsRepository,
     private val conversationImageStore: ConversationImageStore,
     private val agentMemoryDao: AgentMemoryDao,
+    private val diaryDao: DiaryDao,
+    private val habitDao: HabitDao,
     private val workflowDao: com.lingji.app.data.db.dao.WorkflowDao
 ) {
     private val gson = Gson()
@@ -69,7 +74,11 @@ class HomeAgentService @Inject constructor(
                 scope = SystemPromptBuilder.Scope.GLOBAL,
                 profile = agentMemoryDao.getByCategoryOnce(MemoryTools.PROFILE_CATEGORY),
                 assistantEnabled = assistant != null,
-                workflows = workflowDao.getAllOnce().map { it.name to it.description }
+                workflows = workflowDao.getAllOnce().map { it.name to it.description },
+                diarySummaries = diaryDao.getRecent(3)
+                    .filter { it.summary.isNotBlank() }
+                    .map { it.date to it.summary },
+                activeHabits = habitDao.getActiveTop(HabitPolicy.ACTIVE_TOP_K)
             )
 
             val messages = mutableListOf(ChatMessage("system", systemPrompt))

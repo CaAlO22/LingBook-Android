@@ -1,6 +1,8 @@
 package com.lingji.app
 
 import android.app.Application
+import com.lingji.app.data.dream.DreamScheduler
+import com.lingji.app.data.dream.DreamTriggerObserver
 import com.lingji.app.data.reminder.TodoReminderScheduler
 import com.lingji.app.data.sync.SyncConfigStore
 import com.lingji.app.data.sync.SyncManager
@@ -23,6 +25,12 @@ class LingjiApplication : Application() {
     @Inject
     lateinit var reminderScheduler: TodoReminderScheduler
 
+    @Inject
+    lateinit var dreamScheduler: DreamScheduler
+
+    @Inject
+    lateinit var dreamTriggerObserver: DreamTriggerObserver
+
     override fun onCreate() {
         super.onCreate()
         // 云同步：设备 ID 为空时在启动阶段生成并落盘，供同步与设置页使用
@@ -33,6 +41,8 @@ class LingjiApplication : Application() {
         // 且已停止的应用收不到开机广播，这里在每次进程启动时重排全部提醒，避免提醒永久失效。
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             runCatching { reminderScheduler.refreshAll() }
+            runCatching { dreamScheduler.restore() }
         }
+        dreamTriggerObserver.start()
     }
 }

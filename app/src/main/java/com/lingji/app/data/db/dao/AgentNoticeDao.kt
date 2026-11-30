@@ -27,6 +27,14 @@ interface AgentNoticeDao {
     @Query("UPDATE agent_notices SET status = :status, result = :result, updatedAt = :updatedAt WHERE id = :id")
     suspend fun updateStatus(id: String, status: String, result: String?, updatedAt: Long)
 
+    /** 只允许当前执行者结束自己的 running 任务，避免旧任务覆盖新状态。 */
+    @Query("UPDATE agent_notices SET status = :status, result = :result, updatedAt = :updatedAt WHERE id = :id AND status = 'running'")
+    suspend fun completeRunning(id: String, status: String, result: String?, updatedAt: Long): Int
+
+    /** 普通 user 通知的原子认领，防止恢复轨与闹钟轨重复通知。 */
+    @Query("UPDATE agent_notices SET status = 'done', result = NULL, updatedAt = :now WHERE id = :id AND status = 'pending'")
+    suspend fun claimDone(id: String, now: Long): Int
+
     /** 原子认领：只有 pending 才能转为 running，返回 1 表示本次认领成功。 */
     @Query("UPDATE agent_notices SET status = 'running', result = NULL, updatedAt = :now WHERE id = :id AND status = 'pending'")
     suspend fun claimRunning(id: String, now: Long): Int

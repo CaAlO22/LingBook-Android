@@ -81,6 +81,13 @@ class SettingsRepository @Inject constructor(
                 .getOrDefault(HorizontalSwipeAction.TOGGLE_PREVIEW),
             homePageMode = runCatching { HomePageMode.valueOf(homePageMode) }
                 .getOrDefault(HomePageMode.CARD_LIST),
+            dreamEnabled = dreamEnabled,
+            chatSayEnabled = chatSayEnabled,
+            urgentSayEnabled = urgentSayEnabled,
+            dndEnabled = dndEnabled,
+            dndStartMinutes = dndStartMinutes,
+            dndEndMinutes = dndEndMinutes,
+            dreamDebounceMinutes = dreamDebounceMinutes,
             assistantModel = assistant
         )
     }
@@ -90,7 +97,14 @@ class SettingsRepository @Inject constructor(
         assistantModelId = assistantModelId,
         agentTemperature = agentTemperature,
         horizontalSwipeAction = horizontalSwipeAction.name,
-        homePageMode = homePageMode.name
+        homePageMode = homePageMode.name,
+        dreamEnabled = dreamEnabled,
+        chatSayEnabled = chatSayEnabled,
+        urgentSayEnabled = urgentSayEnabled,
+        dndEnabled = dndEnabled,
+        dndStartMinutes = dndStartMinutes,
+        dndEndMinutes = dndEndMinutes,
+        dreamDebounceMinutes = dreamDebounceMinutes
     )
 
     private fun ModelConfigEntity.toDomain() = ModelConfig(

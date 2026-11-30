@@ -100,7 +100,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.hilt.navigation.compose.hiltViewModel
 import com.lingji.app.R
+import com.lingji.app.data.file.SubjectImportResult
 import com.lingji.app.domain.model.Folder
 import com.lingji.app.domain.model.HomeItem
 import com.lingji.app.domain.model.HomePageMode
@@ -132,6 +134,7 @@ import com.lingji.app.ui.components.TimeDisplay
 import com.lingji.app.ui.components.TodoRepeatDialog
 import com.lingji.app.ui.components.arrowKeyFocusGuard
 import com.lingji.app.ui.theme.NotoSerifCJKsc
+import com.lingji.app.ui.viewmodel.ImpressionViewModel
 import com.lingji.app.ui.viewmodel.SubjectViewModel
 import dev.chrisbanes.haze.HazeInputScale
 import dev.chrisbanes.haze.HazeState
@@ -150,9 +153,12 @@ fun SubjectGalleryScreen(
     onFolderClick: (String) -> Unit = {},
     onOpenSettings: () -> Unit,
     openNoticeInbox: Boolean = false,
-    onNoticeInboxConsumed: () -> Unit = {}
+    onNoticeInboxConsumed: () -> Unit = {},
+    impressionViewModel: ImpressionViewModel = hiltViewModel()
 ) {
     val uiState by viewModel.uiState.collectAsState()
+    val impression by impressionViewModel.impression.collectAsState()
+    LaunchedEffect(Unit) { impressionViewModel.load() }
     // 三页重构：Lingent(0) | 笔记列表(1) | 聚合(2)。pagerState 提升到顶层，
     // 通知直达 / 系统分享 / 碎片整理等场景需要从 ViewModel 事件触发跳页。
     val pagerState = rememberPagerState(
@@ -181,7 +187,8 @@ fun SubjectGalleryScreen(
         }
     }
     // 碎片面板只属于笔记列表页；切到 Lingent/聚合时自动收起，避免遮挡跳转后的内容。
-    LaunchedEffect(pagerState.currentPage) {
+    LaunchedEffect(pagerState.currentPage, uiState.unreadProactiveCount) {
+        if (pagerState.currentPage == 0) viewModel.markLingentVisible()
         if (pagerState.currentPage != 1 && uiState.homeChatExpanded) {
             viewModel.toggleHomeChat()
         }
@@ -214,12 +221,19 @@ fun SubjectGalleryScreen(
     ) { uri ->
         uri ?: return@rememberLauncherForActivityResult
         scope.launch {
-            val ok = viewModel.importSubject(uri)
-            Toast.makeText(
-                context,
-                if (ok) context.getString(R.string.import_success) else context.getString(R.string.import_failed),
-                Toast.LENGTH_SHORT
-            ).show()
+            when (val result = viewModel.importSubject(uri)) {
+                is SubjectImportResult.Success -> {
+                    val message = if (result.pageCount > 0) {
+                        context.getString(R.string.pdf_import_success, result.pageCount)
+                    } else {
+                        context.getString(R.string.import_success)
+                    }
+                    Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                }
+                is SubjectImportResult.Failure -> {
+                    Toast.makeText(context, result.message, Toast.LENGTH_LONG).show()
+                }
+            }
         }
     }
 
@@ -402,7 +416,11 @@ fun SubjectGalleryScreen(
                         onEditMessage = { id, text -> viewModel.editUserMessage(id, text) },
                         onDeleteMessage = { viewModel.deleteMessageSubtree(it) },
                         onRetryMessage = { viewModel.retryAssistantMessage(it) },
-                        onSwitchVersion = { id, delta -> viewModel.switchMessageVersion(id, delta) }
+                        onSwitchVersion = { id, delta -> viewModel.switchMessageVersion(id, delta) },
+                        onMarkNotUrgent = { viewModel.markNotUrgent(it) },
+                        impression = impression,
+                        onDismissImpression = { impressionViewModel.dismiss() },
+                        onCorrectImpression = { impressionViewModel.correct(it) }
                     )
                 } else if (page == 1) {
                     if (uiState.subjects.isEmpty() && uiState.folders.isEmpty()) {
@@ -703,13 +721,26 @@ fun SubjectGalleryScreen(
                                 else Color.Transparent,
                             onClick = { scope.launch { pagerState.animateScrollToPage(index) } }
                         ) {
-                            Text(
-                                text = label,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = if (selected) MaterialTheme.colorScheme.primary
-                                    else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
-                            )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (selected) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(start = 12.dp, top = 4.dp, bottom = 4.dp)
+                                )
+                                if (index == 0 && uiState.unreadProactiveCount > 0) {
+                                    Box(
+                                        modifier = Modifier
+                                            .padding(start = 5.dp, end = 10.dp)
+                                            .size(6.dp)
+                                            .clip(CircleShape)
+                                            .background(MaterialTheme.colorScheme.error)
+                                    )
+                                } else {
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                }
+                            }
                         }
                     }
                 }

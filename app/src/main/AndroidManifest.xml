@@ -15,9 +15,9 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
-    <!-- 3.0 助理：self 定时通知的即时执行轨（精确闹钟触发的短时前台服务） -->
+    <!-- 3.0 助理：dream 整理与定时提醒执行轨；specialUse 避免 shortService 的三分钟硬超时 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SHORT_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <!-- 3.0 助理：手机操控——截屏视觉补盲轨 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
 
@@ -86,10 +86,21 @@
         <receiver
             android:name=".data.reminder.NoticeReceiver"
             android:exported="false" />
+        <receiver
+            android:name=".data.dream.DndStateReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.app.action.INTERRUPTION_FILTER_CHANGED" />
+            </intent-filter>
+        </receiver>
         <service
             android:name=".data.reminder.NoticeExecutionService"
             android:exported="false"
-            android:foregroundServiceType="shortService" />
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="用户触发的灵记想说整理、定时提醒与助理动态投递" />
+        </service>
 
         <!-- 3.0 助理：手机操控 -->
         <service

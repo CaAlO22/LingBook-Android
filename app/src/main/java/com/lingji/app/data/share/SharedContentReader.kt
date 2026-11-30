@@ -4,13 +4,13 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Color
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
 import android.util.Base64
 import android.util.Log
+import com.lingji.app.data.pdf.PdfPageRenderer
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -56,12 +56,15 @@ data class SharedPayload(
 class SharedContentReader @Inject constructor(
     @ApplicationContext private val context: Context
 ) {
-    suspend fun read(intent: Intent): SharedPayload? = withContext(Dispatchers.IO) {
+    suspend fun read(
+        intent: Intent,
+        excludedUris: Set<Uri> = emptySet()
+    ): SharedPayload? = withContext(Dispatchers.IO) {
         val action = intent.action
         if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return@withContext null
 
         val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim().orEmpty()
-        val uris = intent.streamUris().distinct()
+        val uris = getStreamUris(intent).filterNot { it in excludedUris }
         val attachments = uris.take(MAX_ATTACHMENTS).mapNotNull { uri ->
             runCatching { readAttachment(uri) }
                 .onFailure { Log.w(TAG, "读取分享附件失败: $uri", it) }
@@ -74,6 +77,8 @@ class SharedContentReader @Inject constructor(
             skippedAttachments = (uris.size - MAX_ATTACHMENTS).coerceAtLeast(0)
         )
     }
+
+    fun getStreamUris(intent: Intent): List<Uri> = intent.streamUris().distinct()
 
     private fun readAttachment(uri: Uri): SharedAttachment? {
         val resolver = context.contentResolver
@@ -122,7 +127,7 @@ class SharedContentReader @Inject constructor(
                         for (index in 0 until min(renderer.pageCount, MAX_PDF_PAGES)) {
                             val page = renderer.openPage(index)
                             try {
-                                val bitmap = renderPdfPage(page)
+                                val bitmap = PdfPageRenderer.render(page)
                                 try {
                                     encodeBitmapToPngDataUri(bitmap)?.let { add(it) }
                                 } finally {
@@ -152,19 +157,6 @@ class SharedContentReader @Inject constructor(
             Log.w(TAG, "读取 PDF 失败: $uri", it)
             SharedAttachment(name, PDF_MIME, size, note = "PDF 读取失败")
         }
-    }
-
-    private fun renderPdfPage(page: PdfRenderer.Page): Bitmap {
-        val scale = min(
-            PDF_RENDER_WIDTH / page.width.toFloat(),
-            PDF_RENDER_MAX_HEIGHT / page.height.toFloat()
-        )
-        val width = max(1, (page.width * scale).toInt())
-        val height = max(1, (page.height * scale).toInt())
-        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        bitmap.eraseColor(Color.WHITE)
-        page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-        return bitmap
     }
 
     private fun encodeUriToPngDataUri(uri: Uri): String? {
@@ -329,8 +321,6 @@ class SharedContentReader @Inject constructor(
         private const val OCTET_STREAM = "application/octet-stream"
         private const val MAX_ATTACHMENTS = 9
         private const val MAX_PDF_PAGES = 3
-        private const val PDF_RENDER_WIDTH = 1440f
-        private const val PDF_RENDER_MAX_HEIGHT = 2400f
         private const val IMAGE_MAX_DIMENSION = 960
         private const val MAX_TEXT_BYTES = 512 * 1024
         private const val MAX_TEXT_CHARS = 20_000

@@ -23,7 +23,13 @@ data class HomeChatMessage(
     /** 该消息所属 agent 回合是否含工具调用（重试时提示副作用不回滚）。 */
     val turnHasTools: Boolean = false,
     /** 主动消息没有用户祖先；仅限制这类消息的重试，不禁用同会话普通消息操作。 */
-    val isProactive: Boolean = false
+    val isProactive: Boolean = false,
+    /** 结构化来源：PASSIVE / CHAT / URGENT / NOTICE。 */
+    val proactiveType: String = "",
+    /** 主动级别：CHAT / URGENT / SYSTEM。 */
+    val proactiveLevel: String = "",
+    /** 稳定事件键，用于「这条不紧急」反馈与去重。 */
+    val eventKey: String? = null
 )
 
 data class HomeFragmentData(
@@ -64,6 +70,8 @@ data class SubjectUiState(
     val homeMessages: List<HomeChatMessage> = emptyList(),
     val homeStreamLine: String = "",
     val homeIsLoading: Boolean = false,
+    /** Lingent 胶囊未读点：只统计助理动态中的主动消息。 */
+    val unreadProactiveCount: Int = 0,
     /** 碎片输入模式下收集的碎片列表。 */
     val homeFragments: List<HomeFragmentData> = emptyList(),
     val folders: List<Folder> = emptyList(),

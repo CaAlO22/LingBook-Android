@@ -38,6 +38,7 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.SystemUpdate
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -48,8 +49,11 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TimePicker
+import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -68,8 +72,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lingji.app.R
+import com.lingji.app.data.file.SubjectImportResult
 import com.lingji.app.data.remote.UpdateSource
 import com.lingji.app.data.repository.ChangelogRepository
+import com.lingji.app.domain.model.AISettings
 import com.lingji.app.domain.model.HomePageMode
 import com.lingji.app.domain.model.ModelConfig
 import com.lingji.app.domain.model.displayName
@@ -143,12 +149,19 @@ fun SettingsScreen(
     ) { uri ->
         uri ?: return@rememberLauncherForActivityResult
         scope.launch {
-            val ok = viewModel.importSubject(uri)
-            Toast.makeText(
-                context,
-                if (ok) context.getString(R.string.import_success) else context.getString(R.string.import_failed),
-                Toast.LENGTH_SHORT
-            ).show()
+            when (val result = viewModel.importSubject(uri)) {
+                is SubjectImportResult.Success -> {
+                    val message = if (result.pageCount > 0) {
+                        context.getString(R.string.pdf_import_success, result.pageCount)
+                    } else {
+                        context.getString(R.string.import_success)
+                    }
+                    Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                }
+                is SubjectImportResult.Failure -> {
+                    Toast.makeText(context, result.message, Toast.LENGTH_LONG).show()
+                }
+            }
         }
     }
 
@@ -465,6 +478,10 @@ fun SettingsScreen(
                 }
 
                 SettingsPage.ASSISTANT -> {
+                    DreamSettingsCard(
+                        settings = settings,
+                        onSave = { viewModel.saveSettings(it) }
+                    )
                     // 3.0 助理能力：工作流 / 记忆 / MCP 三个管理入口
                     SettingsCard(title = stringResource(R.string.settings_group_assistant)) {
                         OutlinedButton(
@@ -777,6 +794,122 @@ private fun SettingsNavCard(
         }
     }
 }
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun DreamSettingsCard(
+    settings: AISettings,
+    onSave: (AISettings) -> Unit
+) {
+    var showStartPicker by remember { mutableStateOf(false) }
+    var showEndPicker by remember { mutableStateOf(false) }
+    var debounce by remember(settings.dreamDebounceMinutes) {
+        mutableStateOf(settings.dreamDebounceMinutes.coerceIn(5, 180).toFloat())
+    }
+    SettingsCard(title = stringResource(R.string.say_settings_title)) {
+        DreamSwitchRow(
+            title = stringResource(R.string.say_dream_enabled),
+            subtitle = stringResource(R.string.say_dream_enabled_desc),
+            checked = settings.dreamEnabled,
+            onCheckedChange = { onSave(settings.copy(dreamEnabled = it)) }
+        )
+        if (settings.dreamEnabled) {
+            Text(
+                text = stringResource(R.string.say_debounce, debounce.roundToInt()),
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.padding(top = 12.dp)
+            )
+            Slider(
+                value = debounce,
+                onValueChange = { debounce = (it / 5f).roundToInt() * 5f },
+                onValueChangeFinished = { onSave(settings.copy(dreamDebounceMinutes = debounce.roundToInt())) },
+                valueRange = 5f..180f,
+                steps = 34
+            )
+        }
+        DreamSwitchRow(
+            title = stringResource(R.string.say_chat_enabled),
+            subtitle = stringResource(R.string.say_chat_enabled_desc),
+            checked = settings.chatSayEnabled,
+            onCheckedChange = { onSave(settings.copy(chatSayEnabled = it)) }
+        )
+        DreamSwitchRow(
+            title = stringResource(R.string.say_urgent_enabled),
+            subtitle = stringResource(R.string.say_urgent_enabled_desc),
+            checked = settings.urgentSayEnabled,
+            onCheckedChange = { onSave(settings.copy(urgentSayEnabled = it)) }
+        )
+        DreamSwitchRow(
+            title = stringResource(R.string.say_dnd_enabled),
+            subtitle = stringResource(R.string.say_dnd_enabled_desc),
+            checked = settings.dndEnabled,
+            onCheckedChange = { onSave(settings.copy(dndEnabled = it)) }
+        )
+        if (settings.dndEnabled) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(onClick = { showStartPicker = true }, modifier = Modifier.weight(1f)) {
+                    Text(stringResource(R.string.say_dnd_start, formatMinutes(settings.dndStartMinutes)))
+                }
+                OutlinedButton(onClick = { showEndPicker = true }, modifier = Modifier.weight(1f)) {
+                    Text(stringResource(R.string.say_dnd_end, formatMinutes(settings.dndEndMinutes)))
+                }
+            }
+        }
+    }
+
+    if (showStartPicker || showEndPicker) {
+        val startPicker = showStartPicker
+        val initial = if (startPicker) settings.dndStartMinutes else settings.dndEndMinutes
+        val state = rememberTimePickerState(initialHour = initial / 60, initialMinute = initial % 60, is24Hour = true)
+        AlertDialog(
+            onDismissRequest = { showStartPicker = false; showEndPicker = false },
+            title = { Text(stringResource(if (startPicker) R.string.say_dnd_start_title else R.string.say_dnd_end_title)) },
+            text = { TimePicker(state = state) },
+            confirmButton = {
+                TextButton(onClick = {
+                    val minutes = state.hour * 60 + state.minute
+                    onSave(if (startPicker) settings.copy(dndStartMinutes = minutes) else settings.copy(dndEndMinutes = minutes))
+                    showStartPicker = false
+                    showEndPicker = false
+                }) { Text(stringResource(android.R.string.ok)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showStartPicker = false; showEndPicker = false }) {
+                    Text(stringResource(android.R.string.cancel))
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun DreamSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyMedium)
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 2.dp)
+            )
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+private fun formatMinutes(minutes: Int): String = "%02d:%02d".format(minutes / 60, minutes % 60)
 
 @Composable
 private fun SettingsCard(

@@ -7,6 +7,15 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.lingji.app.data.db.dao.AgentMemoryDao
 import com.lingji.app.data.db.dao.AgentNoticeDao
+import com.lingji.app.data.db.dao.DiaryDao
+import com.lingji.app.data.db.dao.DiaryRevisionDao
+import com.lingji.app.data.db.dao.HabitAuditDao
+import com.lingji.app.data.db.dao.HabitDao
+import com.lingji.app.data.db.dao.ImpressionDao
+import com.lingji.app.data.db.dao.ProfileClueDao
+import com.lingji.app.data.db.dao.DreamContentDao
+import com.lingji.app.data.db.dao.DreamStateDao
+import com.lingji.app.data.db.dao.SayCandidateDao
 import com.lingji.app.data.db.dao.FragmentDao
 import com.lingji.app.data.db.dao.FolderDao
 import com.lingji.app.data.db.dao.HomeChatDao
@@ -23,6 +32,14 @@ import com.lingji.app.data.db.dao.WorkflowRunDao
 import com.lingji.app.data.db.dao.McpServerDao
 import com.lingji.app.data.db.entities.AgentMemoryEntity
 import com.lingji.app.data.db.entities.AgentNoticeEntity
+import com.lingji.app.data.db.entities.DiaryEntity
+import com.lingji.app.data.db.entities.DiaryRevisionEntity
+import com.lingji.app.data.db.entities.HabitAuditEntity
+import com.lingji.app.data.db.entities.HabitEntity
+import com.lingji.app.data.db.entities.ImpressionEntity
+import com.lingji.app.data.db.entities.ProfileClueEntity
+import com.lingji.app.data.db.entities.DreamStateEntity
+import com.lingji.app.data.db.entities.SayCandidateEntity
 import com.lingji.app.data.db.entities.AgentWorkflowEntity
 import com.lingji.app.data.db.entities.WorkflowNodeEntity
 import com.lingji.app.data.db.entities.WorkflowRunEntity
@@ -66,10 +83,18 @@ import org.json.JSONObject
         WorkflowNodeEntity::class,
         WorkflowRunEntity::class,
         WorkflowRunMessageEntity::class,
-        McpServerEntity::class
+        McpServerEntity::class,
+        DreamStateEntity::class,
+        SayCandidateEntity::class,
+        DiaryEntity::class,
+        DiaryRevisionEntity::class,
+        HabitEntity::class,
+        HabitAuditEntity::class,
+        ImpressionEntity::class,
+        ProfileClueEntity::class
     ],
     // 23→24、24→25 已在 v2.4.0/v2.5.0 发布，3.0 的新表从 25 之后继续编号
-    version = 32,
+    version = 34,
     exportSchema = false
 )
 abstract class LingjiDatabase : RoomDatabase() {
@@ -706,6 +731,213 @@ abstract class LingjiDatabase : RoomDatabase() {
                 }
             }
         }
+
+        val MIGRATION_32_33 = object : Migration(32, 33) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // 灵记想说：设备级 dream 状态、候选池与日记。
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS dream_state (" +
+                        "id INTEGER NOT NULL PRIMARY KEY, " +
+                        "watermark INTEGER NOT NULL, " +
+                        "lastDreamAt INTEGER NOT NULL, " +
+                        "quotaDate TEXT NOT NULL, " +
+                        "chatQuota INTEGER NOT NULL, " +
+                        "chatUsed INTEGER NOT NULL, " +
+                        "lastImportanceAt INTEGER NOT NULL, " +
+                        "lastDailyAt INTEGER NOT NULL)"
+                )
+                db.execSQL(
+                    "INSERT OR IGNORE INTO dream_state (id, watermark, lastDreamAt, quotaDate, chatQuota, chatUsed, lastImportanceAt, lastDailyAt) " +
+                        "VALUES (1, strftime('%s','now') * 1000, 0, '', 0, 0, 0, strftime('%s','now') * 1000)"
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS say_candidates (" +
+                        "id TEXT NOT NULL PRIMARY KEY, " +
+                        "content TEXT NOT NULL, " +
+                        "level TEXT NOT NULL, " +
+                        "eventKey TEXT NOT NULL, " +
+                        "score INTEGER NOT NULL, " +
+                        "createdAt INTEGER NOT NULL, " +
+                        "expiresAt INTEGER NOT NULL, " +
+                        "deliverAt INTEGER NOT NULL, " +
+                        "status TEXT NOT NULL, " +
+                        "noticeId TEXT, " +
+                        "blockedDay TEXT, " +
+                        "updatedAt INTEGER NOT NULL)"
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_say_candidates_eventKey ON say_candidates(eventKey)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_say_candidates_status ON say_candidates(status)")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS diary (" +
+                        "id TEXT NOT NULL PRIMARY KEY, " +
+                        "date TEXT NOT NULL, " +
+                        "body TEXT NOT NULL, " +
+                        "summary TEXT NOT NULL, " +
+                        "createdAt INTEGER NOT NULL, " +
+                        "updatedAt INTEGER NOT NULL)"
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_diary_date ON diary(date)")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS episodes (" +
+                        "id TEXT NOT NULL PRIMARY KEY, " +
+                        "date TEXT NOT NULL, " +
+                        "sourceType TEXT NOT NULL, " +
+                        "sourceId TEXT NOT NULL, " +
+                        "summary TEXT NOT NULL, " +
+                        "createdAt INTEGER NOT NULL)"
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_episodes_date ON episodes(date)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_episodes_source_id ON episodes(sourceId)")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS habits (" +
+                        "key TEXT NOT NULL PRIMARY KEY, " +
+                        "statement TEXT NOT NULL, " +
+                        "triggerJson TEXT NOT NULL, " +
+                        "score REAL NOT NULL, " +
+                        "firstSeen TEXT NOT NULL, " +
+                        "lastSeen TEXT NOT NULL, " +
+                        "status TEXT NOT NULL, " +
+                        "evidenceJson TEXT NOT NULL, " +
+                        "lastDecayDate TEXT NOT NULL, " +
+                        "updatedAt INTEGER NOT NULL)"
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_habits_status ON habits(status)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_habits_lastSeen ON habits(lastSeen)")
+                db.execSQL("ALTER TABLE settings ADD COLUMN dreamEnabled INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE settings ADD COLUMN chatSayEnabled INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE settings ADD COLUMN urgentSayEnabled INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE settings ADD COLUMN dndEnabled INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE settings ADD COLUMN dndStartMinutes INTEGER NOT NULL DEFAULT 1320")
+                db.execSQL("ALTER TABLE settings ADD COLUMN dndEndMinutes INTEGER NOT NULL DEFAULT 480")
+                db.execSQL("ALTER TABLE settings ADD COLUMN dreamDebounceMinutes INTEGER NOT NULL DEFAULT 30")
+                // 历史助理动态默认视为已读，避免升级后全部变成未读。
+                db.execSQL("ALTER TABLE home_messages ADD COLUMN proactive_type TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE home_messages ADD COLUMN proactive_level TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE home_messages ADD COLUMN event_key TEXT")
+                db.execSQL("ALTER TABLE home_messages ADD COLUMN read_at INTEGER NOT NULL DEFAULT 0")
+                db.execSQL(
+                    "UPDATE home_messages SET proactive_type = 'NOTICE', proactive_level = 'SYSTEM', read_at = updatedAt " +
+                        "WHERE conversation_id = 'agent-notice-inbox' AND role != 'user'"
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_home_messages_event_key ON home_messages(event_key)")
+            }
+        }
+
+        val MIGRATION_33_34 = object : Migration(33, 34) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // 习惯定稿：日记日期证据、生命周期内部字段、累计证据日与修订/审计。
+                db.execSQL("ALTER TABLE habits ADD COLUMN supportDays INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE habits ADD COLUMN belowSince TEXT")
+                db.execSQL("ALTER TABLE habits ADD COLUMN revivedAt TEXT")
+                db.execSQL("ALTER TABLE habits ADD COLUMN decayAppliedDays INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE habits ADD COLUMN needsRecheck INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE habits ADD COLUMN statementHistoryJson TEXT NOT NULL DEFAULT '[]'")
+                db.execSQL("ALTER TABLE habits ADD COLUMN createdAt INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("UPDATE habits SET createdAt = updatedAt")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_habits_createdAt ON habits(createdAt)")
+
+                // 日记用户编辑传导与摘要失效。
+                db.execSQL("ALTER TABLE diary ADD COLUMN summaryStale INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE diary ADD COLUMN editedAt INTEGER")
+                db.execSQL("ALTER TABLE diary ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
+
+                // weekly deep_sleep 频率闸门。
+                db.execSQL("ALTER TABLE dream_state ADD COLUMN lastDeepSleepAt INTEGER NOT NULL DEFAULT 0")
+
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS diary_revisions (" +
+                        "id TEXT NOT NULL PRIMARY KEY, " +
+                        "diaryId TEXT NOT NULL, " +
+                        "diaryDate TEXT NOT NULL, " +
+                        "body TEXT NOT NULL, " +
+                        "summary TEXT NOT NULL, " +
+                        "kind TEXT NOT NULL, " +
+                        "createdAt INTEGER NOT NULL)"
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_diary_revisions_diaryId ON diary_revisions(diaryId)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_diary_revisions_diaryDate ON diary_revisions(diaryDate)")
+
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS habit_audit (" +
+                        "id TEXT NOT NULL PRIMARY KEY, " +
+                        "habitKey TEXT NOT NULL, " +
+                        "action TEXT NOT NULL, " +
+                        "actor TEXT NOT NULL, " +
+                        "beforeScore REAL, " +
+                        "afterScore REAL, " +
+                        "beforeStatus TEXT, " +
+                        "afterStatus TEXT, " +
+                        "evidenceDate TEXT, " +
+                        "detail TEXT NOT NULL, " +
+                        "createdAt INTEGER NOT NULL)"
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_habit_audit_habitKey ON habit_audit(habitKey)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_habit_audit_createdAt ON habit_audit(createdAt)")
+
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS impressions (" +
+                        "id TEXT NOT NULL PRIMARY KEY, " +
+                        "text TEXT NOT NULL, " +
+                        "evidenceJson TEXT NOT NULL, " +
+                        "weekKey TEXT NOT NULL, " +
+                        "createdAt INTEGER NOT NULL, " +
+                        "updatedAt INTEGER NOT NULL, " +
+                        "dismissed INTEGER NOT NULL, " +
+                        "userCorrected INTEGER NOT NULL)"
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_impressions_weekKey ON impressions(weekKey)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_impressions_dismissed ON impressions(dismissed)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_impressions_createdAt ON impressions(createdAt)")
+
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS profile_clues (" +
+                        "id TEXT NOT NULL PRIMARY KEY, " +
+                        "content TEXT NOT NULL, " +
+                        "evidenceJson TEXT NOT NULL, " +
+                        "status TEXT NOT NULL, " +
+                        "createdAt INTEGER NOT NULL, " +
+                        "updatedAt INTEGER NOT NULL)"
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_profile_clues_status ON profile_clues(status)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_profile_clues_createdAt ON profile_clues(createdAt)")
+
+                // 早期 evidence 存 episode id；先尽量还原成日记日期，再废除 episode 层。
+                val episodeDateById = mutableMapOf<String, String>()
+                db.query("SELECT id, date FROM episodes").use { cursor ->
+                    while (cursor.moveToNext()) {
+                        episodeDateById[cursor.getString(0)] = cursor.getString(1)
+                    }
+                }
+                val dateRegex = Regex("^\\d{4}-\\d{2}-\\d{2}$")
+                val habitRows = mutableListOf<Array<Any?>>()
+                db.query("SELECT key, evidenceJson, firstSeen, lastSeen FROM habits").use { cursor ->
+                    while (cursor.moveToNext()) {
+                        habitRows.add(arrayOf(cursor.getString(0), cursor.getString(1), cursor.getString(2), cursor.getString(3)))
+                    }
+                }
+                habitRows.forEach { row ->
+                    val key = row[0] as String
+                    val evidence = runCatching {
+                        com.google.gson.JsonParser.parseString(row[1] as String).asJsonArray
+                            .mapNotNull { element ->
+                                val value = element.asString
+                                if (dateRegex.matches(value)) value else episodeDateById[value]
+                            }
+                    }.getOrDefault(emptyList()).distinct().sorted()
+                    val values = ContentValues().apply {
+                        put("evidenceJson", com.google.gson.Gson().toJson(evidence))
+                        put("supportDays", evidence.size)
+                        put("needsRecheck", 1)
+                        if (evidence.isNotEmpty()) {
+                            put("firstSeen", evidence.first())
+                            put("lastSeen", evidence.last())
+                        }
+                    }
+                    db.update("habits", android.database.sqlite.SQLiteDatabase.CONFLICT_REPLACE, values, "key = ?", arrayOf(key))
+                }
+                db.execSQL("DROP TABLE episodes")
+            }
+        }
     }
     abstract fun subjectDao(): SubjectDao
     abstract fun fragmentDao(): FragmentDao
@@ -723,4 +955,13 @@ abstract class LingjiDatabase : RoomDatabase() {
     abstract fun workflowDao(): WorkflowDao
     abstract fun workflowRunDao(): WorkflowRunDao
     abstract fun mcpServerDao(): McpServerDao
+    abstract fun dreamStateDao(): DreamStateDao
+    abstract fun sayCandidateDao(): SayCandidateDao
+    abstract fun diaryDao(): DiaryDao
+    abstract fun diaryRevisionDao(): DiaryRevisionDao
+    abstract fun habitDao(): HabitDao
+    abstract fun habitAuditDao(): HabitAuditDao
+    abstract fun impressionDao(): ImpressionDao
+    abstract fun profileClueDao(): ProfileClueDao
+    abstract fun dreamContentDao(): DreamContentDao
 }
