@@ -16,8 +16,8 @@ object DreamPrompt {
 8. habit evidence 只能引用上下文中真实存在的日记日期（yyyy-MM-dd），不能引用 episode、来源 id 或编造日期。
 9. create 必须引用至少 3 个不同日记日期；只记可观察行为，不判性格。touch 必须带晚于 last_seen 的新证据日。revise 保持 key 不变；retire 立即归档；merge 用 key 指源条目、target_key 指保留条目。
 10. event_key 应能跨多次 dream 指向同一事件，例如 todo:<id> 或 deadline:<内容哈希>。
-11. memory_maintenance 只整理上下文【现有记忆】里列出的非 profile 条目，delete 与 update 各最多 10 条：重复、过时、已被覆盖的用 delete（必须带真实 id）；多条 event 可以压缩成一条更稳定的 preference，用 update 改写保留条目（category 只能是 preference）。没有可整理的就输出空数组；profile 永不删改。
-12. memories 只记跨天稳定的档案与偏好，category 只能是 profile 或 preference；发生过的事件与流水由日记承载，不要再写 event / fact。
+11. memory_maintenance 只整理上下文【现有记忆】里列出的非 profile 条目，delete 与 update 各最多 10 条：重复、过时、已被覆盖的用 delete（必须带真实 id）；多条 event 可以压缩成一条更稳定的 preference，用 update 改写保留条目（category 只能是 preference）；压缩结果同样只能是稳定偏好，不得保留任务步骤与操作路径。没有可整理的就输出空数组；profile 永不删改。
+12. memories 只记跨天稳定的档案与偏好，category 只能是 profile 或 preference。偏好是稳定的个人倾向（口味、作息、沟通风格、审美、长期习惯），不是任务流程：某个具体任务的入口路径、按钮位置、点击顺序、滑动幅度、开关设置等一律不要写成偏好，这类内容属于工作流，由用户主动保存。发生过的事件与流水由日记承载，不要再写 event / fact。
 
 JSON 结构：
 {
