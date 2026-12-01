@@ -50,6 +50,12 @@ data class SubjectUiState(
     val workflowRunning: Boolean = false,
     val workflowTaskName: String = "",
     val workflowNodeName: String = "",
+    /** 工作流最近一步的耗时等细节，例如「截屏延时 1.2s」。 */
+    val workflowDetail: String = "",
+    /** 工作流当前节点模型的思考最新一行（运行岛灰色斜体展示）。 */
+    val workflowReasoningLine: String = "",
+    /** 工作流当前节点模型输出的最新一行。 */
+    val workflowOutputLine: String = "",
     val isSettingsOpen: Boolean = false,
     val processingLastUpdate: Long? = null,
     val aiErrorMessage: String? = null,
@@ -70,7 +76,7 @@ data class SubjectUiState(
     val homeMessages: List<HomeChatMessage> = emptyList(),
     val homeStreamLine: String = "",
     val homeIsLoading: Boolean = false,
-    /** Lingent 胶囊未读点：只统计助理动态中的主动消息。 */
+    /** Lingent 胶囊未读点：只统计主动会话中的主动消息。 */
     val unreadProactiveCount: Int = 0,
     /** 碎片输入模式下收集的碎片列表。 */
     val homeFragments: List<HomeFragmentData> = emptyList(),

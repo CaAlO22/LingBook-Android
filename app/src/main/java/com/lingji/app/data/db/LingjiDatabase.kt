@@ -94,7 +94,7 @@ import org.json.JSONObject
         ProfileClueEntity::class
     ],
     // 23→24、24→25 已在 v2.4.0/v2.5.0 发布，3.0 的新表从 25 之后继续编号
-    version = 34,
+    version = 35,
     exportSchema = false
 )
 abstract class LingjiDatabase : RoomDatabase() {
@@ -936,6 +936,13 @@ abstract class LingjiDatabase : RoomDatabase() {
                     db.update("habits", android.database.sqlite.SQLiteDatabase.CONFLICT_REPLACE, values, "key = ?", arrayOf(key))
                 }
                 db.execSQL("DROP TABLE episodes")
+            }
+        }
+
+        val MIGRATION_34_35 = object : Migration(34, 35) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // 免打扰新增「不定时」模式：老用户保持原有的定时时段行为。
+                db.execSQL("ALTER TABLE settings ADD COLUMN dndMode TEXT NOT NULL DEFAULT 'SCHEDULED'")
             }
         }
     }

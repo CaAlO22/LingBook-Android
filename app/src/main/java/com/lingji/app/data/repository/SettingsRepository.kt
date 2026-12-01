@@ -9,6 +9,7 @@ import com.lingji.app.data.db.entities.SyncTombstoneEntity
 import com.lingji.app.data.sync.SyncRepository
 import com.lingji.app.domain.model.AISettings
 import com.lingji.app.domain.model.APIProvider
+import com.lingji.app.domain.model.DndMode
 import com.lingji.app.domain.model.HomePageMode
 import com.lingji.app.domain.model.HorizontalSwipeAction
 import com.lingji.app.domain.model.ModelConfig
@@ -85,6 +86,7 @@ class SettingsRepository @Inject constructor(
             chatSayEnabled = chatSayEnabled,
             urgentSayEnabled = urgentSayEnabled,
             dndEnabled = dndEnabled,
+            dndMode = runCatching { DndMode.valueOf(dndMode) }.getOrDefault(DndMode.SCHEDULED),
             dndStartMinutes = dndStartMinutes,
             dndEndMinutes = dndEndMinutes,
             dreamDebounceMinutes = dreamDebounceMinutes,
@@ -102,6 +104,7 @@ class SettingsRepository @Inject constructor(
         chatSayEnabled = chatSayEnabled,
         urgentSayEnabled = urgentSayEnabled,
         dndEnabled = dndEnabled,
+        dndMode = dndMode.name,
         dndStartMinutes = dndStartMinutes,
         dndEndMinutes = dndEndMinutes,
         dreamDebounceMinutes = dreamDebounceMinutes

@@ -13,6 +13,7 @@ import com.lingji.app.data.db.dao.WorkflowDao
 import com.lingji.app.data.db.dao.WorkflowRunDao
 import com.lingji.app.data.dream.HabitMaintenance
 import com.lingji.app.data.mcp.McpManager
+import com.lingji.app.data.phone.AgentOverlayController
 import com.lingji.app.data.phone.ScreenCaptureManager
 import com.lingji.app.data.remote.IndexService
 import com.lingji.app.data.remote.LLMService
@@ -54,6 +55,7 @@ class ToolRegistry @Inject constructor(
     agentNoticeDao: AgentNoticeDao,
     noticeScheduler: NoticeScheduler,
     screenCaptureManager: ScreenCaptureManager,
+    agentOverlayController: AgentOverlayController,
     workflowDao: WorkflowDao,
     workflowRunDao: WorkflowRunDao,
     workflowRunner: Lazy<WorkflowRunner>,
@@ -76,7 +78,7 @@ class ToolRegistry @Inject constructor(
         addAll(DiaryTools.create(diaryDao))
         addAll(HabitTools.create(habitDao, habitMaintenance))
         addAll(NoticeTools.create(agentNoticeDao, noticeScheduler, context))
-        addAll(PhoneTools.create(context, conversationImageStore, settingsRepository, screenCaptureManager))
+        addAll(PhoneTools.create(context, conversationImageStore, settingsRepository, screenCaptureManager, agentOverlayController))
         addAll(WorkflowTools.create(workflowDao, workflowRunDao, workflowRunner, conversationImageStore))
         addAll(ConversationTools.create(homeChatDao))
     }.associateBy { it.name }

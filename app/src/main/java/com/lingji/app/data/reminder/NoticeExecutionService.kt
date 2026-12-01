@@ -44,7 +44,7 @@ import javax.inject.Inject
 
 /**
  * self 通知的即时执行轨：精确闹钟触发后由系统临时拉起，跑一轮 agent loop，
- * 结果写入「助理动态」会话并通知用户。执行失败/超时回写状态；
+ * 结果写入当天的主动会话并通知用户。执行失败/超时回写状态；
  * 被系统取消则回退 pending，交给下次打开应用时的保底轨。
  */
 @AndroidEntryPoint
@@ -66,7 +66,6 @@ class NoticeExecutionService : Service() {
         private const val TAG = "AgentNoticeExec"
         private const val EXEC_CHANNEL_ID = "agent_notice_execution"
         private const val EXEC_NOTIFICATION_ID = 0x0CE
-        const val INBOX_CONVERSATION_ID = "agent-notice-inbox"
         private const val EXEC_TIMEOUT_MS = 150_000L
         private const val DREAM_TIMEOUT_MS = 8 * 60_000L
 
@@ -151,9 +150,9 @@ class NoticeExecutionService : Service() {
             return
         }
         val result = answer.orEmpty().ifBlank { "（无输出）" }
-        persistToInbox(notice, result)
+        val conversationId = persistToInbox(notice, result)
         noticeDao.updateStatus(id, "done", result, System.currentTimeMillis())
-        scheduler.notifyResult(getString(R.string.notice_self_done_title), result.take(120))
+        scheduler.notifyResult(getString(R.string.notice_self_done_title), result.take(120), conversationId)
     }
 
     private suspend fun executeDream(id: String) {
@@ -181,8 +180,8 @@ class NoticeExecutionService : Service() {
         val summary = when (result) {
             is DreamRunResult.Skipped -> result.reason
             is DreamRunResult.Completed ->
-                "整理完成：记忆 ${result.memories}，习惯 ${result.habits}，" +
-                    "被动消息 ${result.passiveMessages}，闲聊候选 ${result.chatCandidates}，紧急 ${result.urgent}" +
+                "整理完成：记忆 ${result.memories}（维护 ${result.memoryMaintained}），习惯 ${result.habits}，" +
+                    "确认问题 ${result.confirmations}，闲聊候选 ${result.chatCandidates}，紧急 ${result.urgent}" +
                     if (result.hasBacklog) "，仍有待处理内容" else ""
         }
         noticeDao.completeRunning(id, "done", summary, System.currentTimeMillis())
@@ -196,15 +195,17 @@ class NoticeExecutionService : Service() {
     private suspend fun fail(id: String, reason: String) {
         val notice = noticeDao.getByIdOnce(id)
         noticeDao.updateStatus(id, "failed", reason, System.currentTimeMillis())
+        val conversationId = HomeChatDao.proactiveConversationId(System.currentTimeMillis())
         if (notice != null) {
             appendInboxMessage(
+                conversationId = conversationId,
                 role = "system",
                 content = "⏰ 定时提醒「${notice.content}」执行失败：$reason",
                 eventKey = "notice:$id:failed:${reason.hashCode()}"
             )
         }
         if (!id.startsWith("dream:")) {
-            scheduler.notifyResult(getString(R.string.notice_self_failed_title), reason)
+            scheduler.notifyResult(getString(R.string.notice_self_failed_title), reason, conversationId)
         }
     }
 
@@ -215,25 +216,29 @@ class NoticeExecutionService : Service() {
         }
     }
 
-    private suspend fun persistToInbox(notice: AgentNoticeEntity, answer: String) {
+    private suspend fun persistToInbox(notice: AgentNoticeEntity, answer: String): String {
+        val conversationId = HomeChatDao.proactiveConversationId(System.currentTimeMillis())
         appendInboxMessage(
+            conversationId = conversationId,
             role = "system",
             content = "⏰ 定时提醒到期：${notice.content}",
             eventKey = "notice:${notice.id}:due"
         )
         appendInboxMessage(
+            conversationId = conversationId,
             role = "assistant",
             content = answer,
             eventKey = "notice:${notice.id}:answer"
         )
+        return conversationId
     }
 
-    private suspend fun appendInboxMessage(role: String, content: String, eventKey: String) {
+    private suspend fun appendInboxMessage(conversationId: String, role: String, content: String, eventKey: String) {
         val now = System.currentTimeMillis()
-        homeChatDao.appendProactiveMessageIfAbsent(
+        homeChatDao.appendProactiveMessage(
             message = HomeMessageEntity(
                 id = UUID.randomUUID().toString(),
-                conversation_id = INBOX_CONVERSATION_ID,
+                conversation_id = conversationId,
                 role = role,
                 content = content,
                 tool_calls_json = null,
@@ -244,7 +249,7 @@ class NoticeExecutionService : Service() {
                 event_key = eventKey,
                 read_at = 0
             ),
-            inboxTitle = getString(R.string.notice_inbox_title)
+            title = HomeChatDao.proactiveConversationTitle(now)
         )
     }
 

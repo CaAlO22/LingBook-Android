@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -71,6 +72,9 @@ fun NotebookSubjectTopBar(
         modifier = Modifier
             .fillMaxWidth()
             .statusBarsPadding()
+            // 信息岛：默认 48dp 行高只为了让返回/搜索/更多三个图标拿到点按区，
+            // 这一行没有多行内容，压到 40dp 即可，正文多出 8dp。
+            .height(40.dp)
             .padding(start = 4.dp, end = 4.dp)
             .background(MaterialTheme.colorScheme.background),
         verticalAlignment = Alignment.CenterVertically

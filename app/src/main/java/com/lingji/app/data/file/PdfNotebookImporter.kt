@@ -57,7 +57,9 @@ class PdfNotebookImporter @Inject constructor(
             importBlocking(uri, tempDir)
         } catch (error: CancellationException) {
             throw error
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
+            // 信息岛：大页面渲染/编码可能抛出 OutOfMemoryError 等 Error，
+            // 这里统一转成失败结果，避免导入 PDF 时直接闪退。
             failure(PdfImportFailure.INVALID)
         } finally {
             if (tempDirCreated) tempDir.deleteRecursively()
@@ -85,7 +87,7 @@ class PdfNotebookImporter @Inject constructor(
                     renderPagesToCache(renderer, tempDir)
                 } catch (error: CancellationException) {
                     throw error
-                } catch (_: Exception) {
+                } catch (_: Throwable) {
                     return failure(PdfImportFailure.RENDER_FAILED)
                 }
                 if (renderedPageCount != pageCount) {
@@ -103,7 +105,7 @@ class PdfNotebookImporter @Inject constructor(
                     nextOrderIndex()
                 } catch (error: CancellationException) {
                     throw error
-                } catch (_: Exception) {
+                } catch (_: Throwable) {
                     return failure(PdfImportFailure.SAVE_FAILED)
                 }
                 val subject = SubjectEntity(
@@ -155,7 +157,7 @@ class PdfNotebookImporter @Inject constructor(
                     }
                 } catch (error: CancellationException) {
                     throw error
-                } catch (_: Exception) {
+                } catch (_: Throwable) {
                     return failure(PdfImportFailure.SAVE_FAILED)
                 }
 

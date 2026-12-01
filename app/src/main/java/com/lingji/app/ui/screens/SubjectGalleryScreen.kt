@@ -26,8 +26,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -50,6 +48,7 @@ import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material3.Button
 import com.lingji.app.ui.components.DropdownMenu
 import com.lingji.app.ui.components.DropdownMenuItem
@@ -57,6 +56,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -65,6 +65,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -76,6 +77,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -85,7 +87,6 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.LayoutCoordinates
@@ -97,6 +98,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -127,9 +129,8 @@ import com.lingji.app.ui.components.LingjiDialogConfirmButton
 import com.lingji.app.ui.components.LingjiDialogDismissButton
 import com.lingji.app.ui.components.SubjectCard
 import com.lingji.app.ui.components.SubjectCardMinHeight
-import kotlinx.coroutines.CoroutineScope
+import com.lingji.app.ui.components.mouseDragPageSwitch
 import kotlinx.coroutines.launch
-import kotlin.math.abs
 import com.lingji.app.ui.components.TimeDisplay
 import com.lingji.app.ui.components.TodoRepeatDialog
 import com.lingji.app.ui.components.arrowKeyFocusGuard
@@ -152,8 +153,8 @@ fun SubjectGalleryScreen(
     onSubjectClick: (String) -> Unit,
     onFolderClick: (String) -> Unit = {},
     onOpenSettings: () -> Unit,
-    openNoticeInbox: Boolean = false,
-    onNoticeInboxConsumed: () -> Unit = {},
+    openNoticeConversation: String? = null,
+    onNoticeConversationConsumed: () -> Unit = {},
     impressionViewModel: ImpressionViewModel = hiltViewModel()
 ) {
     val uiState by viewModel.uiState.collectAsState()
@@ -171,13 +172,12 @@ fun SubjectGalleryScreen(
     )
     // 输入附件提升到 pager 之外，滑出 Lingent 页再回来不丢图。
     var lingentImages by remember { mutableStateOf<List<String>>(emptyList()) }
-    // 信息岛：点助理提醒通知直达 Lingent 页助理动态
-    LaunchedEffect(openNoticeInbox) {
-        if (openNoticeInbox) {
-            viewModel.openNoticeInboxChat()
-            pagerState.scrollToPage(0)
-            onNoticeInboxConsumed()
-        }
+    // 信息岛：点助理通知直达 Lingent 页对应的主动会话
+    LaunchedEffect(openNoticeConversation) {
+        val conversationId = openNoticeConversation ?: return@LaunchedEffect
+        viewModel.openNoticeConversationChat(conversationId)
+        pagerState.scrollToPage(0)
+        onNoticeConversationConsumed()
     }
     // ViewModel 请求跳转 Lingent 页（分享接力、碎片整理等）
     LaunchedEffect(uiState.lingentNavRequest) {
@@ -272,7 +272,10 @@ fun SubjectGalleryScreen(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             TopAppBar(
-                modifier = Modifier.statusBarsPadding(),
+                // 信息岛：标题栏默认 64dp，40sp 标题用不到这么多，压到 48dp 让出正文空间
+                modifier = Modifier
+                    .statusBarsPadding()
+                    .height(48.dp),
                 title = {
                     Text(
                         text = stringResource(R.string.gallery_title),
@@ -297,7 +300,7 @@ fun SubjectGalleryScreen(
                             onDismissRequest = { showImportMenu = false }
                         ) {
                             DropdownMenuItem(
-                                text = { Text(stringResource(R.string.import_from_file)) },
+                                text = { Text(stringResource(R.string.import_ling_file)) },
                                 onClick = {
                                     showImportMenu = false
                                     importLauncher.launch(arrayOf("*/*"))
@@ -305,6 +308,19 @@ fun SubjectGalleryScreen(
                                 leadingIcon = {
                                     Icon(
                                         imageVector = Icons.Default.FileOpen,
+                                        contentDescription = null
+                                    )
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.import_pdf_file)) },
+                                onClick = {
+                                    showImportMenu = false
+                                    importLauncher.launch(arrayOf("application/pdf"))
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Default.PictureAsPdf,
                                         contentDescription = null
                                     )
                                 }
@@ -385,363 +401,330 @@ fun SubjectGalleryScreen(
                 }
                 if (pagerState.currentPage != target) pagerState.animateScrollToPage(target)
             }
-            HorizontalPager(
-                state = pagerState,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .mouseDragPageSwitch(pagerState, rememberCoroutineScope())
-            ) { page ->
-                if (page == 0) {
-                    LingentPage(
-                        messages = uiState.homeMessages,
-                        streamLine = uiState.homeStreamLine,
-                        isLoading = uiState.homeIsLoading,
-                        conversations = uiState.homeConversations,
-                        currentConversationId = uiState.homeCurrentConversationId,
-                        fragmentCount = uiState.homeFragments.size,
-                        errorMessage = uiState.aiErrorMessage,
-                        supportsVision = ProviderRegistry.supportsVision(uiState.settings.provider, uiState.settings.modelName),
-                        selectedImages = lingentImages,
-                        onImagesChange = { lingentImages = it },
-                        onSend = { text, images, onPersisted ->
-                            viewModel.sendHomeMessage(text, images, onMessagePersisted = onPersisted)
-                        },
-                        onNewConversation = { viewModel.startNewConversation() },
-                        onLoadConversation = { viewModel.loadConversation(it) },
-                        onDeleteConversation = { viewModel.deleteConversation(it) },
-                        onLoadConversations = { viewModel.loadHomeConversations() },
-                        onExportConversation = { uri, onResult ->
-                            viewModel.exportCurrentConversation(uri, onResult)
-                        },
-                        onEditMessage = { id, text -> viewModel.editUserMessage(id, text) },
-                        onDeleteMessage = { viewModel.deleteMessageSubtree(it) },
-                        onRetryMessage = { viewModel.retryAssistantMessage(it) },
-                        onSwitchVersion = { id, delta -> viewModel.switchMessageVersion(id, delta) },
-                        onMarkNotUrgent = { viewModel.markNotUrgent(it) },
-                        impression = impression,
-                        onDismissImpression = { impressionViewModel.dismiss() },
-                        onCorrectImpression = { impressionViewModel.correct(it) }
-                    )
-                } else if (page == 1) {
-                    if (uiState.subjects.isEmpty() && uiState.folders.isEmpty()) {
-                        EmptySubjectState(onCreate = { showAddDialog = true })
-                    } else {
-                        // 信息岛：网格与拖拽浮层必须放进同一个 Box，
-                        // 否则 Pager 页面只放置首个根节点，浮层/插入标记不会显示。
-                        Box(modifier = Modifier.fillMaxSize()) {
-                        LazyVerticalGrid(
-                            columns = GridCells.Adaptive(160.dp),
-                            state = gridState,
-                            // 底部预留悬浮对话胶囊的高度，使最后一排笔记可滚动到其上方。
-                            contentPadding = PaddingValues(
-                                start = 16.dp,
-                                end = 16.dp,
-                                top = 16.dp,
-                                bottom = 100.dp
-                            ),
-                            horizontalArrangement = Arrangement.spacedBy(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(16.dp),
-                            modifier = Modifier.fillMaxSize()
-                        ) {
-                            item(key = "__add__") {
-                                AddSubjectCard(
-                                    onAdd = { title, type, _ ->
-                                        // 信息岛：待办必须先在创建流程中确定重复规则，确定后才真正创建
-                                        if (type == SubjectType.TODO) {
-                                            pendingTodoCreate = title
-                                        } else {
-                                            viewModel.addSubject(title, type)
-                                        }
-                                    },
-                                    onCreateFolder = { name -> viewModel.createFolder(name) }
-                                )
-                            }
-                            items(uiState.homeItems, key = { item ->
-                                when (item) {
-                                    is HomeItem.FolderItem -> "folder_${item.folder.id}"
-                                    is HomeItem.NoteItem -> "note_${item.subject.id}"
-                                }
-                            }) { homeItem ->
-                                when (homeItem) {
-                                    is HomeItem.FolderItem -> {
-                                        val isDropTarget = dragState.dropTargetFolderId == homeItem.folder.id
-                                        val isDragging = dragState.draggedItem is HomeItem.FolderItem &&
-                                            (dragState.draggedItem as HomeItem.FolderItem).folder.id == homeItem.folder.id
-                                        FolderCard(
-                                            folder = homeItem.folder,
-                                            noteCount = homeItem.noteCount,
-                                            subfolderCount = homeItem.subfolderCount,
-                                            onClick = { onFolderClick(homeItem.folder.id) },
-                                            onLongClick = { },
-                                            onRename = {
-                                                renameFolderId = homeItem.folder.id
-                                                renameFolderDefault = homeItem.folder.name
-                                            },
-                                            onDelete = { deleteFolderId = homeItem.folder.id },
-                                            onDissolve = { dissolveFolderId = homeItem.folder.id },
-                                            isDropTarget = isDropTarget,
-                                            onDragStart = { offset, grab ->
-                                                dragState.startDrag(homeItem, offset, grab)
-                                            },
-                                            onDrag = { dragAmount ->
-                                                dragState.updateDrag(dragAmount)
-                                                val containerPos = containerCoords?.positionInRoot() ?: Offset.Zero
-                                                val globalPos = dragState.dragStartPos + dragState.dragOffset - containerPos
-                                                handleGridDragHitTest(
-                                                    position = globalPos,
-                                                    gridState = gridState,
-                                                    itemCount = uiState.homeItems.size,
-                                                    dragState = dragState,
-                                                    canDropInto = { folderId ->
-                                                        when (val dragged = dragState.draggedItem) {
-                                                            is HomeItem.FolderItem -> uiState.canMoveFolderInto(
-                                                                dragged.folder.id,
-                                                                folderId
-                                                            )
-                                                            else -> true
-                                                        }
-                                                    },
-                                                    gapPx = dragGapPx
-                                                )
-                                            },
-                                            onDragEnd = {
-                                                val draggedItem = dragState.draggedItem
-                                                val result = dragState.endDrag()
-                                                applyDragResult(
-                                                    result = result,
-                                                    draggedItem = draggedItem,
-                                                    items = uiState.homeItems,
-                                                    onMoveToFolder = { item, folderId ->
-                                                        when (item) {
-                                                            is HomeItem.NoteItem -> viewModel.moveSubjectToFolder(item.subject.id, folderId)
-                                                            is HomeItem.FolderItem -> viewModel.moveFolderToFolder(item.folder.id, folderId)
-                                                        }
-                                                    },
-                                                    onReorder = { viewModel.reorderHomeItems(it) }
-                                                )
-                                            },
-                                            onDragCancel = { dragState.cancelDrag() },
-                                            isDragging = isDragging,
-                                            isReorderTarget = dragState.reorderHoverId == homeItem.folder.id
-                                        )
-                                    }
-                                    is HomeItem.NoteItem -> {
-                                        val subject = homeItem.subject
-                                        val isDragging = dragState.draggedItem is HomeItem.NoteItem &&
-                                            (dragState.draggedItem as HomeItem.NoteItem).subject.id == subject.id
-                                        SubjectCard(
-                                            subject = subject,
-                                            onClick = { onSubjectClick(subject.id) },
-                                            onDelete = { viewModel.deleteSubject(subject.id) },
-                                            onRename = {
-                                                renameSubjectId = subject.id
-                                                renameDefault = subject.title
-                                            },
-                                            onExport = {
-                                                exportSubject = subject
-                                                exportLauncher.launch(viewModel.buildExportFileName(subject.title))
-                                            },
-                                            onCopyExport = {
-                                                scope.launch {
-                                                    try {
-                                                        val encoded = viewModel.exportSubjectToText(subject)
-                                                        if (encoded.length > CLIPBOARD_SIZE_LIMIT) {
-                                                            showClipboardTooLargeDialog = true
-                                                        } else {
-                                                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                                            clipboard.setPrimaryClip(android.content.ClipData.newPlainText(subject.title, encoded))
-                                                            Toast.makeText(context, context.getString(R.string.copy_success), Toast.LENGTH_SHORT).show()
-                                                        }
-                                                    } catch (e: Exception) {
-                                                        e.printStackTrace()
-                                                        Toast.makeText(context, context.getString(R.string.copy_failed), Toast.LENGTH_SHORT).show()
-                                                    }
-                                                }
-                                            },
-                                            onMoveToTop = { viewModel.moveSubjectToTop(subject.id) },
-                                            onMoveUp = { viewModel.moveSubjectUp(subject.id) },
-                                            onMoveDown = { viewModel.moveSubjectDown(subject.id) },
-                                            canMoveUp = true,
-                                            canMoveDown = true,
-                                            onDragStart = { offset, grab ->
-                                                dragState.startDrag(homeItem, offset, grab)
-                                            },
-                                            onDrag = { dragAmount ->
-                                                dragState.updateDrag(dragAmount)
-                                                val containerPos = containerCoords?.positionInRoot() ?: Offset.Zero
-                                                val globalPos = dragState.dragStartPos + dragState.dragOffset - containerPos
-                                                handleGridDragHitTest(
-                                                    position = globalPos,
-                                                    gridState = gridState,
-                                                    itemCount = uiState.homeItems.size,
-                                                    dragState = dragState,
-                                                    canDropInto = { folderId ->
-                                                        when (val dragged = dragState.draggedItem) {
-                                                            is HomeItem.FolderItem -> uiState.canMoveFolderInto(
-                                                                dragged.folder.id,
-                                                                folderId
-                                                            )
-                                                            else -> true
-                                                        }
-                                                    },
-                                                    gapPx = dragGapPx
-                                                )
-                                            },
-                                            onDragEnd = {
-                                                val draggedItem = dragState.draggedItem
-                                                val result = dragState.endDrag()
-                                                applyDragResult(
-                                                    result = result,
-                                                    draggedItem = draggedItem,
-                                                    items = uiState.homeItems,
-                                                    onMoveToFolder = { item, folderId ->
-                                                        when (item) {
-                                                            is HomeItem.NoteItem -> viewModel.moveSubjectToFolder(item.subject.id, folderId)
-                                                            is HomeItem.FolderItem -> viewModel.moveFolderToFolder(item.folder.id, folderId)
-                                                        }
-                                                    },
-                                                    onReorder = { viewModel.reorderHomeItems(it) }
-                                                )
-                                            },
-                                            onDragCancel = { dragState.cancelDrag() },
-                                            isDragging = isDragging,
-                                            isReorderTarget = dragState.reorderHoverId == subject.id
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                        // Drag overlay — floating card following finger + capture touches
-                        if (dragState.isDragging && dragState.draggedItem != null) {
-                            val draggedTitle = when (val item = dragState.draggedItem) {
-                                is HomeItem.NoteItem -> item.subject.title
-                                is HomeItem.FolderItem -> item.folder.name
-                                null -> ""
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .pointerInput(Unit) {
-                                        detectDragGesturesAfterLongPress(
-                                            onDragStart = { },
-                                            onDrag = { change, _ -> change.consume() },
-                                            onDragEnd = { },
-                                            onDragCancel = { }
-                                        )
-                                    }
-                            ) {
-                                // 信息岛：插入位置标记——首尾位置同样有标记，横竖屏都可见
-                                dragState.insertionRect?.let { rect ->
-                                    Box(
-                                        modifier = Modifier
-                                            .offset {
-                                                IntOffset(rect.left.toInt(), rect.top.toInt())
-                                            }
-                                            .size(
-                                                width = with(LocalDensity.current) { rect.width.toDp() },
-                                                height = with(LocalDensity.current) { rect.height.toDp() }
-                                            )
-                                            .clip(RoundedCornerShape(50))
-                                            .background(MaterialTheme.colorScheme.primary)
-                                    )
-                                }
-                                Card(
-                                    modifier = Modifier
-                                        .offset {
-                                            val containerPos = containerCoords?.positionInRoot() ?: Offset.Zero
-                                            val grab = dragState.dragGrabOffset
-                                            IntOffset(
-                                                (dragState.dragStartPos.x + dragState.dragOffset.x - grab.x - containerPos.x).toInt(),
-                                                (dragState.dragStartPos.y + dragState.dragOffset.y - grab.y - containerPos.y).toInt()
-                                            )
-                                        }
-                                        .width(160.dp),
-                                    shape = RoundedCornerShape(16.dp),
-                                    colors = CardDefaults.cardColors(
-                                        // 必须使用不透明容器色：带 alpha 的卡片在提升阴影下会让文字区域
-                                        // 透出一块直角白色矩形（文字底色无圆角），实色可完全避免该问题。
-                                        containerColor = MaterialTheme.colorScheme.surface
-                                    ),
-                                    elevation = CardDefaults.cardElevation(defaultElevation = 8.dp)
-                                ) {
-                                    Column(modifier = Modifier.padding(16.dp)) {
-                                        Text(
-                                            text = draggedTitle,
-                                            style = MaterialTheme.typography.titleMedium,
-                                            color = MaterialTheme.colorScheme.onSurface,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                        }
-                    }
-                } else {
-                    HomeAggregationPage(
-                        subjects = uiState.subjects,
-                        fragments = uiState.homeFragments,
-                        onTodoClick = onSubjectClick,
-                        onTodoComplete = { subjectId, itemId ->
-                            viewModel.completeTodoFromAggregation(subjectId, itemId)
-                        },
-                        onFragmentClick = {
-                            // 碎片输入只保留在笔记列表页：跳页并展开碎片面板
-                            scope.launch { pagerState.animateScrollToPage(1) }
-                            if (!uiState.homeChatExpanded) {
-                                viewModel.toggleHomeChat()
-                            }
-                        }
-                    )
-                }
-            }
-            // 三页切换胶囊：Lingent | 笔记列表 | 聚合，与 pagerState 双向同步，可点击切换
-            Surface(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 2.dp),
-                shape = RoundedCornerShape(percent = 50),
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
-            ) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    modifier = Modifier.padding(4.dp)
-                ) {
-                    val pages = listOf(
+            // 三页切换胶囊放在 pager 之上、单独占据一条头部区域：
+            // 之前浮在内容上方会压住第一排笔记，现在让页面内容从胶囊下方开始排布。
+            Column(modifier = Modifier.fillMaxSize()) {
+                PageSwitcher(
+                    labels = listOf(
                         stringResource(R.string.page_lingent),
                         stringResource(R.string.page_note_list),
                         stringResource(R.string.page_aggregation)
-                    )
-                    pages.forEachIndexed { index, label ->
-                        val selected = pagerState.currentPage == index
-                        Surface(
-                            shape = RoundedCornerShape(percent = 50),
-                            color = if (selected) MaterialTheme.colorScheme.surface
-                                else Color.Transparent,
-                            onClick = { scope.launch { pagerState.animateScrollToPage(index) } }
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    text = label,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = if (selected) MaterialTheme.colorScheme.primary
-                                        else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(start = 12.dp, top = 4.dp, bottom = 4.dp)
-                                )
-                                if (index == 0 && uiState.unreadProactiveCount > 0) {
-                                    Box(
-                                        modifier = Modifier
-                                            .padding(start = 5.dp, end = 10.dp)
-                                            .size(6.dp)
-                                            .clip(CircleShape)
-                                            .background(MaterialTheme.colorScheme.error)
+                    ),
+                    selectedIndex = pagerState.currentPage,
+                    unreadProactiveCount = uiState.unreadProactiveCount,
+                    onSelect = { index -> scope.launch { pagerState.animateScrollToPage(index) } }
+                )
+                HorizontalPager(
+                    state = pagerState,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .clipToBounds()
+                        .mouseDragPageSwitch(pagerState, rememberCoroutineScope())
+                ) { page ->
+                    if (page == 0) {
+                        LingentPage(
+                            messages = uiState.homeMessages,
+                            streamLine = uiState.homeStreamLine,
+                            isLoading = uiState.homeIsLoading,
+                            conversations = uiState.homeConversations,
+                            currentConversationId = uiState.homeCurrentConversationId,
+                            fragmentCount = uiState.homeFragments.size,
+                            errorMessage = uiState.aiErrorMessage,
+                            supportsVision = ProviderRegistry.supportsVision(uiState.settings.provider, uiState.settings.modelName),
+                            selectedImages = lingentImages,
+                            onImagesChange = { lingentImages = it },
+                            onSend = { text, images, onPersisted ->
+                                viewModel.sendHomeMessage(text, images, onMessagePersisted = onPersisted)
+                            },
+                            onNewConversation = { viewModel.startNewConversation() },
+                            onLoadConversation = { viewModel.loadConversation(it) },
+                            onDeleteConversation = { viewModel.deleteConversation(it) },
+                            onLoadConversations = { viewModel.loadHomeConversations() },
+                            onExportConversation = { uri, onResult ->
+                                viewModel.exportCurrentConversation(uri, onResult)
+                            },
+                            onEditMessage = { id, text -> viewModel.editUserMessage(id, text) },
+                            onDeleteMessage = { viewModel.deleteMessageSubtree(it) },
+                            onRetryMessage = { viewModel.retryAssistantMessage(it) },
+                            onSwitchVersion = { id, delta -> viewModel.switchMessageVersion(id, delta) },
+                            onMarkNotUrgent = { viewModel.markNotUrgent(it) },
+                            impression = impression,
+                            onDismissImpression = { impressionViewModel.dismiss() },
+                            onCorrectImpression = { impressionViewModel.correct(it) }
+                        )
+                    } else if (page == 1) {
+                        if (uiState.subjects.isEmpty() && uiState.folders.isEmpty()) {
+                            EmptySubjectState(onCreate = { showAddDialog = true })
+                        } else {
+                            // 信息岛：网格与拖拽浮层必须放进同一个 Box，
+                            // 否则 Pager 页面只放置首个根节点，浮层/插入标记不会显示。
+                            Box(modifier = Modifier.fillMaxSize()) {
+                            LazyVerticalGrid(
+                                columns = GridCells.Adaptive(160.dp),
+                                state = gridState,
+                                // 底部预留悬浮对话胶囊的高度，使最后一排笔记可滚动到其上方。
+                                contentPadding = PaddingValues(
+                                    start = 16.dp,
+                                    end = 16.dp,
+                                    top = 16.dp,
+                                    bottom = 100.dp
+                                ),
+                                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(16.dp),
+                                modifier = Modifier.fillMaxSize()
+                            ) {
+                                item(key = "__add__") {
+                                    AddSubjectCard(
+                                        onAdd = { title, type, _ ->
+                                            // 信息岛：待办必须先在创建流程中确定重复规则，确定后才真正创建
+                                            if (type == SubjectType.TODO) {
+                                                pendingTodoCreate = title
+                                            } else {
+                                                viewModel.addSubject(title, type)
+                                            }
+                                        },
+                                        onCreateFolder = { name -> viewModel.createFolder(name) }
                                     )
-                                } else {
-                                    Spacer(modifier = Modifier.width(10.dp))
+                                }
+                                items(uiState.homeItems, key = { item ->
+                                    when (item) {
+                                        is HomeItem.FolderItem -> "folder_${item.folder.id}"
+                                        is HomeItem.NoteItem -> "note_${item.subject.id}"
+                                    }
+                                }) { homeItem ->
+                                    when (homeItem) {
+                                        is HomeItem.FolderItem -> {
+                                            val isDropTarget = dragState.dropTargetFolderId == homeItem.folder.id
+                                            val isDragging = dragState.draggedItem is HomeItem.FolderItem &&
+                                                (dragState.draggedItem as HomeItem.FolderItem).folder.id == homeItem.folder.id
+                                            FolderCard(
+                                                folder = homeItem.folder,
+                                                noteCount = homeItem.noteCount,
+                                                subfolderCount = homeItem.subfolderCount,
+                                                onClick = { onFolderClick(homeItem.folder.id) },
+                                                onLongClick = { },
+                                                onRename = {
+                                                    renameFolderId = homeItem.folder.id
+                                                    renameFolderDefault = homeItem.folder.name
+                                                },
+                                                onDelete = { deleteFolderId = homeItem.folder.id },
+                                                onDissolve = { dissolveFolderId = homeItem.folder.id },
+                                                isDropTarget = isDropTarget,
+                                                onDragStart = { offset, grab ->
+                                                    dragState.startDrag(homeItem, offset, grab)
+                                                },
+                                                onDrag = { dragAmount ->
+                                                    dragState.updateDrag(dragAmount)
+                                                    val containerPos = containerCoords?.positionInRoot() ?: Offset.Zero
+                                                    val globalPos = dragState.dragStartPos + dragState.dragOffset - containerPos
+                                                    handleGridDragHitTest(
+                                                        position = globalPos,
+                                                        gridState = gridState,
+                                                        itemCount = uiState.homeItems.size,
+                                                        dragState = dragState,
+                                                        canDropInto = { folderId ->
+                                                            when (val dragged = dragState.draggedItem) {
+                                                                is HomeItem.FolderItem -> uiState.canMoveFolderInto(
+                                                                    dragged.folder.id,
+                                                                    folderId
+                                                                )
+                                                                else -> true
+                                                            }
+                                                        },
+                                                        gapPx = dragGapPx
+                                                    )
+                                                },
+                                                onDragEnd = {
+                                                    val draggedItem = dragState.draggedItem
+                                                    val result = dragState.endDrag()
+                                                    applyDragResult(
+                                                        result = result,
+                                                        draggedItem = draggedItem,
+                                                        items = uiState.homeItems,
+                                                        onMoveToFolder = { item, folderId ->
+                                                            when (item) {
+                                                                is HomeItem.NoteItem -> viewModel.moveSubjectToFolder(item.subject.id, folderId)
+                                                                is HomeItem.FolderItem -> viewModel.moveFolderToFolder(item.folder.id, folderId)
+                                                            }
+                                                        },
+                                                        onReorder = { viewModel.reorderHomeItems(it) }
+                                                    )
+                                                },
+                                                onDragCancel = { dragState.cancelDrag() },
+                                                isDragging = isDragging,
+                                                isReorderTarget = dragState.reorderHoverId == homeItem.folder.id
+                                            )
+                                        }
+                                        is HomeItem.NoteItem -> {
+                                            val subject = homeItem.subject
+                                            val isDragging = dragState.draggedItem is HomeItem.NoteItem &&
+                                                (dragState.draggedItem as HomeItem.NoteItem).subject.id == subject.id
+                                            SubjectCard(
+                                                subject = subject,
+                                                onClick = { onSubjectClick(subject.id) },
+                                                onDelete = { viewModel.deleteSubject(subject.id) },
+                                                onRename = {
+                                                    renameSubjectId = subject.id
+                                                    renameDefault = subject.title
+                                                },
+                                                onExport = {
+                                                    exportSubject = subject
+                                                    exportLauncher.launch(viewModel.buildExportFileName(subject.title))
+                                                },
+                                                onCopyExport = {
+                                                    scope.launch {
+                                                        try {
+                                                            val encoded = viewModel.exportSubjectToText(subject)
+                                                            if (encoded.length > CLIPBOARD_SIZE_LIMIT) {
+                                                                showClipboardTooLargeDialog = true
+                                                            } else {
+                                                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                                                clipboard.setPrimaryClip(android.content.ClipData.newPlainText(subject.title, encoded))
+                                                                Toast.makeText(context, context.getString(R.string.copy_success), Toast.LENGTH_SHORT).show()
+                                                            }
+                                                        } catch (e: Exception) {
+                                                            e.printStackTrace()
+                                                            Toast.makeText(context, context.getString(R.string.copy_failed), Toast.LENGTH_SHORT).show()
+                                                        }
+                                                    }
+                                                },
+                                                onMoveToTop = { viewModel.moveSubjectToTop(subject.id) },
+                                                onMoveUp = { viewModel.moveSubjectUp(subject.id) },
+                                                onMoveDown = { viewModel.moveSubjectDown(subject.id) },
+                                                canMoveUp = true,
+                                                canMoveDown = true,
+                                                onDragStart = { offset, grab ->
+                                                    dragState.startDrag(homeItem, offset, grab)
+                                                },
+                                                onDrag = { dragAmount ->
+                                                    dragState.updateDrag(dragAmount)
+                                                    val containerPos = containerCoords?.positionInRoot() ?: Offset.Zero
+                                                    val globalPos = dragState.dragStartPos + dragState.dragOffset - containerPos
+                                                    handleGridDragHitTest(
+                                                        position = globalPos,
+                                                        gridState = gridState,
+                                                        itemCount = uiState.homeItems.size,
+                                                        dragState = dragState,
+                                                        canDropInto = { folderId ->
+                                                            when (val dragged = dragState.draggedItem) {
+                                                                is HomeItem.FolderItem -> uiState.canMoveFolderInto(
+                                                                    dragged.folder.id,
+                                                                    folderId
+                                                                )
+                                                                else -> true
+                                                            }
+                                                        },
+                                                        gapPx = dragGapPx
+                                                    )
+                                                },
+                                                onDragEnd = {
+                                                    val draggedItem = dragState.draggedItem
+                                                    val result = dragState.endDrag()
+                                                    applyDragResult(
+                                                        result = result,
+                                                        draggedItem = draggedItem,
+                                                        items = uiState.homeItems,
+                                                        onMoveToFolder = { item, folderId ->
+                                                            when (item) {
+                                                                is HomeItem.NoteItem -> viewModel.moveSubjectToFolder(item.subject.id, folderId)
+                                                                is HomeItem.FolderItem -> viewModel.moveFolderToFolder(item.folder.id, folderId)
+                                                            }
+                                                        },
+                                                        onReorder = { viewModel.reorderHomeItems(it) }
+                                                    )
+                                                },
+                                                onDragCancel = { dragState.cancelDrag() },
+                                                isDragging = isDragging,
+                                                isReorderTarget = dragState.reorderHoverId == subject.id
+                                            )
+                                        }
+                                    }
                                 }
                             }
+                            // Drag overlay — floating card following finger + capture touches
+                            if (dragState.isDragging && dragState.draggedItem != null) {
+                                val draggedTitle = when (val item = dragState.draggedItem) {
+                                    is HomeItem.NoteItem -> item.subject.title
+                                    is HomeItem.FolderItem -> item.folder.name
+                                    null -> ""
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .pointerInput(Unit) {
+                                            detectDragGesturesAfterLongPress(
+                                                onDragStart = { },
+                                                onDrag = { change, _ -> change.consume() },
+                                                onDragEnd = { },
+                                                onDragCancel = { }
+                                            )
+                                        }
+                                ) {
+                                    // 信息岛：插入位置标记——首尾位置同样有标记，横竖屏都可见
+                                    dragState.insertionRect?.let { rect ->
+                                        Box(
+                                            modifier = Modifier
+                                                .offset {
+                                                    IntOffset(rect.left.toInt(), rect.top.toInt())
+                                                }
+                                                .size(
+                                                    width = with(LocalDensity.current) { rect.width.toDp() },
+                                                    height = with(LocalDensity.current) { rect.height.toDp() }
+                                                )
+                                                .clip(RoundedCornerShape(50))
+                                                .background(MaterialTheme.colorScheme.primary)
+                                        )
+                                    }
+                                    Card(
+                                        modifier = Modifier
+                                            .offset {
+                                                val containerPos = containerCoords?.positionInRoot() ?: Offset.Zero
+                                                val grab = dragState.dragGrabOffset
+                                                IntOffset(
+                                                    (dragState.dragStartPos.x + dragState.dragOffset.x - grab.x - containerPos.x).toInt(),
+                                                    (dragState.dragStartPos.y + dragState.dragOffset.y - grab.y - containerPos.y).toInt()
+                                                )
+                                            }
+                                            .width(160.dp),
+                                        shape = RoundedCornerShape(16.dp),
+                                        colors = CardDefaults.cardColors(
+                                            // 必须使用不透明容器色：带 alpha 的卡片在提升阴影下会让文字区域
+                                            // 透出一块直角白色矩形（文字底色无圆角），实色可完全避免该问题。
+                                            containerColor = MaterialTheme.colorScheme.surface
+                                        ),
+                                        elevation = CardDefaults.cardElevation(defaultElevation = 8.dp)
+                                    ) {
+                                        Column(modifier = Modifier.padding(16.dp)) {
+                                            Text(
+                                                text = draggedTitle,
+                                                style = MaterialTheme.typography.titleMedium,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            }
                         }
+                    } else {
+                        HomeAggregationPage(
+                            subjects = uiState.subjects,
+                            fragments = uiState.homeFragments,
+                            onTodoClick = onSubjectClick,
+                            onTodoComplete = { subjectId, itemId ->
+                                viewModel.completeTodoFromAggregation(subjectId, itemId)
+                            },
+                            onFragmentClick = {
+                                // 碎片输入只保留在笔记列表页：跳页并展开碎片面板
+                                scope.launch { pagerState.animateScrollToPage(1) }
+                                if (!uiState.homeChatExpanded) {
+                                    viewModel.toggleHomeChat()
+                                }
+                            }
+                        )
                     }
                 }
             }
@@ -957,6 +940,76 @@ fun SubjectGalleryScreen(
             onDismiss = { viewModel.toggleHomeChat() }
         )
     }
+    }
+}
+
+/**
+ * 三页切换胶囊：Lingent | 笔记列表 | 聚合。
+ *
+ * 与 pagerState 双向同步，可点击切换；放在 pager 上方的独立头部区域，
+ * 不再浮在内容之上，避免遮挡第一排笔记。
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PageSwitcher(
+    labels: List<String>,
+    selectedIndex: Int,
+    unreadProactiveCount: Int,
+    onSelect: (Int) -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 2.dp, bottom = 6.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            shape = RoundedCornerShape(percent = 50),
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+        ) {
+            // 信息岛：胶囊高度只贴合高亮区域。Surface(onClick) 默认套用 Material
+            // 最小点按尺寸（48dp），会把每颗胶囊强行撑高，容器上下多出一截空白，
+            // 这里关闭该约束，容器内边距也一并收到 3dp。
+            CompositionLocalProvider(
+                LocalMinimumInteractiveComponentSize provides Dp.Unspecified
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.padding(3.dp)
+                ) {
+                    labels.forEachIndexed { index, label ->
+                        val selected = selectedIndex == index
+                        Surface(
+                            shape = RoundedCornerShape(percent = 50),
+                            color = if (selected) MaterialTheme.colorScheme.surface
+                                else Color.Transparent,
+                            onClick = { onSelect(index) }
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (selected) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(start = 12.dp, top = 5.dp, bottom = 5.dp)
+                                )
+                                if (index == 0 && unreadProactiveCount > 0) {
+                                    Box(
+                                        modifier = Modifier
+                                            .padding(start = 5.dp, end = 10.dp)
+                                            .size(6.dp)
+                                            .clip(CircleShape)
+                                            .background(MaterialTheme.colorScheme.error)
+                                    )
+                                } else {
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1359,49 +1412,4 @@ private fun AddSubjectDialog(
         }
     )
 }
-
-/**
- * 信息岛：首页鼠标左右拖动切换分页。
- * 触摸拖动由 Pager 自身处理；这里只接管鼠标指针——模拟器/鼠标场景下 Pager 默认不响应按住拖动。
- * 若子级（Pager 或卡片长按拖拽）已消费事件则自动让位，避免双重滚动。
- */
-private fun Modifier.mouseDragPageSwitch(
-    pagerState: PagerState,
-    scope: CoroutineScope
-): Modifier = pointerInput(pagerState) {
-    awaitEachGesture {
-        val down = awaitFirstDown(requireUnconsumed = false)
-        if (down.type != PointerType.Mouse) return@awaitEachGesture
-        val touchSlop = viewConfiguration.touchSlop
-        var totalX = 0f
-        var dragging = false
-        var aborted = false
-        while (true) {
-            val event = awaitPointerEvent()
-            val change = event.changes.firstOrNull { it.id == down.id } ?: break
-            if (change.isConsumed) {
-                aborted = true
-                break
-            }
-            if (!change.pressed) break
-            totalX += change.positionChange().x
-            if (!dragging && abs(totalX) > touchSlop) {
-                // 按住不动超过长按阈值后应让位给卡片拖拽排序
-                if (change.uptimeMillis - down.uptimeMillis > viewConfiguration.longPressTimeoutMillis) {
-                    aborted = true
-                    break
-                }
-                dragging = true
-            }
-            if (dragging) change.consume()
-        }
-        if (dragging && !aborted && abs(totalX) >= 48.dp.toPx()) {
-            val target = pagerState.currentPage + if (totalX < 0) 1 else -1
-            if (target in 0 until pagerState.pageCount) {
-                scope.launch { pagerState.animateScrollToPage(target) }
-            }
-        }
-    }
-}
-
 

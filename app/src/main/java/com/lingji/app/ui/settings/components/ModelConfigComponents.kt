@@ -18,6 +18,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -234,8 +235,52 @@ fun ModelConfigRow(
     }
 }
 
-/** 模型配置中的 API Key 输入框，带明文/掩码切换。 */
+/**
+ * 模型配置行的余额查询：仅供应商提供余额接口时展示。
+ *
+ * 点击查询后把「总余额（构成）」显示在这一行，失败时用错误色展示原因；
+ * 查询不经过 AI 运行岛，避免一次简单 HTTP 请求点亮全屏状态。
+ */
 @Composable
+fun ModelBalanceRow(
+    loading: Boolean,
+    text: String?,
+    isError: Boolean,
+    onQuery: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = text ?: stringResource(R.string.model_balance_hint),
+            style = MaterialTheme.typography.bodySmall,
+            color = when {
+                text == null -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                isError -> MaterialTheme.colorScheme.error
+                else -> MaterialTheme.colorScheme.primary
+            },
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        TextButton(onClick = onQuery, enabled = !loading) {
+            Text(
+                text = when {
+                    loading -> stringResource(R.string.model_balance_querying)
+                    text == null -> stringResource(R.string.model_balance_query)
+                    else -> stringResource(R.string.model_balance_refresh)
+                },
+                style = MaterialTheme.typography.bodySmall
+            )
+        }
+    }
+}
+
+/** 模型配置中的 API Key 输入框，带明文/掩码切换。 */@Composable
 fun ModelApiKeyField(
     value: String,
     onValueChange: (String) -> Unit,

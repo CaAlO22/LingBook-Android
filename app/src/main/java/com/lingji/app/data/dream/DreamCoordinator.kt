@@ -10,6 +10,7 @@ import com.lingji.app.data.db.dao.DreamContentDao
 import com.lingji.app.data.db.dao.DreamStateDao
 import com.lingji.app.data.db.dao.HabitDao
 import com.lingji.app.data.db.dao.HomeChatDao
+import com.lingji.app.data.db.dao.MemoryInsertResult
 import com.lingji.app.data.db.dao.SayCandidateDao
 import com.lingji.app.data.db.entities.AgentMemoryEntity
 import com.lingji.app.data.db.entities.AgentNoticeEntity
@@ -31,6 +32,8 @@ import com.lingji.app.domain.dream.HabitApplyResult
 import com.lingji.app.domain.dream.HabitPolicy
 import com.lingji.app.domain.dream.HabitProposalError
 import com.lingji.app.domain.dream.HabitProposalException
+import com.lingji.app.domain.memory.MemoryPolicy
+import com.lingji.app.domain.model.toAISettings
 import kotlinx.coroutines.sync.withLock
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
@@ -66,7 +69,11 @@ class DreamCoordinator @Inject constructor(
     suspend fun run(reason: String): DreamRunResult = executionGate.mutex.withLock {
         val settings = settingsRepository.getSettingsOnce()
         if (!settings.dreamEnabled) return DreamRunResult.Skipped("dream 已关闭")
-        if (settings.apiKey.isBlank() || settings.baseUrl.isBlank() || settings.modelName.isBlank()) {
+        // 信息岛：后台整理优先用辅助模型，降低主模型成本；辅助模型不可用时回退主模型
+        val dreamSettings = settings.assistantModel?.toAISettings(settings.agentTemperature)
+            ?.takeIf { it.apiKey.isNotBlank() && it.baseUrl.isNotBlank() && it.modelName.isNotBlank() }
+            ?: settings
+        if (dreamSettings.apiKey.isBlank() || dreamSettings.baseUrl.isBlank() || dreamSettings.modelName.isBlank()) {
             return DreamRunResult.Skipped("AI 未配置")
         }
 
@@ -121,8 +128,8 @@ class DreamCoordinator @Inject constructor(
             daily = dailyRun,
             context = context
         )
-        val raw = llmService.generate(prompt, settings, systemPrompt = DreamPrompt.system)
-        val output = parseWithOneRepair(raw, prompt, settings, dailyRun, today)
+        val raw = llmService.generate(prompt, dreamSettings, systemPrompt = DreamPrompt.system)
+        val output = parseWithOneRepair(raw, prompt, dreamSettings, dailyRun, today)
         val deliverySettings = settingsRepository.getSettingsOnce()
         if (!deliverySettings.dreamEnabled) return DreamRunResult.Skipped("dream 已关闭")
 
@@ -133,15 +140,16 @@ class DreamCoordinator @Inject constructor(
             val repair = "上一次输出被应用的身份/证据闸门拒绝。请只重新输出完整 JSON 对象，不要解释。\n" +
                 "结构化错误：${gson.toJson(identity.errors)}\n" +
                 "如果错误包含 candidates，必须复用候选 key 改为 touch 或 revise；不要再次 create。\n\n$prompt"
-            val repairedRaw = llmService.generate(repair, settings, systemPrompt = DreamPrompt.system)
-            val repaired = parseWithOneRepair(repairedRaw, repair, settings, dailyRun, today)
+            val repairedRaw = llmService.generate(repair, dreamSettings, systemPrompt = DreamPrompt.system)
+            val repaired = parseWithOneRepair(repairedRaw, repair, dreamSettings, dailyRun, today)
             persist(repaired, dailyRun, today, quota, nextWatermark, snapshotAt, deliverySettings)
         }
         writeResult.notices.forEach { delivery.scheduleNotice(it) }
         delivery.scheduleNextChat(snapshotAt)
         DreamRunResult.Completed(
             memories = writeResult.memoryCount,
-            passiveMessages = writeResult.passiveCount,
+            memoryMaintained = writeResult.memoryMaintained,
+            confirmations = writeResult.confirmCount,
             chatCandidates = writeResult.candidateCount,
             urgent = writeResult.urgentCount,
             habits = writeResult.habitCount,
@@ -160,7 +168,8 @@ class DreamCoordinator @Inject constructor(
     ): DreamWriteResult {
         val notices = mutableListOf<AgentNoticeEntity>()
         var memoryCount = 0
-        var passiveCount = 0
+        var memoryMaintained = 0
+        var confirmCount = 0
         var candidateCount = 0
         var urgentCount = 0
         var habitCount = 0
@@ -173,6 +182,24 @@ class DreamCoordinator @Inject constructor(
                 if (result.errors.isNotEmpty()) throw HabitProposalException(result.errors)
                 habitCount = result.applied
             }
+            // 夜间维护先整理存量，再写入本次新记忆；profile 始终不参与自动删改。
+            if (dailyRun) {
+                val updatedIds = mutableSetOf<String>()
+                output.memoryMaintenance.updates.forEach { update ->
+                    val target = memoryDao.getByIdOnce(update.id) ?: return@forEach
+                    if (target.category == MemoryPolicy.PROFILE) return@forEach
+                    memoryDao.update(update.id, update.content, update.category, snapshotAt)
+                    updatedIds += update.id
+                    memoryMaintained++
+                }
+                output.memoryMaintenance.deletes.forEach { delete ->
+                    if (delete.id in updatedIds) return@forEach
+                    val target = memoryDao.getByIdOnce(delete.id) ?: return@forEach
+                    if (target.category == MemoryPolicy.PROFILE) return@forEach
+                    memoryDao.deleteById(delete.id)
+                    memoryMaintained++
+                }
+            }
             output.memories.forEach { memory ->
                 val entity = AgentMemoryEntity(
                     id = UUID.randomUUID().toString(),
@@ -181,16 +208,19 @@ class DreamCoordinator @Inject constructor(
                     createdAt = snapshotAt,
                     updatedAt = snapshotAt
                 )
-                if (memoryDao.insertIfAllowed(entity, PROFILE_LIMIT) == 1) memoryCount++
+                if (memoryDao.insertWithPolicy(entity, MemoryPolicy.LIMITS) is MemoryInsertResult.Inserted) {
+                    memoryCount++
+                }
+            }
+            // 维护可能把 event 改成 fact，跨类别移动后再按各自上限收口。
+            if (dailyRun) {
+                MemoryPolicy.MAINTAINABLE.forEach { category ->
+                    MemoryPolicy.LIMITS[category]?.let { memoryDao.trimToLimit(category, it) }
+                }
             }
             output.confirmations.forEach { question ->
                 val key = "confirm:$today:${hash(question)}"
-                if (appendMessage("system", question, "NOTICE", "SYSTEM", key, snapshotAt)) passiveCount++
-            }
-            output.passive?.let { idea ->
-                if (appendMessage("assistant", idea.content, "PASSIVE", "SYSTEM", idea.eventKey, snapshotAt)) {
-                    passiveCount++
-                }
+                if (appendMessage("system", question, "NOTICE", "SYSTEM", key, snapshotAt)) confirmCount++
             }
             if (deliverySettings.chatSayEnabled && quota > 0) {
                 output.chatCandidates.forEach { idea ->
@@ -230,7 +260,7 @@ class DreamCoordinator @Inject constructor(
             if (dailyRun) stateDao.completeDaily(nextWatermark, snapshotAt, nextWatermark)
             else stateDao.complete(nextWatermark, snapshotAt)
         }
-        return DreamWriteResult(memoryCount, passiveCount, candidateCount, urgentCount, habitCount, notices)
+        return DreamWriteResult(memoryCount, memoryMaintained, confirmCount, candidateCount, urgentCount, habitCount, notices)
     }
 
     private suspend fun parseWithOneRepair(
@@ -284,6 +314,12 @@ class DreamCoordinator @Inject constructor(
         val habits = habitDao.getActiveTop(HabitPolicy.ACTIVE_TOP_K)
         append(habits.joinToString("\n") { habit ->
             "- [${habit.key}] score=${"%.2f".format(habit.score)}；support_days=${habit.supportDays}；last_seen=${habit.lastSeen}；${habit.statement}；触发=${habit.triggerJson}"
+        }.ifBlank { "（暂无）" })
+
+        append("\n\n【现有记忆（非 profile，可维护）】\n")
+        val memories = memoryDao.getAllOnce().filter { it.category in MemoryPolicy.MAINTAINABLE }
+        append(memories.joinToString("\n") { memory ->
+            "- [${memory.id}] (${memory.category} ${dateFormat.format(Date(memory.createdAt))}) ${memory.content}"
         }.ifBlank { "（暂无）" })
     }
 
@@ -347,10 +383,10 @@ class DreamCoordinator @Inject constructor(
         level: String,
         eventKey: String,
         now: Long
-    ): Boolean = homeChatDao.appendProactiveMessageIfAbsent(
+    ): Boolean = homeChatDao.appendProactiveMessage(
         message = HomeMessageEntity(
             id = UUID.randomUUID().toString(),
-            conversation_id = INBOX_CONVERSATION_ID,
+            conversation_id = HomeChatDao.proactiveConversationId(now),
             role = role,
             content = content,
             tool_calls_json = null,
@@ -361,7 +397,7 @@ class DreamCoordinator @Inject constructor(
             event_key = eventKey,
             read_at = 0
         ),
-        inboxTitle = "助理动态"
+        title = HomeChatDao.proactiveConversationTitle(now)
     )
 
     private fun DreamSayIdea.toCandidate(now: Long, status: String, noticeId: String?) = SayCandidateEntity(
@@ -386,7 +422,8 @@ class DreamCoordinator @Inject constructor(
 
     private data class DreamWriteResult(
         val memoryCount: Int,
-        val passiveCount: Int,
+        val memoryMaintained: Int,
+        val confirmCount: Int,
         val candidateCount: Int,
         val urgentCount: Int,
         val habitCount: Int,
@@ -399,8 +436,6 @@ class DreamCoordinator @Inject constructor(
         const val REASON_IMPORTANCE = "importance"
         const val REASON_CATCHUP = "catchup"
         const val REASON_DEEP_SLEEP = "deep_sleep"
-        const val INBOX_CONVERSATION_ID = "agent-notice-inbox"
-        private const val PROFILE_LIMIT = 20
         private const val CANDIDATE_TTL_MS = 24L * 60 * 60 * 1000
     }
 }
@@ -409,12 +444,13 @@ sealed interface DreamRunResult {
     data class Skipped(val reason: String) : DreamRunResult
     data class Completed(
         val memories: Int,
-        val passiveMessages: Int,
+        val confirmations: Int,
         val chatCandidates: Int,
         val urgent: Int,
         @Deprecated("episode 层已废除，保留字段兼容旧调用方")
         val episodes: Int = 0,
         val habits: Int = 0,
-        val hasBacklog: Boolean = false
+        val hasBacklog: Boolean = false,
+        val memoryMaintained: Int = 0
     ) : DreamRunResult
 }

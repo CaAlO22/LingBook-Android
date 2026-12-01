@@ -17,6 +17,7 @@ import com.lingji.app.data.db.entities.SayCandidateEntity
 import com.lingji.app.data.reminder.NoticeScheduler
 import com.lingji.app.data.repository.SettingsRepository
 import com.lingji.app.domain.dream.DndPolicy
+import com.lingji.app.domain.memory.MemoryPolicy
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -88,9 +89,9 @@ class SayDeliveryCoordinator @Inject constructor(
         val text = "用户认为这条主动消息不够紧急，今后类似内容应降低级别或不说：${content.take(300)}"
         if (memoryDao.getAllOnce().none { it.content == text }) {
             val now = System.currentTimeMillis()
-            memoryDao.insertIfAllowed(
+            memoryDao.insertWithPolicy(
                 AgentMemoryEntity(UUID.randomUUID().toString(), text, "preference", now, now),
-                PROFILE_LIMIT
+                MemoryPolicy.LIMITS
             )
         }
         candidateDao.getByEventKey(eventKey)?.let { candidateDao.voidCandidate(it.id, System.currentTimeMillis()) }
@@ -125,9 +126,9 @@ class SayDeliveryCoordinator @Inject constructor(
             noticeDao.updateStatus(notice.id, "done", "免打扰中，等待关闭", now)
             return
         }
-        val delivered = deliverChat(candidate, now)
-        if (delivered) scheduler.notifyProactive(urgent = false, text = candidate.content)
-        noticeDao.updateStatus(notice.id, "done", if (delivered) null else "消息已存在", now)
+        val conversationId = deliverChat(candidate, now)
+        if (conversationId != null) scheduler.notifyProactive(urgent = false, text = candidate.content, conversationId = conversationId)
+        noticeDao.updateStatus(notice.id, "done", if (conversationId != null) null else "消息已存在", now)
         scheduleNextChatLocked(now)
     }
 
@@ -183,11 +184,11 @@ class SayDeliveryCoordinator @Inject constructor(
             voidAndCancel(candidate, now)
         } else {
             // 额度已在 BLOCKED 时预留；这里只负责最终投递。
-            val inserted = appendProactive(candidate, "CHAT", "CHAT", now)
+            val conversationId = appendProactive(candidate, "CHAT", "CHAT", now)
             candidateDao.updateState(
                 candidate.id, "SENT", notice.id, now, candidate.blockedDay, now
             )
-            if (inserted) scheduler.notifyProactive(urgent = false, text = candidate.content)
+            if (conversationId != null) scheduler.notifyProactive(urgent = false, text = candidate.content, conversationId = conversationId)
         }
         noticeDao.updateStatus(notice.id, "done", null, now)
         scheduleNextChatLocked(now)
@@ -218,33 +219,34 @@ class SayDeliveryCoordinator @Inject constructor(
             noticeDao.updateStatus(notice.id, "done", "紧急消息已关闭或过期", now)
             return
         }
-        val inserted = appendProactive(candidate, "URGENT", "URGENT", now)
+        val conversationId = appendProactive(candidate, "URGENT", "URGENT", now)
         candidateDao.updateState(candidate.id, "SENT", notice.id, now, null, now)
         noticeDao.updateStatus(notice.id, "done", null, now)
         // 紧急不受免打扰与闲聊额度限制，但仍受系统通知权限约束。
-        if (inserted) scheduler.notifyProactive(urgent = true, text = candidate.content)
+        if (conversationId != null) scheduler.notifyProactive(urgent = true, text = candidate.content, conversationId = conversationId)
     }
 
-    private suspend fun deliverChat(candidate: SayCandidateEntity, now: Long): Boolean = database.withTransaction {
+    private suspend fun deliverChat(candidate: SayCandidateEntity, now: Long): String? = database.withTransaction {
         val existing = homeChatDao.getMessageByEventKey(candidate.eventKey)
         if (existing != null) {
             candidateDao.updateState(candidate.id, "SENT", CHAT_NOTICE_ID, now, null, now)
-            return@withTransaction false
+            return@withTransaction null
         }
         if (stateDao.consumeChatQuota(dateFormat.format(Date(now))) != 1) {
             candidateDao.voidCandidate(candidate.id, now)
-            return@withTransaction false
+            return@withTransaction null
         }
-        appendProactive(candidate, "CHAT", "CHAT", now)
+        val conversationId = appendProactive(candidate, "CHAT", "CHAT", now)
         candidateDao.updateState(candidate.id, "SENT", CHAT_NOTICE_ID, now, null, now)
-        true
+        conversationId
     }
 
-    private suspend fun appendProactive(candidate: SayCandidateEntity, type: String, level: String, now: Long): Boolean =
-        homeChatDao.appendProactiveMessageIfAbsent(
-            HomeMessageEntity(
+    private suspend fun appendProactive(candidate: SayCandidateEntity, type: String, level: String, now: Long): String? {
+        val conversationId = HomeChatDao.proactiveConversationId(now)
+        val inserted = homeChatDao.appendProactiveMessage(
+            message = HomeMessageEntity(
                 id = "proactive:${candidate.eventKey}",
-                conversation_id = INBOX_CONVERSATION_ID,
+                conversation_id = conversationId,
                 role = "assistant",
                 content = candidate.content,
                 tool_calls_json = null,
@@ -255,8 +257,10 @@ class SayDeliveryCoordinator @Inject constructor(
                 event_key = candidate.eventKey,
                 read_at = 0
             ),
-            inboxTitle = "助理动态"
+            title = HomeChatDao.proactiveConversationTitle(now)
         )
+        return if (inserted) conversationId else null
+    }
 
     private suspend fun resumeBlocked(now: Long) {
         val settings = settingsRepository.getSettingsOnce()
@@ -356,7 +360,7 @@ class SayDeliveryCoordinator @Inject constructor(
         val calendar = Calendar.getInstance().apply { timeInMillis = now }
         val minutes = calendar.get(Calendar.HOUR_OF_DAY) * 60 + calendar.get(Calendar.MINUTE)
         val appDnd = DndPolicy.isAppDndActive(
-            minutes, settings.dndStartMinutes, settings.dndEndMinutes, settings.dndEnabled
+            minutes, settings.dndStartMinutes, settings.dndEndMinutes, settings.dndEnabled, settings.dndMode
         )
         if (appDnd) return true
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -372,8 +376,6 @@ class SayDeliveryCoordinator @Inject constructor(
         const val URGENT_PREFIX = "urgent:"
         private const val RETRY_PREFIX = "say:retry:"
         private const val MIDNIGHT_PREFIX = "say:midnight:"
-        private const val INBOX_CONVERSATION_ID = "agent-notice-inbox"
-        private const val PROFILE_LIMIT = 20
         private val ACTIVE_STATUSES = setOf("POOL", "SCHEDULED", "BLOCKED", "RETRY_WAIT")
         private val UNRESERVED_STATUSES = setOf("POOL", "SCHEDULED")
     }

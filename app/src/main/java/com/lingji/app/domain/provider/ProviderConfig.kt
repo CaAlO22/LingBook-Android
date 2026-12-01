@@ -1,6 +1,7 @@
 package com.lingji.app.domain.provider
 
 import androidx.annotation.StringRes
+import com.google.gson.JsonObject
 import com.lingji.app.domain.model.ThinkingLevel
 
 interface ProviderConfig {
@@ -45,7 +46,50 @@ interface ProviderConfig {
      * 其余供应商默认不回传，避免把未知字段发给不认识该字段的接口。
      */
     val requiresReasoningHistory: Boolean get() = false
+
+    /**
+     * 余额查询接口路径（相对 Base URL，例如 "/user/balance"）。
+     *
+     * 为 null 表示该供应商没有公开的余额查询接口，设置页不展示查询入口。
+     */
+    val balancePath: String? get() = null
+
+    /**
+     * 把余额接口返回的 JSON 格式化为设置页可读文案。
+     *
+     * 默认按 DeepSeek 风格解析 `balance_infos[]`（currency / total_balance /
+     * granted_balance / topped_up_balance）；字段结构不同的供应商在自己的 Config 里覆盖。
+     */
+    fun formatBalance(json: JsonObject): String {
+        val infos = runCatching { json.getAsJsonArray("balance_infos") }.getOrNull()
+            ?: return "余额信息为空"
+        val text = infos.mapNotNull { element ->
+            val obj = element.takeIf { it.isJsonObject }?.asJsonObject ?: return@mapNotNull null
+            val symbol = balanceCurrencySymbol(obj.stringOrNull("currency"))
+            val total = obj.stringOrNull("total_balance") ?: "-"
+            val parts = listOfNotNull(
+                obj.stringOrNull("topped_up_balance")?.let { "充值 $symbol$it" },
+                obj.stringOrNull("granted_balance")?.let { "赠金 $symbol$it" }
+            )
+            buildString {
+                append(symbol).append(total)
+                if (parts.isNotEmpty()) append("（").append(parts.joinToString(" + ")).append("）")
+            }
+        }.joinToString("；")
+        if (text.isBlank()) return "余额信息为空"
+        return if (json.booleanOrNull("is_available") == false) "账户余额不可用 · $text" else text
+    }
 }
+
+/** 余额币种符号；未知币种按人民币展示。 */
+internal fun balanceCurrencySymbol(currency: String?): String =
+    if (currency.equals("USD", ignoreCase = true)) "$" else "¥"
+
+internal fun JsonObject.stringOrNull(key: String): String? =
+    runCatching { get(key)?.takeIf { !it.isJsonNull }?.asString }.getOrNull()
+
+internal fun JsonObject.booleanOrNull(key: String): Boolean? =
+    runCatching { get(key)?.takeIf { !it.isJsonNull }?.asBoolean }.getOrNull()
 
 /** 解析某个模型实际可选的思考档位。 */
 fun ProviderConfig.thinkingLevelsFor(modelId: String): List<ThinkingLevel> =

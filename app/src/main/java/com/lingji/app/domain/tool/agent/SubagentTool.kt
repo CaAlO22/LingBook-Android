@@ -25,7 +25,7 @@ import kotlinx.coroutines.CancellationException
 object SubagentTool {
     const val NAME = "subagent"
 
-    private const val MAX_ITERATIONS = 8
+    private const val MAX_ITERATIONS = 16
 
     /** OpenAI function-calling 格式的工具声明。 */
     val schema: JsonObject = buildJsonObject {

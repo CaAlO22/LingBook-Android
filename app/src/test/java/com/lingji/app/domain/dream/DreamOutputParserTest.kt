@@ -32,6 +32,44 @@ class DreamOutputParserTest {
     }
 
     @Test
+    fun parse_dropsEventAndFactMemories() {
+        val output = DreamOutputParser.parse(
+            """
+            {
+              "memories": [
+                {"content": "用户养了一只猫", "category": "fact"},
+                {"content": "用户昨天面试通过", "category": "event"},
+                {"content": "喜欢清淡口味", "category": "preference"},
+                {"content": "用户叫小林", "category": "profile"},
+                {"content": "缺少类别的信息"}
+              ]
+            }
+            """.trimIndent()
+        )
+        assertEquals(listOf("preference", "profile"), output.memories.map { it.category })
+    }
+
+    @Test
+    fun parse_maintenanceOnlyRewritesToPreference() {
+        val output = DreamOutputParser.parse(
+            """
+            {
+              "memory_maintenance": {
+                "delete": [{"id": "m1"}],
+                "update": [
+                  {"id": "m2", "content": "用户偏好在家办公", "category": "preference"},
+                  {"id": "m3", "content": "用户昨天出差", "category": "event"}
+                ]
+              }
+            }
+            """.trimIndent()
+        )
+        assertEquals(listOf("m1"), output.memoryMaintenance.deletes.map { it.id })
+        assertEquals(listOf("m2"), output.memoryMaintenance.updates.map { it.id })
+        assertEquals("preference", output.memoryMaintenance.updates.single().category)
+    }
+
+    @Test
     fun parse_rejectsInvalidDiaryAndEmptyIdeas() {
         val output = DreamOutputParser.parse(
             """

@@ -37,6 +37,12 @@ object HtmlSnapshotRenderer {
     private val cache = object : LruCache<String, Bitmap>(MAX_CACHE_BYTES) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
+
+    // 快照尺寸单独存一份：Bitmap 被 LRU 淘汰后，气泡仍能按原高度占位，
+    // 避免重新渲染期间高度塌陷引起列表跳变。
+    private val sizeCache = object : LruCache<String, IntArray>(64) {
+        override fun sizeOf(key: String, value: IntArray): Int = 1
+    }
     private val renderMutex = Mutex()
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -53,6 +59,9 @@ object HtmlSnapshotRenderer {
     }
 
     fun cached(key: String): Bitmap? = cache.get(key)
+
+    /** 返回已渲染快照的像素尺寸（宽, 高）；缓存被淘汰后仍可用。 */
+    fun sizeOf(key: String): IntArray? = sizeCache.get(key)
 
     /** 渲染失败返回 null；调用方展示失败卡片并可重试。 */
     suspend fun render(context: Context, html: String, widthPx: Int, backgroundCss: String, foregroundCss: String): Bitmap? {
@@ -154,5 +163,6 @@ object HtmlSnapshotRenderer {
 
     fun put(key: String, bitmap: Bitmap) {
         cache.put(key, bitmap)
+        sizeCache.put(key, intArrayOf(bitmap.width, bitmap.height))
     }
 }

@@ -25,15 +25,18 @@ import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import com.lingji.app.ui.components.DropdownMenu
 import com.lingji.app.ui.components.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -46,7 +49,7 @@ import com.lingji.app.R
 import com.lingji.app.domain.model.NotebookPage
 
 @Composable
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 fun NotebookPageToolbar(
     currentPage: NotebookPage?,
     currentPageIndex: Int,
@@ -71,12 +74,15 @@ fun NotebookPageToolbar(
 ) {
     var showPagePositionMenu by remember { mutableStateOf(false) }
 
+    // 信息岛：紧凑头部——工具栏按钮的最小点按尺寸统一收到 36dp。
+    // Material 默认 48dp 会把这里的两行工具条都撑高，竖屏下能吃掉三四十 dp 的正文空间。
+    CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 36.dp) {
     FlowRow(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 8.dp),
+            .padding(horizontal = 16.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp)
+        verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
         if (pagesSize > 0) {
             // 左侧：保存 + 待索引
@@ -85,7 +91,11 @@ fun NotebookPageToolbar(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 currentPage?.let {
-                    TextButton(onClick = onSave) {
+                    // 信息岛：按钮压到 36dp，避免默认 48dp 点按区把整行撑高
+                    TextButton(
+                        onClick = onSave,
+                        modifier = Modifier.height(36.dp)
+                    ) {
                         Text(stringResource(R.string.save))
                     }
                 }
@@ -299,6 +309,7 @@ fun NotebookPageToolbar(
                 )
             }
         }
+    }
     }
 }
 

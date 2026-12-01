@@ -48,6 +48,11 @@ class HomeAgentService @Inject constructor(
         onComplete: (String) -> Unit = {},
         onError: (String) -> Unit = {},
         onAgentMessages: (List<ChatMessage>) -> Unit = {},
+        /**
+         * 回合中途的助手发言：带工具调用的那一轮里模型说的话。
+         * 这些内容原本只留在流式行里，收尾时被清空，用户就再也看不到了。
+         */
+        onInterimText: (String) -> Unit = {},
         onAssessment: (decision: String, reason: String, extraSteps: Int) -> Unit = { _, _, _ -> }
     ) = withContext(Dispatchers.IO) {
         try {
@@ -139,6 +144,10 @@ class HomeAgentService @Inject constructor(
                     tool_calls = toolCalls
                 ))
 
+                // 这一轮除了调工具还说了话：先把它作为一条可见发言留痕，再继续执行工具。
+                val interim = (message.content as? String)?.trim().orEmpty()
+                if (interim.isNotEmpty()) onInterimText(interim)
+
                 val pendingImages = mutableListOf<com.lingji.app.data.remote.models.ImageContentPart>()
                 for (tc in toolCalls) {
                     val toolName = tc.function.name
@@ -211,8 +220,9 @@ class HomeAgentService @Inject constructor(
     }
 
     companion object {
-        private const val MAX_ITERATIONS = 20
-        private const val MAX_TOTAL_ITERATIONS = 50
+        // 首页 Agent 常接手机操控等长链路任务，轮数给足，避免中途被截断
+        private const val MAX_ITERATIONS = 30
+        private const val MAX_TOTAL_ITERATIONS = 80
     }
 }
 

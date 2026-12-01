@@ -30,11 +30,16 @@ class AgentRunStatusStore @Inject constructor() {
         val lastUpdateAt: Long = 0L
     )
 
-    /** 手机操控工作流进度：任务名称 + 当前节点名称。 */
+    /** 手机操控工作流进度：任务名称 + 当前节点名称 + 最近一步的耗时等细节。 */
     data class WorkflowStatus(
         val isRunning: Boolean = false,
         val taskName: String = "",
         val nodeName: String = "",
+        val detail: String = "",
+        /** 当前节点模型思考的最新一行；运行岛以灰色斜体展示。 */
+        val reasoningLine: String = "",
+        /** 当前节点模型输出的最新一行。 */
+        val outputLine: String = "",
         val startedAt: Long = 0L,
         val lastUpdateAt: Long = 0L
     )
@@ -57,7 +62,14 @@ class AgentRunStatusStore @Inject constructor() {
     val stopRequests: Flow<Unit> = _stopRequests.receiveAsFlow()
 
     /** 按 runId 维护活动工作流，避免一个运行结束就清空其它运行的状态。 */
-    private data class ActiveWorkflow(val taskName: String, val nodeName: String, val at: Long)
+    private data class ActiveWorkflow(
+        val taskName: String,
+        val nodeName: String,
+        val detail: String,
+        val reasoningLine: String = "",
+        val outputLine: String = "",
+        val at: Long
+    )
 
     private val activeWorkflows = ConcurrentHashMap<String, ActiveWorkflow>()
 
@@ -100,19 +112,54 @@ class AgentRunStatusStore @Inject constructor() {
         _appForeground.value = foreground
     }
 
-    /** 工作流开始时置为运行中，换节点时更新节点名，结束时移除该 run；多运行并存时展示最近更新的一个。 */
-    fun syncWorkflow(runId: String, running: Boolean, taskName: String = "", nodeName: String = "") {
+    /**
+     * 工作流开始时置为运行中，换节点时更新节点名，结束时移除该 run；多运行并存时展示最近更新的一个。
+     * [detail] 用于展示最近一步的耗时等信息（如「截屏延时 1.2s」），换节点时传空即可清空。
+     */
+    fun syncWorkflow(
+        runId: String,
+        running: Boolean,
+        taskName: String = "",
+        nodeName: String = "",
+        detail: String = ""
+    ) {
         val now = System.currentTimeMillis()
         if (running) {
-            activeWorkflows[runId] = ActiveWorkflow(taskName, nodeName, now)
+            activeWorkflows[runId] = ActiveWorkflow(taskName, nodeName, detail, at = now)
         } else {
             activeWorkflows.remove(runId)
         }
+        recomputeWorkflowStatus(now)
+    }
+
+    /**
+     * 工作流节点的模型流式输出。只保留每个通道的最新一行，
+     * 避免把整段 token 流塞进状态里导致运行岛频繁重组、悬浮岛文字过长。
+     */
+    fun syncWorkflowStream(runId: String, reasoningLine: String, outputLine: String) {
+        val now = System.currentTimeMillis()
+        val existing = activeWorkflows[runId] ?: return
+        activeWorkflows[runId] = existing.copy(
+            reasoningLine = reasoningLine,
+            outputLine = outputLine,
+            at = now
+        )
+        recomputeWorkflowStatus(now)
+    }
+
+    private fun recomputeWorkflowStatus(now: Long) {
         val current = activeWorkflows.values.maxByOrNull { it.at }
         _workflowStatus.update { old ->
             when {
                 current == null -> if (old.isRunning) {
-                    old.copy(isRunning = false, nodeName = "", lastUpdateAt = now)
+                    old.copy(
+                        isRunning = false,
+                        nodeName = "",
+                        detail = "",
+                        reasoningLine = "",
+                        outputLine = "",
+                        lastUpdateAt = now
+                    )
                 } else {
                     old
                 }
@@ -121,6 +168,9 @@ class AgentRunStatusStore @Inject constructor() {
                     isRunning = true,
                     taskName = current.taskName.ifBlank { old.taskName },
                     nodeName = current.nodeName,
+                    detail = current.detail,
+                    reasoningLine = current.reasoningLine,
+                    outputLine = current.outputLine,
                     startedAt = if (old.isRunning && old.taskName == current.taskName) old.startedAt else now,
                     lastUpdateAt = now
                 )
@@ -131,11 +181,21 @@ class AgentRunStatusStore @Inject constructor() {
     /** 把工作流进度转成悬浮岛可直接展示的状态。 */
     fun workflowAsStatus(workflow: WorkflowStatus): Status? {
         if (!workflow.isRunning) return null
+        val nodeLine = buildString {
+            append("【").append(workflow.taskName).append("】中的【").append(workflow.nodeName).append("】")
+            if (workflow.detail.isNotBlank()) append(" · ").append(workflow.detail)
+        }
+        // 悬浮岛只有一行：优先展示模型最新输出，其次思考，最后回退到节点进度
+        val (line, isReasoning) = when {
+            workflow.outputLine.isNotBlank() -> workflow.outputLine to false
+            workflow.reasoningLine.isNotBlank() -> workflow.reasoningLine to true
+            else -> nodeLine to false
+        }
         return Status(
             isRunning = true,
             title = "手机操控中…",
-            latestLine = "【${workflow.taskName}】中的【${workflow.nodeName}】",
-            latestLineIsReasoning = false,
+            latestLine = line,
+            latestLineIsReasoning = isReasoning,
             startedAt = workflow.startedAt,
             lastUpdateAt = workflow.lastUpdateAt
         )

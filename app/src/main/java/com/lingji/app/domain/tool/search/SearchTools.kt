@@ -13,7 +13,6 @@ import com.lingji.app.domain.model.SubjectType
 import com.lingji.app.domain.tool.Tool
 import com.lingji.app.domain.tool.buildJsonArray
 import com.lingji.app.domain.tool.buildJsonObject
-import kotlinx.coroutines.flow.first
 
 object SearchTools {
 
@@ -90,7 +89,8 @@ object SearchTools {
             val subjects = if (subjectId != null) {
                 listOfNotNull(repo.getSubjectByIdOnce(subjectId))
             } else {
-                repo.getAllSubjects().first()
+                // 信息岛：跨笔记检索需要页面正文，首页列表的 getAllSubjects 只带摘要。
+                repo.getAllSubjectsWithPageContent()
             }
 
             val results = mutableListOf<String>()
@@ -126,7 +126,8 @@ object SearchTools {
             "properties" to buildJsonObject {}
         }
         override suspend fun execute(params: JsonObject): String {
-            val subjects = repo.getAllSubjects().first()
+            // 信息岛：生成摘要需要页面正文，首页列表的 getAllSubjects 只带摘要。
+            val subjects = repo.getAllSubjectsWithPageContent()
             val settings = runCatching { settingsRepo.getSettingsOnce() }.getOrNull()
             val rows = subjects.map { s ->
                 val cached = summaryDao.getBySubjectId(s.id)

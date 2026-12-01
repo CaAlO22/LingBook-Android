@@ -179,6 +179,7 @@
     <string name="add_image_title">添加图片</string>
     <string name="choose_image_source">选择图片来源</string>
     <string name="processing_image">正在处理图片…</string>
+    <string name="chat_image_limit">单条消息最多发送 %1$d 张图片</string>
     <string name="camera">拍照</string>
     <string name="gallery">相册</string>
     <string name="camera_permission_denied">未获得相机权限，无法拍照</string>
@@ -262,6 +263,10 @@
     <string name="assistant_model_none">不使用辅助模型</string>
     <string name="model_badge_primary">主</string>
     <string name="model_badge_assistant">辅助</string>
+    <string name="model_balance_hint">查询账户余额</string>
+    <string name="model_balance_query">查询余额</string>
+    <string name="model_balance_refresh">刷新</string>
+    <string name="model_balance_querying">查询中…</string>
     <string name="app_settings">应用</string>
     <string name="provider">提供商</string>
     <string name="base_url">Base URL</string>
@@ -281,17 +286,17 @@
     <string name="thinking_level_max">最高</string>
     <string name="agent_temperature">Agent 温度</string>
     <string name="agent_temperature_hint">控制 Agent 工具调用的随机性。越低越稳定（建议 0.2），调高会更发散，但也更容易跳过工具调用。</string>
-    <!-- 设置：Agent 能力说明 -->
-    <string name="agent_guide_title">Agent 能力说明</string>
-    <string name="agent_guide_description">灵记有两处 Agent 入口，都能通过工具直接读写笔记；配置辅助模型后，两处 Agent 都会额外获得 subagent 工具。</string>
-    <string name="agent_guide_home_title">首页对话 Agent</string>
-    <string name="agent_guide_home_entry">位置：首页底部对话栏切换到「Agent」。</string>
-    <string name="agent_guide_home_tools">可用工具：笔记管理 list_subjects / create_subject / rename_subject / delete_subject / summarize_all_notes；页面 list_pages / get_page / create_page / update_page / delete_page；碎片 list_fragments / add_fragment / update_fragment / delete_fragment / search_fragments；内容读取与编辑 get_aggregated_note / update_aggregated_note / edit_replace；学习计划 get_study_plan / update_study_plan；检索 get_page_index / search_pages；图片 insert_img。</string>
-    <string name="agent_guide_home_tasks">可完成任务：创建、重命名、删除笔记；跨笔记检索与摘要；管理页面和碎片；局部替换编辑笔记内容；生成学习计划；把对话中发送的图片插入笔记本页面。</string>
-    <string name="agent_guide_note_title">笔记内对话 Agent</string>
-    <string name="agent_guide_note_entry">位置：笔记本或碎片笔记内的对话栏切换到「Agent」模式。</string>
-    <string name="agent_guide_note_tools">可用工具：笔记信息 get_subject / rename_subject；页面 list_pages / get_page / create_page / update_page / delete_page；碎片 list_fragments / add_fragment / update_fragment / delete_fragment / search_fragments；内容读取与编辑 get_aggregated_note / edit_replace；学习计划 get_study_plan / update_study_plan；检索 get_page_index / search_pages。</string>
-    <string name="agent_guide_note_tasks">可完成任务：在当前笔记内读写页面与碎片；局部替换编辑内容；读取聚合笔记、维护学习计划；按关键词或语义检索本笔记。为限定作用范围，不能新建或删除笔记、生成全局摘要、插入对话图片。</string>
+    <!-- 设置：助理能力说明 -->
+    <string name="agent_guide_title">助理能力说明</string>
+    <string name="agent_guide_description">灵记的助理在 Lingent 首页与笔记内两处对话中工作：它能读到你的笔记、待办、记忆和提醒，并用工具直接替你动手；开启无障碍权限后还能代你操作手机。配置辅助模型后，两处助理都会额外获得 subagent 能力。</string>
+    <string name="agent_guide_home_title">Lingent（首页助理）</string>
+    <string name="agent_guide_home_entry">位置：首页顶部胶囊切到「Lingent」，直接在底部输入框对话。</string>
+    <string name="agent_guide_home_tools">可用工具：笔记 list_subjects / get_subject / create_subject / rename_subject / delete_subject；页面 list_pages / get_page / create_page / update_page / delete_page；碎片 list_fragments / add_fragment / update_fragment / delete_fragment / search_fragments；待办 list_todos / add_todo / update_todo / delete_todo / set_todo_list_reminder；记忆 remember / search_memory / forget_memory；日记与习惯 query_diary / search_habits / revise_habit / retire_habit；提醒 notice / list_notices / cancel_notice；检索与摘要 get_page_index / search_pages / summarize_all_notes；内容读取与编辑 get_aggregated_note / update_aggregated_note / edit_replace / insert_img；学习计划 get_study_plan / update_study_plan；对话回看 list_conversations / get_conversation；工作流 list_workflows / load_workflow / save_workflow / update_workflow / delete_workflow / run_workflow；手机操控 open_app / dial / share_text / open_settings / screenshot / get_screen / tap / type_text / swipe / global_action。</string>
+    <string name="agent_guide_home_tasks">可完成任务：跨笔记创建、重命名、删除与摘要；读写页面与碎片；管理待办与列表提醒；记住或忘掉你的信息、需要时按记忆检索；查日记与习惯；替你设定时提醒；代你打开应用、填写内容、点击滑动；把重复的多步手机操作存成工作流；在回复里直接画出可交互的图示。</string>
+    <string name="agent_guide_note_title">笔记内助理</string>
+    <string name="agent_guide_note_entry">位置：打开笔记本或碎片笔记，在底部对话栏切到「Agent」。</string>
+    <string name="agent_guide_note_tools">可用工具：笔记信息 get_subject / rename_subject；页面 list_pages / get_page / create_page / update_page / delete_page；碎片 list_fragments / add_fragment / update_fragment / delete_fragment / search_fragments；待办 list_todos / add_todo / update_todo / delete_todo；内容读取与编辑 get_aggregated_note / edit_replace；学习计划 get_study_plan / update_study_plan；检索 get_page_index / search_pages；记忆 remember / search_memory / forget_memory；日记与习惯 query_diary / search_habits / revise_habit / retire_habit；提醒 notice / list_notices / cancel_notice。</string>
+    <string name="agent_guide_note_tasks">可完成任务：在当前笔记里读写页面与碎片、局部替换内容；整理待办与学习计划；检索这篇笔记；记录和回忆你的信息、查日记与习惯、设定时提醒。作用范围固定在本篇笔记，不能新建或删除笔记、生成全局摘要、插入对话图片，也不能操控手机或运行工作流。</string>
     <string name="agent_guide_subagent">子代理（subagent）：仅在配置辅助模型后可用，用于把独立、多步的子任务交给辅助模型执行；子代理可调用同一套工具，但不能再派生子代理。</string>
 
     <!-- 设置：供应商名称 -->
@@ -344,7 +349,8 @@
     <string name="multimodal_test_pending">正在测试多模态连接…</string>
 
     <string name="import_ling_json">导入 .ling / JSON / PDF</string>
-    <string name="import_from_file">从文件导入</string>
+    <string name="import_ling_file">导入 ling 文件</string>
+    <string name="import_pdf_file">导入 PDF 文件</string>
     <string name="import_from_clipboard">从剪切板导入</string>
     <string name="import_from_clipboard_dialog_title">从剪切板导入</string>
     <string name="import_from_clipboard_dialog_label">粘贴 .ling 原文或 LING82 编码</string>
@@ -470,10 +476,13 @@
     <string name="msg_edit_images_kept">原消息中的图片将自动保留</string>
     <string name="msg_delete_confirm">删除这条消息及其后续回复？此操作不可恢复。</string>
     <string name="msg_retry_tools_hint">该回合执行过工具操作。重新生成不会撤销已执行的操作（如已创建的笔记），且可能重复执行。</string>
+    <string name="msg_select_text">选取文本</string>
     <!-- 内联 HTML 图示 -->
     <string name="html_visual_loading">正在生成图示…</string>
     <string name="html_visual_failed">图示渲染失败</string>
     <string name="html_visual_retry">重试</string>
+    <string name="html_visual_show_source">查看源码</string>
+    <string name="html_visual_hide_source">收起源码</string>
     <string name="html_visual_interactive">点击查看可交互版本</string>
     <string name="html_visual_title">图示</string>
     <string name="html_visual_close">关闭</string>
@@ -541,7 +550,6 @@
     <string name="notice_user_title">灵记助理提醒</string>
     <string name="notice_self_done_title">灵记助理完成了定时任务</string>
     <string name="notice_self_failed_title">定时任务未能执行</string>
-    <string name="notice_inbox_title">助理动态</string>
     <string name="say_chat_title">灵记想和你聊聊</string>
     <string name="say_urgent_title">灵记·紧急提醒</string>
     <string name="say_settings_title">灵记想说</string>
@@ -549,11 +557,14 @@
     <string name="say_dream_enabled_desc">停止记录后整理，并在每天 04:30 深度整理一次</string>
     <string name="say_debounce">停笔 %1$d 分钟后整理</string>
     <string name="say_chat_enabled">闲聊与问候</string>
-    <string name="say_chat_enabled_desc">每天按 0–2 次概率采样，免打扰时段不发送</string>
+    <string name="say_chat_enabled_desc">每天按 0–2 次概率采样，免打扰期间不发送</string>
     <string name="say_urgent_enabled">紧急提醒</string>
     <string name="say_urgent_enabled_desc">仅在需要立即行动且有实际后果时穿透免打扰</string>
     <string name="say_dnd_enabled">应用内免打扰</string>
-    <string name="say_dnd_enabled_desc">同时遵守系统勿扰；紧急提醒不受此时段限制</string>
+    <string name="say_dnd_enabled_desc">同时遵守系统勿扰；紧急提醒不受此限制</string>
+    <string name="say_dnd_mode_scheduled">定时</string>
+    <string name="say_dnd_mode_indefinite">不定时</string>
+    <string name="say_dnd_indefinite_hint">不定时：打开后一直免打扰，直到你在这里关闭。</string>
     <string name="say_dnd_start">开始 %1$s</string>
     <string name="say_dnd_end">结束 %1$s</string>
     <string name="say_dnd_start_title">免打扰开始时间</string>
@@ -567,6 +578,55 @@
     <string name="notice_permission_text">定时自我提醒需要灵记在后台被系统唤醒。请允许灵记「自启动」，并将电池策略设为「无限制」，否则提醒可能延迟到你下次打开应用时才执行。</string>
     <string name="notice_permission_go">去设置</string>
     <string name="notice_permission_later">知道了</string>
+
+    <!-- 3.0 更新：启动权限体检 -->
+    <string name="permission_guide_title">完善灵记所需权限</string>
+    <string name="permission_guide_intro">为了让待办提醒和助理在 3.0 中正常工作，以下权限尚未开启，可逐项前往开启：</string>
+    <string name="permission_guide_open">去开启</string>
+    <string name="permission_guide_done">完成</string>
+    <string name="permission_guide_notification_title">通知权限</string>
+    <string name="permission_guide_notification_desc">待办提醒、助理进度与结果都通过通知送达</string>
+    <string name="permission_guide_exact_alarm_title">闹钟与提醒</string>
+    <string name="permission_guide_exact_alarm_desc">未开启精确闹钟时，提醒可能延迟甚至错过</string>
+    <string name="permission_guide_accessibility_title">无障碍服务</string>
+    <string name="permission_guide_accessibility_desc">助理「手机操控」需要读取屏幕并代你点击、输入</string>
+    <string name="permission_guide_battery_title">后台运行</string>
+    <string name="permission_guide_battery_desc">解除电池优化限制，助理才能在后台按时执行</string>
+    <string name="permission_guide_notification_howto">接下来会弹出系统的通知权限询问，请点「允许」。若没有弹出，请在随后打开的通知设置中开启「允许通知」。</string>
+    <string name="permission_guide_exact_alarm_howto">在打开的「闹钟和提醒」页面中，找到「允许设定闹钟和提醒」并打开。</string>
+    <string name="permission_guide_accessibility_howto">在打开的无障碍页面中依次进入「已下载的应用」→「灵记」，打开「使用灵记」开关，并在随后的系统弹窗中点「允许」。</string>
+    <string name="permission_guide_battery_howto">在随后弹出的系统询问「要允许应用始终在后台运行吗」中点「允许」。</string>
+    <string name="permission_guide_return_hint">设置完成后返回灵记，会自动检测这一项是否已开启。</string>
+    <string name="permission_guide_go_now">前往设置</string>
+    <string name="permission_guide_not_now">暂不设置</string>
+    <!-- 设置：无障碍自愈 -->
+    <string name="settings_accessibility_card">手机操控</string>
+    <string name="settings_accessibility_on">无障碍服务：已开启</string>
+    <string name="settings_accessibility_off">无障碍服务：未开启，工作流无法操控手机</string>
+    <string name="settings_accessibility_fix">修复无障碍</string>
+    <string name="settings_accessibility_fixed">无障碍服务已开启</string>
+    <string name="settings_accessibility_failed">自动恢复失败，请到系统设置中手动开启</string>
+    <string name="settings_accessibility_need_adb">尚未授予自愈权限，已打开系统设置；也可运行桌面的「灵记_ADB授权」脚本</string>
+    <string name="settings_accessibility_hint">系统强行停止灵记会关闭无障碍。运行过桌面 ADB 授权脚本后，启动应用或开始工作流时会自动恢复。</string>
+
+    <!-- 3.0 助理：系统设置跳转（先说明、用户点击后才离开应用） -->
+    <string name="agent_settings_pending_title">需要你前往系统设置</string>
+    <string name="agent_settings_pending_hint">读完灵记的说明后，点「前往设置」再离开应用。</string>
+    <string name="agent_settings_pending_go">前往设置</string>
+    <string name="agent_settings_pending_ignore">忽略</string>
+    <string name="settings_page_accessibility">无障碍</string>
+    <string name="settings_page_battery">电池优化</string>
+    <string name="settings_page_app_details">灵记应用详情</string>
+    <string name="settings_page_wifi">WLAN</string>
+    <string name="settings_page_bluetooth">蓝牙</string>
+    <string name="settings_page_display">显示</string>
+    <string name="settings_page_sound">声音</string>
+    <string name="settings_page_storage">存储</string>
+    <string name="settings_page_location">位置信息</string>
+    <string name="settings_page_date">日期和时间</string>
+    <string name="settings_page_notification">通知</string>
+    <string name="settings_page_developer">开发者选项</string>
+    <string name="settings_page_other">系统设置</string>
 
     <!-- 3.0 助理：手机操控 -->
     <string name="accessibility_service_desc">让灵记助理读取屏幕内容并代为点击、输入，用于替你操控手机。仅在你对助理下达操控指令时使用。</string>
@@ -596,6 +656,9 @@
     <string name="workflow_delete_confirm">删除工作流「%1$s」及其全部节点？</string>
     <string name="workflow_active_runs">进行中的运行</string>
     <string name="workflow_view">查看</string>
+    <string name="workflow_history">历史记录</string>
+    <string name="workflow_history_empty">还没有运行记录。运行一次工作流后会在这里留下会话，可随时打开继续对话。</string>
+    <string name="workflow_continue_hint">继续对话，执行器会从当前节点接着推进…</string>
     <string name="workflow_name_hint">名称（如「XX应用签到」）</string>
     <string name="workflow_desc_hint">一句话说明何时使用</string>
     <string name="workflow_nodes">节点</string>

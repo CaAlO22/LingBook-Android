@@ -12,10 +12,14 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.CircularProgressIndicator
@@ -39,6 +43,7 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
@@ -94,6 +99,8 @@ fun HtmlVisualView(
     var failed by remember(key) { mutableStateOf(false) }
     var retryTick by remember(key) { mutableStateOf(0) }
     var showInteractive by remember { mutableStateOf(false) }
+    // 已知快照尺寸：重新渲染期间按原高度占位，避免高度塌陷后恢复造成列表跳变
+    val knownSize = remember(key) { HtmlSnapshotRenderer.sizeOf(key) }
 
     LaunchedEffect(key, retryTick) {
         if (bitmap == null && !failed) {
@@ -138,28 +145,64 @@ fun HtmlVisualView(
             }
         }
         failed -> {
+            // 降级：渲染不出来也要让用户看到内容本身，而不是只剩一块空白。
+            var showSource by remember(key) { mutableStateOf(true) }
             Surface(
                 shape = RoundedCornerShape(12.dp),
                 color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f),
                 modifier = modifier.fillMaxWidth()
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = stringResource(R.string.html_visual_failed),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                        modifier = Modifier.weight(1f)
-                    )
-                    TextButton(onClick = { failed = false; retryTick++ }) {
-                        Text(stringResource(R.string.html_visual_retry))
+                Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = stringResource(R.string.html_visual_failed),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = { showSource = !showSource }) {
+                            Text(
+                                stringResource(
+                                    if (showSource) R.string.html_visual_hide_source
+                                    else R.string.html_visual_show_source
+                                )
+                            )
+                        }
+                        TextButton(onClick = { failed = false; retryTick++ }) {
+                            Text(stringResource(R.string.html_visual_retry))
+                        }
+                    }
+                    if (showSource) {
+                        SelectionContainer {
+                            Text(
+                                text = html,
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 240.dp)
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(top = 4.dp)
+                            )
+                        }
                     }
                 }
             }
         }
-        else -> HtmlPendingCard(modifier)
+        else -> {
+            if (knownSize != null && knownSize[1] > 0) {
+                Box(
+                    modifier = modifier
+                        .fillMaxWidth()
+                        .aspectRatio(knownSize[0].toFloat() / knownSize[1].toFloat()),
+                    contentAlignment = Alignment.Center
+                ) {
+                    HtmlPendingCard()
+                }
+            } else {
+                HtmlPendingCard(modifier)
+            }
+        }
     }
 
     if (showInteractive) {

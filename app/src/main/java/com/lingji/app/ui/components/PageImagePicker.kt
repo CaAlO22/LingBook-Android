@@ -3,10 +3,7 @@ package com.lingji.app.ui.components
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.Uri
-import android.util.Base64
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -41,12 +38,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import com.lingji.app.util.ImageDataUri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayOutputStream
 import java.io.File
-import kotlin.math.max
 
 class ImagePickerState {
     var pendingCameraUri: Uri? by mutableStateOf(null)
@@ -59,7 +55,9 @@ fun rememberImagePickerState(): ImagePickerState = remember { ImagePickerState()
 fun PageImagePicker(
     state: ImagePickerState,
     onImagePicked: (base64: String) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    /** 压缩后的目标体积上限（二进制字节）；页面剩余空间不足时由调用方调小。 */
+    maxImageBytes: Int = ImageDataUri.DEFAULT_MAX_BYTES
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -69,7 +67,7 @@ fun PageImagePicker(
     fun handleImage(uri: Uri, onComplete: () -> Unit = {}) {
         isProcessing = true
         scope.launch {
-            val base64 = withContext(Dispatchers.IO) { uriToBase64(context, uri) }
+            val base64 = withContext(Dispatchers.IO) { uriToBase64(context, uri, maxImageBytes) }
             if (base64 != null) {
                 onImagePicked(base64)
             }
@@ -220,55 +218,13 @@ private fun createTempImageUri(context: Context): Uri {
     )
 }
 
-internal fun uriToBase64(context: Context, uri: Uri): String? {
-    return try {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            BitmapFactory.decodeStream(input, null, bounds)
-        }
-        val options = BitmapFactory.Options().apply {
-            inSampleSize = calculateInSampleSize(bounds.outWidth, bounds.outHeight, 960)
-        }
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            val bitmap = BitmapFactory.decodeStream(input, null, options) ?: return null
-            val scaled = scaleBitmap(bitmap, 960)
-            // 无损 PNG 压缩，彻底消除 JPEG 块状伪影；PNG 通用性最好，所有视觉模型均支持
-            val output = ByteArrayOutputStream()
-            scaled.compress(Bitmap.CompressFormat.PNG, 100, output)
-            val bytes = output.toByteArray()
-            if (scaled !== bitmap) scaled.recycle()
-            bitmap.recycle()
-            "data:image/png;base64,${Base64.encodeToString(bytes, Base64.NO_WRAP)}"
-        }
-    } catch (e: Throwable) {
-        e.printStackTrace()
-        null
-    }
-}
-
-private fun calculateInSampleSize(width: Int, height: Int, maxDimension: Int): Int {
-    var inSampleSize = 1
-    var halfWidth = width / 2
-    var halfHeight = height / 2
-    while (halfWidth / inSampleSize >= maxDimension || halfHeight / inSampleSize >= maxDimension) {
-        inSampleSize *= 2
-    }
-    return inSampleSize.coerceAtLeast(1)
-}
-
-private fun scaleBitmap(bitmap: Bitmap, maxDimension: Int): Bitmap {
-    val width = bitmap.width
-    val height = bitmap.height
-    if (width <= maxDimension && height <= maxDimension) return bitmap
-    val ratio = width.toFloat() / height.toFloat()
-    val newWidth: Int
-    val newHeight: Int
-    if (width > height) {
-        newWidth = maxDimension
-        newHeight = max(1, (maxDimension / ratio).toInt())
-    } else {
-        newHeight = maxDimension
-        newWidth = max(1, (maxDimension * ratio).toInt())
-    }
-    return Bitmap.createScaledBitmap(bitmap, newWidth, newHeight, true)
-}
+/**
+ * 信息岛：图片统一走 [ImageDataUri] 编码。
+ * 旧实现在这里输出无损 PNG，单张照片 base64 可达数 MB：插进聊天会让消息整行超过
+ * SQLite CursorWindow 上限，插进笔记页会直接触发「页内图片太多」而无法插入。
+ */
+internal fun uriToBase64(
+    context: Context,
+    uri: Uri,
+    maxBytes: Int = ImageDataUri.DEFAULT_MAX_BYTES
+): String? = ImageDataUri.fromUri(context, uri, maxBytes)

@@ -68,7 +68,12 @@ fun PageChatBar(
     onClearHistory: () -> Unit,
     modifier: Modifier = Modifier,
     noteTitle: String = "",
-    noteContent: String = "",
+    /**
+     * 信息岛：NOTE 范围是否有可发送内容。
+     * 之前传整本正文，组合期会为 PDF 笔记拼接数十 MB 字符串导致 OOM；
+     * 真正发送时由 ViewModel 自己读取整本内容，这里只需要一个 O(1) 的可用性标记。
+     */
+    noteContentAvailable: Boolean = false,
     enableScopeToggle: Boolean = false,
     initialScope: ChatScope = ChatScope.PAGE,
     onCollapsedTopYChange: ((Float) -> Unit)? = null,
@@ -104,19 +109,19 @@ fun PageChatBar(
     val agentPlaceholder = stringResource(R.string.chat_agent_placeholder)
     val noContentPlaceholder = stringResource(R.string.chat_no_content_placeholder)
 
-    // 根据模式和范围选择有效内容
-    val effectiveContent = when {
-        chatMode == ChatMode.AGENT -> ""  // Agent 不需要静态内容
-        chatScope == ChatScope.NOTE -> noteContent
-        else -> targetContent
+    // 根据模式和范围判断内容是否可用。
+    // Agent 不需要静态内容；NOTE 范围由调用方用元数据判断，避免组合期拼接整本正文。
+    val hasContentForScope = when {
+        chatMode == ChatMode.AGENT -> true
+        chatScope == ChatScope.NOTE -> noteContentAvailable
+        else -> targetContent.isNotBlank()
     }
     // 「能否输入」与「能否发送」必须解耦：
     // ASK 模式需要目标内容非空才能提问，但目标内容为空时如果连输入框一起禁用，
     // 用户点不进输入框、光标都不出现，完全无法键入（碎片尚未整理成笔记时必现）。
     // 因此输入框只受请求进行中限制，内容为空改由发送按钮禁用 + placeholder 提示。
     val inputEnabled = !isLoading
-    val canSend = question.text.isNotBlank() && !isLoading &&
-        (chatMode == ChatMode.AGENT || effectiveContent.isNotBlank())
+    val canSend = question.text.isNotBlank() && !isLoading && hasContentForScope
     val listState = rememberLazyListState()
     var textLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
 
@@ -138,7 +143,7 @@ fun PageChatBar(
     // 当前 placeholder
     val currentPlaceholder = when {
         chatMode == ChatMode.AGENT -> agentPlaceholder
-        effectiveContent.isBlank() -> noContentPlaceholder
+        !hasContentForScope -> noContentPlaceholder
         chatScope == ChatScope.NOTE -> notePlaceholder
         else -> pagePlaceholder
     }

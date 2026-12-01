@@ -43,6 +43,12 @@ class WorkflowViewModel @Inject constructor(
         val messages: List<WorkflowRunMessageEntity>
     )
 
+    /** 历史记录条目：运行记录 + 所属工作流名称（工作流被删除时回退占位名）。 */
+    data class HistoryItem(
+        val run: WorkflowRunEntity,
+        val workflowName: String
+    )
+
     private val _workflows = MutableStateFlow<List<AgentWorkflowEntity>>(emptyList())
     val workflows: StateFlow<List<AgentWorkflowEntity>> = _workflows
 
@@ -54,6 +60,13 @@ class WorkflowViewModel @Inject constructor(
 
     private val _runView = MutableStateFlow<RunView?>(null)
     val runView: StateFlow<RunView?> = _runView
+
+    private val _history = MutableStateFlow<List<HistoryItem>>(emptyList())
+    val history: StateFlow<List<HistoryItem>> = _history
+
+    /** 执行页轮询次数：续聊后自增，让页面重新进入轮询。 */
+    private val _runPollTick = MutableStateFlow(0)
+    val runPollTick: StateFlow<Int> = _runPollTick
 
     private val _message = MutableStateFlow<String?>(null)
     val message: StateFlow<String?> = _message
@@ -67,6 +80,15 @@ class WorkflowViewModel @Inject constructor(
             runner.recoverStaleRuns()
             _workflows.value = workflowDao.getAllOnce()
             _activeRuns.value = runDao.getActiveOnce()
+        }
+    }
+
+    fun loadHistory() {
+        viewModelScope.launch {
+            val names = workflowDao.getAllOnce().associate { it.id to it.name }
+            _history.value = runDao.getRecentOnce(HISTORY_LIMIT).map { run ->
+                HistoryItem(run, names[run.workflowId] ?: "已删除的工作流")
+            }
         }
     }
 
@@ -196,5 +218,23 @@ class WorkflowViewModel @Inject constructor(
             loadRun(runId)
             loadWorkflows()
         }
+    }
+
+    /** 历史记录里打开一条已结束的运行继续对话。 */
+    fun continueChat(runId: String, text: String) {
+        if (text.isBlank()) return
+        viewModelScope.launch {
+            if (!runner.resumeConversation(runId, text.trim())) {
+                _message.value = "当前运行不可继续（可能仍在执行）"
+            } else {
+                _runPollTick.value += 1
+            }
+            loadRun(runId)
+            loadWorkflows()
+        }
+    }
+
+    private companion object {
+        const val HISTORY_LIMIT = 200
     }
 }

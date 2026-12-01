@@ -1,9 +1,13 @@
 package com.lingji.app.domain.provider.mimo
 
+import com.google.gson.JsonObject
 import com.lingji.app.R
 import com.lingji.app.domain.model.ThinkingLevel
 import com.lingji.app.domain.provider.ProviderConfig
 import com.lingji.app.domain.provider.ProviderModel
+import com.lingji.app.domain.provider.balanceCurrencySymbol
+import com.lingji.app.domain.provider.booleanOrNull
+import com.lingji.app.domain.provider.stringOrNull
 
 object MimoConfig : ProviderConfig {
     const val PAY_AS_YOU_GO_URL = "https://api.xiaomimimo.com/v1"
@@ -42,4 +46,28 @@ object MimoConfig : ProviderConfig {
     override val requiresReasoningHistory = true
     override val authHeaderName = "api-key"
     override val authHeaderPrefix = ""
+
+    /** MiMo 官方余额查询接口：GET https://api.xiaomimimo.com/v1/platform/balance。 */
+    override val balancePath = "/platform/balance"
+
+    /** MiMo 返回现金 / 赠金 / 授信三段余额，与 DeepSeek 的充值+赠金结构不同，单独解析。 */
+    override fun formatBalance(json: JsonObject): String {
+        val info = runCatching { json.getAsJsonArray("balance_infos")?.firstOrNull()?.asJsonObject }
+            .getOrNull() ?: return "余额信息为空"
+        val symbol = balanceCurrencySymbol(info.stringOrNull("currency"))
+        val total = info.stringOrNull("total_available") ?: "-"
+        val parts = listOfNotNull(
+            info.stringOrNull("cash_balance")?.let { "现金 $symbol$it" },
+            info.stringOrNull("gift_balance")?.let { "赠金 $symbol$it" },
+            info.stringOrNull("credit_available")?.let { "授信 $symbol$it" }
+        )
+        val frozen = info.stringOrNull("frozen_balance")
+            ?.takeIf { it.toDoubleOrNull()?.let { v -> v > 0.0 } == true }
+        val text = buildString {
+            append(symbol).append(total)
+            if (parts.isNotEmpty()) append("（").append(parts.joinToString(" + ")).append("）")
+            if (frozen != null) append("，冻结 $symbol$frozen")
+        }
+        return if (json.booleanOrNull("is_available") == false) "账户余额不可用 · $text" else text
+    }
 }

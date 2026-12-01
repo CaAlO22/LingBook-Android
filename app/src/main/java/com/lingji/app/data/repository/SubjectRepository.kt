@@ -62,7 +62,9 @@ class SubjectRepository @Inject constructor(
     fun getAllSubjects(): Flow<List<Subject>> = combine(
         subjectDao.getAllSubjects(),
         fragmentDao.getAllFragments(),
-        pageDao.getAllPages(),
+        // 信息岛：首页列表不加载页面正文（PDF 页面正文是整页图片 Base64），
+        // 否则导入多页 PDF 后整库正文占满堆内存，首页刷新时直接闪退。
+        pageDao.getAllPageSummaries(),
         todoItemDao.getAllTodoItems()
     ) { subjects, fragments, pages, todoItems ->
         subjects.map { entity ->
@@ -70,6 +72,19 @@ class SubjectRepository @Inject constructor(
             val subjectPages = pages.filter { it.subjectId == entity.id }
             val subjectTodoItems = todoItems.filter { it.subjectId == entity.id }
             assemble(entity, subjectFragments, subjectPages, subjectTodoItems)
+        }
+    }
+
+    /**
+     * 信息岛：需要页面正文的调用方（AI 跨笔记检索、摘要生成）专用。
+     * [getAllSubjects] 为节省内存只返回页面摘要，这里一次性补齐全部正文。
+     */
+    suspend fun getAllSubjectsWithPageContent(): List<Subject> {
+        val base = getAllSubjects().first()
+        val pagesBySubject = pageDao.getAllOnce().groupBy { it.subjectId }
+        return base.map { subject ->
+            val pages = pagesBySubject[subject.id] ?: return@map subject
+            subject.copy(pages = pages.map { it.toDomain() })
         }
     }
 
@@ -221,6 +236,23 @@ class SubjectRepository @Inject constructor(
             reminderAt = reminderAt
         )
         todoItemDao.insert(item.toEntity(subjectId))
+        // 信息岛：自动排序开启时，新条目要落在未完成区末尾（首个已完成项之前）。
+        // 否则会排到已完成项后面，列表中看起来"没出现在上面"，用户还得向上找。
+        if (subjectDao.getSubjectById(subjectId)?.todoAutoSortDone == true) {
+            val entities = todoItemDao.getTodoItemsBySubjectOnce(subjectId)
+            val remaining = entities.filter { it.id != item.id }
+            val insertIndex = remaining.indexOfFirst { it.isDone }
+                .let { if (it < 0) remaining.size else it }
+            if (insertIndex != remaining.size) {
+                val ordered = remaining.toMutableList().apply {
+                    add(insertIndex, entities.first { it.id == item.id })
+                }
+                val now = System.currentTimeMillis()
+                ordered.forEachIndexed { index, entity ->
+                    todoItemDao.updateSortOrder(entity.id, index, now)
+                }
+            }
+        }
         if (reminderEnabled) reminderScheduler.refreshSubject(subjectId)
         return item
     }

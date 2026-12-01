@@ -515,11 +515,14 @@ class LLMService @Inject constructor() {
         ).forEach { re ->
             re.find(cleaned)?.let { return it.groupValues[1].replace(Regex("</?[^>]+>"), "").trim() }
         }
+        // 只认「行首 + 冒号」的答案前缀形式：正文里随手出现的 answer / output 字样
+        // 不再被当作截断点，避免把前面的正文连同 HTML 块一起吞掉。
+        val prefixOptions = setOf(RegexOption.IGNORE_CASE, RegexOption.MULTILINE)
         listOf(
-            Regex("(?:最终答案|答案)[:：]\\s*([\\s\\S]*)", RegexOption.IGNORE_CASE),
-            Regex("Final\\s*Answer[:：]?\\s*([\\s\\S]*)", RegexOption.IGNORE_CASE),
-            Regex("Answer[:：]?\\s*([\\s\\S]*)", RegexOption.IGNORE_CASE),
-            Regex("Output[:：]?\\s*([\\s\\S]*)", RegexOption.IGNORE_CASE)
+            Regex("^[ \\t]*(?:最终答案|答案)[ \\t]*[:：][ \\t]*([\\s\\S]*)", prefixOptions),
+            Regex("^[ \\t]*Final[ \\t]*Answer[ \\t]*[:：][ \\t]*([\\s\\S]*)", prefixOptions),
+            Regex("^[ \\t]*Answer[ \\t]*[:：][ \\t]*([\\s\\S]*)", prefixOptions),
+            Regex("^[ \\t]*Output[ \\t]*[:：][ \\t]*([\\s\\S]*)", prefixOptions)
         ).forEach { re ->
             re.find(cleaned)?.groupValues?.get(1)?.let { return it.trim() }
         }
@@ -542,26 +545,31 @@ class LLMService @Inject constructor() {
         return stripFence(cleaned)
         }
 
+        /**
+         * 只在「整段回答被一层围栏包住」时拆掉围栏（部分模型会把整段答案塞进代码块）。
+         * 旧实现从首个换行裁到最后一个围栏，会把首行正文连同闭合围栏一起吃掉，
+         * 剩下的半截 ```html 在渲染端变成永远转圈的占位块；
+         * ```html / ```svg 一律原样保留，交给消息分段解析成内联图示。
+         */
         private fun stripFence(input: String): String {
-        var out = input.trim()
-        listOf(
-            Regex("^```[a-zA-Z0-9_-]*\\s*\$", RegexOption.MULTILINE) to Regex("```\\s*\$", RegexOption.MULTILINE),
-            Regex("^~~~[a-zA-Z0-9_-]*\\s*\$", RegexOption.MULTILINE) to Regex("~~~\\s*\$", RegexOption.MULTILINE)
-        ).forEach { (start, end) ->
-            if (start.containsMatchIn(out) && end.containsMatchIn(out)) {
-                val first = out.indexOf('\n')
-                if (first != -1) {
-                    val endMatch = end.find(out)
-                    if (endMatch != null) {
-                        val endIdx = out.lastIndexOf(endMatch.value)
-                        if (endIdx > first) {
-                            out = out.substring(first + 1, endIdx).trim()
-                        }
-                    }
-                }
-            }
+            val out = input.trim()
+            val opener = Regex(
+                "^[ \\t]*(`{3,}|~{3,})[ \\t]*([A-Za-z0-9_+.-]*)[ \\t]*$",
+                RegexOption.MULTILINE
+            ).find(out) ?: return out
+            // 围栏前还有正文 → 这是正文里夹的代码块/图示块，不能当整段包裹处理。
+            if (out.substring(0, opener.range.first).isNotBlank()) return out
+            val lang = opener.groupValues[2].lowercase()
+            if (lang == "html" || lang == "svg") return out
+            val mark = opener.groupValues[1]
+            val closer = Regex(
+                "^[ \\t]*${Regex.escape(mark.take(1))}{${mark.length},}[ \\t]*$",
+                RegexOption.MULTILINE
+            ).findAll(out).lastOrNull() ?: return out
+            if (closer.range.first <= opener.range.last) return out
+            // 围栏后还有正文 → 同理，保持原样。
+            if (out.substring(closer.range.last + 1).isNotBlank()) return out
+            return out.substring(opener.range.last + 1, closer.range.first).trim()
         }
-        return out
-    }
 }
 }

@@ -1,17 +1,30 @@
 package com.lingji.app.ui.screens
 
 import android.widget.Toast
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
@@ -31,8 +44,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -41,13 +52,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -60,7 +72,9 @@ import com.lingji.app.data.db.entities.DiaryRevisionEntity
 import com.lingji.app.data.db.entities.HabitAuditEntity
 import com.lingji.app.data.db.entities.HabitEntity
 import com.lingji.app.data.db.entities.ProfileClueEntity
+import com.lingji.app.ui.components.mouseDragPageSwitch
 import com.lingji.app.ui.viewmodel.MemoryViewModel
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -89,7 +103,11 @@ fun MemoryScreen(
     val habitStatementHistory by viewModel.habitStatementHistory.collectAsState()
     val message by viewModel.message.collectAsState()
     val context = LocalContext.current
-    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    // 信息岛：四个记忆分类改为横向 Pager，支持左右滑动切换；pagerState 自带 saveable，
+    // 旋转屏幕或进程恢复后仍停在原页。每页的滚动位置也独立保存，滑出去再滑回来不会回到顶部。
+    val pagerState = rememberPagerState(pageCount = { 4 })
+    val scope = rememberCoroutineScope()
+    val pageListStates = List(4) { rememberLazyListState() }
     var editing by remember { mutableStateOf<AgentMemoryEntity?>(null) }
     var showAdd by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf<AgentMemoryEntity?>(null) }
@@ -123,7 +141,8 @@ fun MemoryScreen(
                     }
                 },
                 actions = {
-                    if (selectedTab == 0) {
+                    // 仅「记忆」页可新增，滑动切页时按钮随当前页出现或隐藏。
+                    if (pagerState.currentPage == 0) {
                         IconButton(onClick = {
                             draftContent = ""
                             draftCategory = "fact"
@@ -140,129 +159,144 @@ fun MemoryScreen(
         }
     ) { padding ->
         Column(modifier = Modifier.fillMaxSize().padding(padding)) {
-            TabRow(selectedTabIndex = selectedTab) {
-                MemoryTab(selectedTab == 0, R.string.memory_tab_memories) { selectedTab = 0 }
-                MemoryTab(selectedTab == 1, R.string.memory_tab_diary) { selectedTab = 1 }
-                MemoryTab(selectedTab == 2, R.string.memory_tab_habits) { selectedTab = 2 }
-                MemoryTab(selectedTab == 3, R.string.memory_tab_clues) { selectedTab = 3 }
-            }
-            LazyColumn(
-                modifier = Modifier.fillMaxWidth().weight(1f).padding(horizontal = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                when (selectedTab) {
-                    0 -> {
-                        if (memories.isEmpty()) {
-                            item {
-                                EmptyText(stringResource(R.string.memory_empty))
+            CapsuleTabRow(
+                labels = listOf(
+                    R.string.memory_tab_memories,
+                    R.string.memory_tab_diary,
+                    R.string.memory_tab_habits,
+                    R.string.memory_tab_clues
+                ),
+                selectedIndex = pagerState.currentPage,
+                onSelect = { index -> scope.launch { pagerState.animateScrollToPage(index) } }
+            )
+            HorizontalPager(
+                state = pagerState,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .mouseDragPageSwitch(pagerState, scope)
+            ) { page ->
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(start = 16.dp, end = 16.dp, top = 12.dp),
+                    state = pageListStates[page],
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    when (page) {
+                        0 -> {
+                            if (memories.isEmpty()) {
+                                item {
+                                    EmptyText(stringResource(R.string.memory_empty))
+                                }
+                            }
+                            MEMORY_CATEGORIES.forEach { (category, labelRes) ->
+                                val group = memories.filter { it.category == category }
+                                if (group.isNotEmpty()) {
+                                    item(key = "header_$category") {
+                                        Text(
+                                            stringResource(labelRes),
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.padding(top = 10.dp)
+                                        )
+                                    }
+                                    items(group, key = { it.id }) { memory ->
+                                        MemoryCard(
+                                            memory = memory,
+                                            onEdit = {
+                                                editing = memory
+                                                draftContent = memory.content
+                                                draftCategory = memory.category
+                                            },
+                                            onDelete = { deleting = memory }
+                                        )
+                                    }
+                                }
                             }
                         }
-                        MEMORY_CATEGORIES.forEach { (category, labelRes) ->
-                            val group = memories.filter { it.category == category }
-                            if (group.isNotEmpty()) {
-                                item(key = "header_$category") {
-                                    Text(
-                                        stringResource(labelRes),
-                                        style = MaterialTheme.typography.titleSmall,
-                                        color = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.padding(top = 10.dp)
-                                    )
+
+                        1 -> {
+                            if (diaries.isEmpty()) {
+                                item { EmptyText(stringResource(R.string.diary_empty)) }
+                            }
+                            items(diaries, key = { it.id }) { diary ->
+                                DiaryCard(
+                                    diary = diary,
+                                    onEdit = {
+                                        editingDiary = diary
+                                        draftDiaryBody = diary.body
+                                    },
+                                    onHistory = {
+                                        viewModel.loadDiaryRevisions(diary.id)
+                                        diaryHistory = diary
+                                    },
+                                    onDelete = { deletingDiary = diary }
+                                )
+                            }
+                        }
+
+                        2 -> {
+                            if (habits.isEmpty()) {
+                                item { EmptyText(stringResource(R.string.habit_empty)) }
+                            }
+                            val active = habits.filter { it.status == "active" }
+                            val archived = habits.filter { it.status == "archived" }
+                            if (active.isNotEmpty()) {
+                                item(key = "habits_active_header") {
+                                    SectionTitle(stringResource(R.string.habit_active))
                                 }
-                                items(group, key = { it.id }) { memory ->
-                                    MemoryCard(
-                                        memory = memory,
+                                items(active, key = { "habit_${it.key}" }) { habit ->
+                                    HabitCard(
+                                        habit = habit,
                                         onEdit = {
-                                            editing = memory
-                                            draftContent = memory.content
-                                            draftCategory = memory.category
+                                            editingHabit = habit
+                                            draftHabitStatement = habit.statement
                                         },
-                                        onDelete = { deleting = memory }
+                                        onRetire = { retiringHabit = habit },
+                                        onHistory = {
+                                            viewModel.loadHabitHistory(habit.key)
+                                            habitHistory = habit
+                                        }
+                                    )
+                                }
+                            }
+                            if (archived.isNotEmpty()) {
+                                item(key = "habits_archived_header") {
+                                    SectionTitle(stringResource(R.string.habit_archived))
+                                }
+                                items(archived, key = { "habit_${it.key}" }) { habit ->
+                                    HabitCard(
+                                        habit = habit,
+                                        onEdit = {
+                                            editingHabit = habit
+                                            draftHabitStatement = habit.statement
+                                        },
+                                        onRetire = null,
+                                        onHistory = {
+                                            viewModel.loadHabitHistory(habit.key)
+                                            habitHistory = habit
+                                        }
                                     )
                                 }
                             }
                         }
-                    }
 
-                    1 -> {
-                        if (diaries.isEmpty()) {
-                            item { EmptyText(stringResource(R.string.diary_empty)) }
-                        }
-                        items(diaries, key = { it.id }) { diary ->
-                            DiaryCard(
-                                diary = diary,
-                                onEdit = {
-                                    editingDiary = diary
-                                    draftDiaryBody = diary.body
-                                },
-                                onHistory = {
-                                    viewModel.loadDiaryRevisions(diary.id)
-                                    diaryHistory = diary
-                                },
-                                onDelete = { deletingDiary = diary }
-                            )
-                        }
-                    }
-
-                    2 -> {
-                        if (habits.isEmpty()) {
-                            item { EmptyText(stringResource(R.string.habit_empty)) }
-                        }
-                        val active = habits.filter { it.status == "active" }
-                        val archived = habits.filter { it.status == "archived" }
-                        if (active.isNotEmpty()) {
-                            item(key = "habits_active_header") {
-                                SectionTitle(stringResource(R.string.habit_active))
+                        else -> {
+                            if (profileClues.isEmpty()) {
+                                item { EmptyText(stringResource(R.string.clue_empty)) }
                             }
-                            items(active, key = { "habit_${it.key}" }) { habit ->
-                                HabitCard(
-                                    habit = habit,
-                                    onEdit = {
-                                        editingHabit = habit
-                                        draftHabitStatement = habit.statement
-                                    },
-                                    onRetire = { retiringHabit = habit },
-                                    onHistory = {
-                                        viewModel.loadHabitHistory(habit.key)
-                                        habitHistory = habit
-                                    }
-                                )
-                            }
-                        }
-                        if (archived.isNotEmpty()) {
-                            item(key = "habits_archived_header") {
-                                SectionTitle(stringResource(R.string.habit_archived))
-                            }
-                            items(archived, key = { "habit_${it.key}" }) { habit ->
-                                HabitCard(
-                                    habit = habit,
-                                    onEdit = {
-                                        editingHabit = habit
-                                        draftHabitStatement = habit.statement
-                                    },
-                                    onRetire = null,
-                                    onHistory = {
-                                        viewModel.loadHabitHistory(habit.key)
-                                        habitHistory = habit
-                                    }
+                            items(profileClues, key = { it.id }) { clue ->
+                                ProfileClueCard(
+                                    clue = clue,
+                                    onConfirm = { viewModel.confirmProfileClue(clue) },
+                                    onIgnore = { viewModel.ignoreProfileClue(clue) }
                                 )
                             }
                         }
                     }
-
-                    else -> {
-                        if (profileClues.isEmpty()) {
-                            item { EmptyText(stringResource(R.string.clue_empty)) }
-                        }
-                        items(profileClues, key = { it.id }) { clue ->
-                            ProfileClueCard(
-                                clue = clue,
-                                onConfirm = { viewModel.confirmProfileClue(clue) },
-                                onIgnore = { viewModel.ignoreProfileClue(clue) }
-                            )
-                        }
-                    }
+                    item { Spacer(modifier = Modifier.size(24.dp)) }
                 }
-                item { Spacer(modifier = Modifier.size(24.dp)) }
             }
         }
     }
@@ -553,9 +587,74 @@ fun MemoryScreen(
     }
 }
 
+/** 胶囊分段切换高度。 */
+private val CAPSULE_TAB_HEIGHT = 36.dp
+
+/**
+ * 顶部切换栏：胶囊形状的分段控件。
+ *
+ * 选中项是一枚滑动的纸白胶囊，配灵记主色文字；容器用浅石色衬托，
+ * 替代 Material 默认的整条下划线 TabRow，与首页三页切换胶囊保持同一套视觉语言。
+ */
 @Composable
-private fun MemoryTab(selected: Boolean, labelRes: Int, onClick: () -> Unit) {
-    Tab(selected = selected, onClick = onClick, text = { Text(stringResource(labelRes)) })
+private fun CapsuleTabRow(
+    labels: List<Int>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .clip(RoundedCornerShape(percent = 50))
+            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f))
+            .padding(4.dp)
+    ) {
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val tabWidth = maxWidth / labels.size
+            val indicatorOffset by animateDpAsState(
+                targetValue = tabWidth * selectedIndex,
+                animationSpec = tween(durationMillis = 220),
+                label = "memoryTabIndicator"
+            )
+            Box(
+                modifier = Modifier
+                    .offset(x = indicatorOffset)
+                    .width(tabWidth)
+                    .height(CAPSULE_TAB_HEIGHT)
+                    .shadow(
+                        elevation = 1.dp,
+                        shape = RoundedCornerShape(percent = 50),
+                        clip = false
+                    )
+                    .clip(RoundedCornerShape(percent = 50))
+                    .background(MaterialTheme.colorScheme.surface)
+            )
+            Row(modifier = Modifier.fillMaxWidth()) {
+                labels.forEachIndexed { index, labelRes ->
+                    val selected = index == selectedIndex
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(CAPSULE_TAB_HEIGHT)
+                            .clip(RoundedCornerShape(percent = 50))
+                            .clickable { onSelect(index) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = stringResource(labelRes),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (selected) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable

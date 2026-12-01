@@ -16,20 +16,40 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * 历史对话查询工具：让 agent 能回看用户与灵记过往的对话，
+ * 历史对话查询工具：让 agent 能列出、检索并回看用户与灵记过往的对话，
  * 回答「上次我们聊过什么」「之前那个方案是什么」这类问题时不必只依赖记忆库。
  */
 object ConversationTools {
 
     private const val MAX_MESSAGE_CHARS = 1500
+    private const val MAX_SNIPPET_CHARS = 300
 
     private val timeFormat = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.CHINA)
 
     private fun formatTime(millis: Long): String = timeFormat.format(Date(millis))
 
+    /** LIKE 通配符转义，保证用户输入的关键词按字面匹配。 */
+    private fun escapeLike(text: String): String =
+        text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+    /** 长消息只截取关键词附近的片段，避免返回整段工具输出。 */
+    private fun snippet(content: String, keyword: String): String {
+        if (content.length <= MAX_SNIPPET_CHARS) return content
+        val index = content.indexOf(keyword, ignoreCase = true)
+        if (index < 0) return content.take(MAX_SNIPPET_CHARS) + "…"
+        val start = (index - MAX_SNIPPET_CHARS / 3).coerceAtLeast(0)
+        val end = (start + MAX_SNIPPET_CHARS).coerceAtMost(content.length)
+        return buildString {
+            if (start > 0) append('…')
+            append(content, start, end)
+            if (end < content.length) append('…')
+        }
+    }
+
     fun create(dao: HomeChatDao): List<Tool> = listOf(
         ListConversations(dao),
-        GetConversation(dao)
+        GetConversation(dao),
+        SearchConversations(dao)
     )
 
     private class ListConversations(private val dao: HomeChatDao) : Tool {
@@ -115,6 +135,61 @@ object ConversationTools {
                             "role" to msg.role
                             "time" to formatTime(msg.timestamp)
                             "content" to msg.content.take(MAX_MESSAGE_CHARS)
+                        }
+                    }
+                }
+            }.toString()
+        }
+    }
+
+    private class SearchConversations(private val dao: HomeChatDao) : Tool {
+        override val name = "search_conversations"
+        override val description = "按关键词搜索用户与灵记的历史聊天记录（跨会话），返回匹配消息所在的对话 id、标题、角色、时间与内容片段。" +
+            "用户提到「上次 / 之前 / 我说过」但不确定在哪次对话时，先用本工具按关键词搜索，再用 get_conversation 读取完整上下文。"
+
+        override val parameters: JsonObject = buildJsonObject {
+            "type" to "object"
+            "properties" to buildJsonObject {
+                "keyword" to buildJsonObject {
+                    "type" to "string"
+                    "description" to "要搜索的关键词或短语，按字面匹配"
+                }
+                "conversation_id" to buildJsonObject {
+                    "type" to "string"
+                    "description" to "可选：限定在某个对话内搜索，id 来自 list_conversations"
+                }
+                "limit" to buildJsonObject {
+                    "type" to "integer"
+                    "description" to "最多返回多少条消息，默认 20，范围 1~50"
+                }
+            }
+            "required" to buildJsonArray { +"keyword" }
+        }
+
+        override suspend fun execute(params: JsonObject): String {
+            val keyword = params.paramString("keyword")?.trim().orEmpty()
+            if (keyword.isEmpty()) return missingParameter("keyword")
+            val limit = (params.paramInt("limit") ?: 20).coerceIn(1, 50)
+            val conversationId = params.paramString("conversation_id")?.trim()?.takeIf { it.isNotEmpty() }
+            val messages = dao.searchMessages("%${escapeLike(keyword)}%", conversationId, limit)
+            if (messages.isEmpty()) {
+                return buildJsonObject {
+                    "count" to 0
+                    "message" to "没有找到包含「$keyword」的聊天记录"
+                }.toString()
+            }
+            val titles = dao.getConversationsOnce().associate { it.id to it.title }
+            return buildJsonObject {
+                "count" to messages.size
+                "results" to buildJsonArray {
+                    messages.forEach { msg ->
+                        +buildJsonObject {
+                            "conversation_id" to msg.conversation_id
+                            "conversation_title" to (titles[msg.conversation_id] ?: "")
+                            "message_id" to msg.id
+                            "role" to msg.role
+                            "time" to formatTime(msg.timestamp)
+                            "content" to snippet(msg.content, keyword)
                         }
                     }
                 }

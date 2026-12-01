@@ -53,7 +53,7 @@ class ScopedToolRegistry(
 
     companion object {
         /** 单笔记 Agent 可用的工具（排除 list/create/delete_subject + summarize_all_notes + insert_img + update_aggregated_note）。
-         *  记忆是全局能力，单笔记模式下同样可记可回忆。 */
+         *  记忆与历史聊天是全局能力，单笔记模式下同样可记、可回忆、可检索。 */
         val SINGLE_NOTE_TOOLS = setOf(
             "get_subject", "rename_subject",
             "list_pages", "get_page", "create_page", "update_page", "delete_page", "edit_replace",
@@ -64,6 +64,7 @@ class ScopedToolRegistry(
             "get_page_index", "search_pages",
             "remember", "search_memory", "forget_memory",
             "query_diary", "search_habits", "revise_habit", "retire_habit",
+            "list_conversations", "get_conversation", "search_conversations",
             "notice", "list_notices", "cancel_notice"
         )
     }

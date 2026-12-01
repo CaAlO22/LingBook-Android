@@ -27,10 +27,12 @@ import com.lingji.app.data.file.PdfImportResult
 import com.lingji.app.data.share.SharedContentReader
 import com.lingji.app.data.share.SharedPayload
 import com.lingji.app.ui.components.UpdateDialog
+import com.lingji.app.ui.components.StartupPermissionDialog
 import com.lingji.app.ui.navigation.LingjiNavigation
 import com.lingji.app.ui.theme.LingjiTheme
 import com.lingji.app.ui.components.ObserveImeHeight
 import com.lingji.app.ui.viewmodel.NoticePermissionViewModel
+import com.lingji.app.ui.viewmodel.StartupPermissionViewModel
 import com.lingji.app.ui.viewmodel.UpdateViewModel
 import com.lingji.app.data.phone.ScreenCaptureManager
 import com.lingji.app.data.agent.AgentRunStatusStore
@@ -50,8 +52,8 @@ class MainActivity : ComponentActivity() {
     @Inject lateinit var sharedContentReader: SharedContentReader
     @Inject lateinit var fileManager: FileManager
 
-    // 信息岛：点助理提醒通知直达首页助理动态
-    private val openNoticeInbox = MutableStateFlow(false)
+    // 信息岛：点助理通知直达对应的主动会话
+    private val openNoticeConversation = MutableStateFlow<String?>(null)
 
     // 信息岛：系统分享——暂存待处理的分享内容，交给 Compose 层消费后清空
     private val sharedPayload = MutableStateFlow<SharedPayload?>(null)
@@ -128,6 +130,21 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
+                    // 信息岛：3.0 更新后的一次性权限体检——版本号变化时检查核心权限，缺失则引导开启。
+                    val startupPermissionViewModel: StartupPermissionViewModel = hiltViewModel()
+                    val permissionGuideVisible by startupPermissionViewModel.visible.collectAsState()
+                    val permissionGuideItems by startupPermissionViewModel.items.collectAsState()
+                    androidx.compose.runtime.LaunchedEffect(Unit) {
+                        startupPermissionViewModel.onAppOpened()
+                    }
+                    if (permissionGuideVisible) {
+                        StartupPermissionDialog(
+                            items = permissionGuideItems,
+                            onDismiss = { startupPermissionViewModel.dismiss() },
+                            onRefresh = { startupPermissionViewModel.refresh() }
+                        )
+                    }
+
                     val capturePending by screenCaptureManager.requestPending.collectAsState()
                     val captureLauncher = rememberLauncherForActivityResult(
                         ActivityResultContracts.StartActivityForResult()
@@ -161,8 +178,8 @@ class MainActivity : ComponentActivity() {
 
                     LingjiNavigation(
                         updateViewModel = updateViewModel,
-                        openNoticeInbox = openNoticeInbox.collectAsState().value,
-                        onNoticeInboxConsumed = { openNoticeInbox.value = false },
+                        openNoticeConversation = openNoticeConversation.collectAsState().value,
+                        onNoticeConversationConsumed = { openNoticeConversation.value = null },
                         sharedPayload = pendingShare,
                         onSharedPayloadConsumed = { sharedPayload.value = null }
                     )
@@ -190,10 +207,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIntent(intent: android.content.Intent?) {
-        if (intent?.getBooleanExtra(com.lingji.app.data.reminder.NoticeScheduler.EXTRA_OPEN_INBOX, false) == true) {
-            openNoticeInbox.value = true
-            intent.removeExtra(com.lingji.app.data.reminder.NoticeScheduler.EXTRA_OPEN_INBOX)
-        }
+        val target = intent ?: return
+        val conversationId = target.getStringExtra(
+            com.lingji.app.data.reminder.NoticeScheduler.EXTRA_OPEN_CONVERSATION
+        ) ?: return
+        openNoticeConversation.value = conversationId
+        target.removeExtra(com.lingji.app.data.reminder.NoticeScheduler.EXTRA_OPEN_CONVERSATION)
     }
 
     /** 信息岛：系统分享——PDF 导入为笔记本，其余内容继续交给 Agent。 */

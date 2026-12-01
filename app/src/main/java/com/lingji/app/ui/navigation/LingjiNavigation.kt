@@ -52,10 +52,12 @@ import com.lingji.app.ui.screens.FragmentSubjectScreen
 import com.lingji.app.ui.viewmodel.AiIslandLine
 import com.lingji.app.ui.viewmodel.UpdateViewModel
 import com.lingji.app.ui.screens.NotebookSubjectScreen
+import com.lingji.app.ui.screens.SettingsPage
 import com.lingji.app.ui.screens.SettingsScreen
 import com.lingji.app.ui.screens.SubjectGalleryScreen
 import com.lingji.app.ui.screens.TodoSubjectScreen
 import com.lingji.app.ui.screens.WorkflowEditScreen
+import com.lingji.app.ui.screens.WorkflowHistoryScreen
 import com.lingji.app.ui.screens.WorkflowListScreen
 import com.lingji.app.ui.screens.WorkflowRunScreen
 import com.lingji.app.ui.screens.MemoryScreen
@@ -252,8 +254,8 @@ private fun DeviceRoundedPage(radius: Dp, content: @Composable () -> Unit) {
 @Composable
 fun LingjiNavigation(
     updateViewModel: UpdateViewModel,
-    openNoticeInbox: Boolean = false,
-    onNoticeInboxConsumed: () -> Unit = {},
+    openNoticeConversation: String? = null,
+    onNoticeConversationConsumed: () -> Unit = {},
     sharedPayload: SharedPayload? = null,
     onSharedPayloadConsumed: () -> Unit = {}
 ) {
@@ -277,9 +279,9 @@ fun LingjiNavigation(
             }
         }
     }
-    // 信息岛：点助理提醒通知时无论当前在哪个二级页，都先回到首页再打开提醒列表
-    LaunchedEffect(openNoticeInbox) {
-        if (openNoticeInbox) navController.popBackStack("gallery", inclusive = false)
+    // 信息岛：点助理通知时无论当前在哪个二级页，都先回到首页再打开对应主动会话
+    LaunchedEffect(openNoticeConversation) {
+        if (!openNoticeConversation.isNullOrBlank()) navController.popBackStack("gallery", inclusive = false)
     }
     // 信息岛：是否手势导航——手势返回没有应用内按下记录，用于决定返回终点
     val context = LocalContext.current
@@ -458,8 +460,8 @@ fun LingjiNavigation(
                             navController.navigate("folder/$folderId")
                         },
                         onOpenSettings = { navController.navigate("settings") },
-                        openNoticeInbox = openNoticeInbox,
-                        onNoticeInboxConsumed = onNoticeInboxConsumed
+                        openNoticeConversation = openNoticeConversation,
+                        onNoticeConversationConsumed = onNoticeConversationConsumed
                     )
                 }
             }
@@ -512,16 +514,22 @@ fun LingjiNavigation(
                     )
                 }
             }
-            composable("settings") {
-                DeviceRoundedPage(deviceCornerRadius) {
-                    SettingsScreen(
-                        viewModel = viewModel,
-                        updateViewModel = updateViewModel,
-                        onBack = { navController.popBackStack() },
-                        onOpenWorkflows = { navController.navigate("workflows") },
-                        onOpenMemories = { navController.navigate("memories") },
-                        onOpenMcp = { navController.navigate("mcp") }
-                    )
+            // 设置索引与四个二级页各自是一个路由：转场直接复用 NavHost 的
+            // 点击处放大进入 + 缩回退出，返回手势也走同一套预测动画。
+            SettingsPage.values().forEach { settingsPage ->
+                composable(settingsPage.route) {
+                    DeviceRoundedPage(deviceCornerRadius) {
+                        SettingsScreen(
+                            viewModel = viewModel,
+                            updateViewModel = updateViewModel,
+                            page = settingsPage,
+                            onBack = { navController.popBackStack() },
+                            onOpenPage = { target -> navController.navigate(target.route) },
+                            onOpenWorkflows = { navController.navigate("workflows") },
+                            onOpenMemories = { navController.navigate("memories") },
+                            onOpenMcp = { navController.navigate("mcp") }
+                        )
+                    }
                 }
             }
             composable("memories") {
@@ -539,6 +547,15 @@ fun LingjiNavigation(
                     WorkflowListScreen(
                         onBack = { navController.popBackStack() },
                         onEdit = { id -> navController.navigate("workflow_edit/${id ?: "-"}") },
+                        onOpenRun = { runId -> navController.navigate("workflow_run/$runId") },
+                        onOpenHistory = { navController.navigate("workflow_history") }
+                    )
+                }
+            }
+            composable("workflow_history") {
+                DeviceRoundedPage(deviceCornerRadius) {
+                    WorkflowHistoryScreen(
+                        onBack = { navController.popBackStack() },
                         onOpenRun = { runId -> navController.navigate("workflow_run/$runId") }
                     )
                 }
@@ -583,7 +600,20 @@ fun LingjiNavigation(
             lines = if (uiState.isProcessing) {
                 uiState.aiIslandLines
             } else {
-                listOf(AiIslandLine("【${uiState.workflowTaskName}】中的【${uiState.workflowNodeName}】"))
+                buildList {
+                    add(AiIslandLine("【${uiState.workflowTaskName}】中的【${uiState.workflowNodeName}】"))
+                    // 最近一步耗时（如截屏延时），让用户知道慢在哪一步
+                    if (uiState.workflowDetail.isNotBlank()) {
+                        add(AiIslandLine(uiState.workflowDetail))
+                    }
+                    // 节点内模型的思考与输出：与普通 Agent 一样分流展示
+                    if (uiState.workflowReasoningLine.isNotBlank()) {
+                        add(AiIslandLine(uiState.workflowReasoningLine, isReasoning = true))
+                    }
+                    if (uiState.workflowOutputLine.isNotBlank()) {
+                        add(AiIslandLine(uiState.workflowOutputLine))
+                    }
+                }
             },
             onStop = { viewModel.stopAiProcessing() },
             showStop = uiState.isProcessing,

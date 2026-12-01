@@ -23,6 +23,7 @@ import com.lingji.app.domain.dream.HabitPolicy
 import com.lingji.app.domain.dream.HabitProposalError
 import com.lingji.app.domain.dream.HabitProposalException
 import com.lingji.app.domain.dream.ImpressionPolicy
+import com.lingji.app.domain.model.toAISettings
 import kotlinx.coroutines.sync.withLock
 import java.time.DayOfWeek
 import java.time.LocalDate
@@ -54,7 +55,11 @@ class DeepSleepCoordinator @Inject constructor(
     suspend fun run(now: Long = System.currentTimeMillis()): DeepSleepRunResult = executionGate.mutex.withLock {
         val settings = settingsRepository.getSettingsOnce()
         if (!settings.dreamEnabled) return DeepSleepRunResult.Skipped("dream 已关闭")
-        if (settings.apiKey.isBlank() || settings.baseUrl.isBlank() || settings.modelName.isBlank()) {
+        // 信息岛：后台整理优先用辅助模型，降低主模型成本；辅助模型不可用时回退主模型
+        val dreamSettings = settings.assistantModel?.toAISettings(settings.agentTemperature)
+            ?.takeIf { it.apiKey.isNotBlank() && it.baseUrl.isNotBlank() && it.modelName.isNotBlank() }
+            ?: settings
+        if (dreamSettings.apiKey.isBlank() || dreamSettings.baseUrl.isBlank() || dreamSettings.modelName.isBlank()) {
             return DeepSleepRunResult.Skipped("AI 未配置")
         }
         val state = stateDao.getOnce() ?: DreamStateEntity(
@@ -84,8 +89,8 @@ class DeepSleepCoordinator @Inject constructor(
             },
             mergeCandidates = mergeCandidates
         )
-        val raw = llmService.generate(prompt, settings, systemPrompt = DreamPrompt.deepSleepSystem)
-        val output = parseWithOneRepair(raw, prompt, settings)
+        val raw = llmService.generate(prompt, dreamSettings, systemPrompt = DreamPrompt.deepSleepSystem)
+        val output = parseWithOneRepair(raw, prompt, dreamSettings)
         val validDiaryDates = diaries.map { it.date }.toSet()
         val weekKey = today.with(DayOfWeek.MONDAY).toString()
 
@@ -95,8 +100,8 @@ class DeepSleepCoordinator @Inject constructor(
             val repair = "上一次 deep_sleep 输出被应用闸门拒绝。请只重新输出完整 JSON 对象，不要解释。\n" +
                 "结构化错误：${gson.toJson(identity.errors)}\n" +
                 "有 candidates 时必须复用候选 key 改为 touch/revise；证据不足就删除该提案。\n\n$prompt"
-            val repairedRaw = llmService.generate(repair, settings, systemPrompt = DreamPrompt.deepSleepSystem)
-            val repaired = parseWithOneRepair(repairedRaw, repair, settings)
+            val repairedRaw = llmService.generate(repair, dreamSettings, systemPrompt = DreamPrompt.deepSleepSystem)
+            val repaired = parseWithOneRepair(repairedRaw, repair, dreamSettings)
             persist(repaired, validDiaryDates, weekKey, now)
         }
         DeepSleepRunResult.Completed(result.habits, result.profileClues, result.impressions)

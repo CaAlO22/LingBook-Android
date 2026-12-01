@@ -5,6 +5,7 @@ import com.lingji.app.data.db.dao.WorkflowDao
 import com.lingji.app.data.db.dao.WorkflowRunDao
 import com.lingji.app.data.db.entities.AgentWorkflowEntity
 import com.lingji.app.data.db.entities.WorkflowNodeEntity
+import com.lingji.app.data.phone.ScreenCaptureManager
 import com.lingji.app.data.remote.LLMService
 import com.lingji.app.data.reminder.NoticeScheduler
 import com.lingji.app.data.repository.SettingsRepository
@@ -12,6 +13,7 @@ import com.lingji.app.domain.tool.ToolRegistry
 import com.lingji.app.domain.tool.image.ConversationImageStore
 import io.mockk.coEvery
 import io.mockk.coVerify
+import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
@@ -49,6 +51,9 @@ class WorkflowRunnerInputTest {
         coEvery { workflowDao.getNodesOnce("w1") } returns listOf(node)
         // 后台执行协程启动后直接读到空运行并退出，不依赖模型或 Android 环境。
         coEvery { runDao.getByIdOnce(any()) } returns null
+        // 信息岛：工作流启动前会校验屏幕共享，单测里直接视为已授权。
+        val captureManager = mockk<ScreenCaptureManager>(relaxed = true)
+        every { captureManager.isCapturing } returns true
         val runner = WorkflowRunner(
             llmService = mockk(relaxed = true),
             settingsRepository = mockk<SettingsRepository>(relaxed = true),
@@ -57,7 +62,8 @@ class WorkflowRunnerInputTest {
             runDao = runDao,
             noticeScheduler = mockk<NoticeScheduler>(relaxed = true),
             agentRunStatusStore = mockk<AgentRunStatusStore>(relaxed = true),
-            imageStore = mockk<ConversationImageStore>(relaxed = true)
+            imageStore = mockk<ConversationImageStore>(relaxed = true),
+            screenCaptureManager = captureManager
         )
         val started = async(start = CoroutineStart.UNDISPATCHED) { runner.runStarted.first() }
 

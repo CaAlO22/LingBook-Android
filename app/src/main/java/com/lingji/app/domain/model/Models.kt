@@ -11,6 +11,14 @@ enum class HorizontalSwipeAction { NONE, TOGGLE_PREVIEW, CHANGE_PAGE }
 enum class HomePageMode { LINGENT, CARD_LIST, AGGREGATION }
 
 /**
+ * 应用内免打扰的生效方式。
+ *
+ * - [SCHEDULED]：定时模式，只在设定的开始到结束时间之间免打扰。
+ * - [INDEFINITE]：不定时模式，开启后一直免打扰，直到用户手动关闭。
+ */
+enum class DndMode { SCHEDULED, INDEFINITE }
+
+/**
  * 思考程度。
  *
  * 各家模型对“思考”的粒度不同：有的只能开关（[ON]），有的提供多档强度。
@@ -79,8 +87,10 @@ data class AISettings(
     val chatSayEnabled: Boolean = true,
     /** 紧急级主动消息开关。 */
     val urgentSayEnabled: Boolean = true,
-    /** 应用内免打扰时段。 */
+    /** 应用内免打扰。 */
     val dndEnabled: Boolean = false,
+    /** 免打扰生效方式：定时时段或不定时（直到手动关闭）。 */
+    val dndMode: DndMode = DndMode.SCHEDULED,
     val dndStartMinutes: Int = 22 * 60,
     val dndEndMinutes: Int = 8 * 60,
     /** 停笔后多久触发一次 dream，默认 30 分钟。 */

@@ -96,6 +96,7 @@ import com.lingji.app.ui.components.NotebookPageEditor
 import com.lingji.app.ui.components.PageChatBar
 import com.lingji.app.ui.components.rememberNotebookPageEditorHostState
 import com.lingji.app.ui.components.PageImagePicker
+import com.lingji.app.util.ImageDataUri
 import com.lingji.app.ui.components.PageIndexEditorDialog
 import com.lingji.app.ui.components.TimeDisplay
 import com.lingji.app.ui.components.rememberImagePickerState
@@ -122,9 +123,16 @@ fun NotebookSubjectScreen(
     onBack: () -> Unit
 ) {
     val uiState by viewModel.uiState.collectAsState()
-    val liveSubject = remember(uiState.subjects, subject.id) {
+    val listedSubject = remember(uiState.subjects, subject.id) {
         uiState.subjects.find { it.id == subject.id } ?: subject
     }
+    // 信息岛：首页列表为了省内存只带页面摘要（不含 Base64 正文），
+    // 这里单独订阅当前笔记的完整数据，正文到齐前先用列表里的元数据占位。
+    // 注意 Flow 必须 remember：watchSubject 每次调用都会新建 Flow，直接写进 collectAsState
+    // 会让每次重组都重新订阅并重查全部页面，大 PDF 笔记会因此反复分配正文直至 OOM。
+    val subjectFlow = remember(subject.id) { viewModel.watchSubject(subject.id) }
+    val fullSubject by subjectFlow.collectAsState(initial = null)
+    val liveSubject = fullSubject ?: listedSubject
     val pages = liveSubject.pages ?: emptyList()
 
     var currentPageId by remember(subject.id) {
@@ -500,7 +508,12 @@ fun NotebookSubjectScreen(
                             ?: stringResource(R.string.unnamed_page),
                         targetContent = currentPage?.content ?: "",
                         noteTitle = liveSubject.title,
-                        noteContent = liveSubject.fullNoteContent(),
+                        // 信息岛：聊天栏只需要「整本是否有内容」，不可在组合期拼接整本正文
+                        // （PDF 笔记的页面正文是 Base64 图片，拼接可达数十 MB，直接 OOM）。
+                        noteContentAvailable = liveSubject.pages.orEmpty().isNotEmpty() ||
+                            liveSubject.aggregatedNote.isNotBlank() ||
+                            liveSubject.fragments.isNotEmpty() ||
+                            liveSubject.todoItems.isNotEmpty(),
                         enableScopeToggle = true,
                         conversationHistory = chatHistory,
                         currentAnswer = chatAnswer,
@@ -673,10 +686,15 @@ fun NotebookSubjectScreen(
     }
 
     showImagePickerForPage?.let { page ->
+        val target = currentPage ?: page
+        // 信息岛：按页面剩余空间决定压缩目标，避免单张大图把整页顶到上限而插不进去
+        val remainingChars = (MAX_NOTEBOOK_PAGE_CONTENT_CHARS - target.content.length - 64).coerceAtLeast(0)
+        // base64 字符数约为压缩后字节数的 4/3；页面快满时哪怕压到很小也先尝试插入
+        val maxImageBytes = (remainingChars * 3 / 4).coerceIn(24_000, ImageDataUri.DEFAULT_MAX_BYTES)
         PageImagePicker(
             state = imagePickerState,
+            maxImageBytes = maxImageBytes,
             onImagePicked = { base64 ->
-                val target = currentPage ?: page
                 val cursor = editorHostState.cursorPosition.coerceIn(0, target.content.length)
                 val before = target.content.take(cursor)
                 val after = target.content.drop(cursor)

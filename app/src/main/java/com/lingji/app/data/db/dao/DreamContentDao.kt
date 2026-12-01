@@ -18,7 +18,7 @@ interface DreamContentDao {
     @Query("SELECT id, content AS text, updatedAt FROM todo_items WHERE updatedAt > :since AND updatedAt <= :snapshotAt ORDER BY updatedAt ASC")
     suspend fun todosSince(since: Long, snapshotAt: Long): List<DreamTextRow>
 
-    @Query("SELECT id, content AS text, updatedAt FROM home_messages WHERE updatedAt > :since AND updatedAt <= :snapshotAt AND role IN ('user','assistant') AND conversation_id != 'agent-notice-inbox' ORDER BY updatedAt ASC")
+    @Query("SELECT id, content AS text, updatedAt FROM home_messages WHERE updatedAt > :since AND updatedAt <= :snapshotAt AND role IN ('user','assistant') AND conversation_id != 'agent-notice-inbox' AND conversation_id NOT LIKE 'proactive:%' ORDER BY updatedAt ASC")
     suspend fun messagesSince(since: Long, snapshotAt: Long): List<DreamTextRow>
 
     @Query("SELECT id, name || char(10) || description AS text, updatedAt FROM agent_workflows WHERE updatedAt > :since AND updatedAt <= :snapshotAt ORDER BY updatedAt ASC")
@@ -34,7 +34,7 @@ interface DreamContentDao {
     @Query("SELECT id, content AS text, COALESCE(timestamp, 0) AS updatedAt FROM home_fragments WHERE COALESCE(timestamp, 0) > :since AND COALESCE(timestamp, 0) <= :snapshotAt ORDER BY timestamp ASC")
     suspend fun homeFragmentsSince(since: Long, snapshotAt: Long): List<DreamTextRow>
 
-    @Query("SELECT MAX(ts) FROM (SELECT updatedAt AS ts FROM subjects UNION ALL SELECT updatedAt FROM notebook_pages UNION ALL SELECT updatedAt FROM fragments UNION ALL SELECT updatedAt FROM todo_items UNION ALL SELECT updatedAt FROM home_messages WHERE conversation_id != 'agent-notice-inbox' UNION ALL SELECT timestamp FROM home_fragments UNION ALL SELECT updatedAt FROM agent_workflows UNION ALL SELECT updatedAt FROM workflow_runs UNION ALL SELECT timestamp FROM workflow_run_messages)")
+    @Query("SELECT MAX(ts) FROM (SELECT updatedAt AS ts FROM subjects UNION ALL SELECT updatedAt FROM notebook_pages UNION ALL SELECT updatedAt FROM fragments UNION ALL SELECT updatedAt FROM todo_items UNION ALL SELECT updatedAt FROM home_messages WHERE conversation_id != 'agent-notice-inbox' AND conversation_id NOT LIKE 'proactive:%' UNION ALL SELECT timestamp FROM home_fragments UNION ALL SELECT updatedAt FROM agent_workflows UNION ALL SELECT updatedAt FROM workflow_runs UNION ALL SELECT timestamp FROM workflow_run_messages)")
     suspend fun latestContentAt(): Long?
 
     @Query("SELECT title || char(10) || aggregatedNote || char(10) || studyPlan AS text FROM subjects WHERE updatedAt > :since")
@@ -49,7 +49,7 @@ interface DreamContentDao {
     @Query("SELECT content AS text FROM todo_items WHERE updatedAt > :since")
     suspend fun recentTodoText(since: Long): List<DreamTextOnlyRow>
 
-    @Query("SELECT content AS text FROM home_messages WHERE updatedAt > :since AND role IN ('user','assistant') AND conversation_id != 'agent-notice-inbox'")
+    @Query("SELECT content AS text FROM home_messages WHERE updatedAt > :since AND role IN ('user','assistant') AND conversation_id != 'agent-notice-inbox' AND conversation_id NOT LIKE 'proactive:%'")
     suspend fun recentMessageText(since: Long): List<DreamTextOnlyRow>
 }
 

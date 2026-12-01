@@ -3,8 +3,9 @@ package com.lingji.app.domain.tool.phone
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.provider.Settings
 import com.google.gson.JsonObject
+import com.lingji.app.data.phone.AgentOverlayController
+import com.lingji.app.data.phone.AgentSettingsRequest
 import com.lingji.app.data.phone.ScreenCaptureManager
 import com.lingji.app.data.repository.SettingsRepository
 import com.lingji.app.domain.tool.Tool
@@ -28,13 +29,15 @@ object PhoneTools {
         context: Context,
         imageStore: ConversationImageStore,
         settingsRepository: SettingsRepository,
-        captureManager: ScreenCaptureManager
+        captureManager: ScreenCaptureManager,
+        overlayController: AgentOverlayController
     ): List<Tool> = listOf(
-        OpenApp(context),
+        // 信息岛：手机操作前先要屏幕共享权限，避免在看不到屏幕时盲操作
+        RequireScreenCapture(OpenApp(context), captureManager),
         Dial(context),
         ShareText(context),
         OpenSettings(context)
-    ) + ScreenTools.create(captureManager) + listOf(
+    ) + ScreenTools.create(captureManager, overlayController) + listOf(
         ScreenshotTool(captureManager, imageStore, settingsRepository)
     )
 
@@ -149,9 +152,12 @@ object PhoneTools {
 
     private class OpenSettings(private val context: Context) : Tool {
         override val name = "open_settings"
-        override val description = "打开系统设置页。page 可选：accessibility（无障碍，开启灵记屏幕操控权限）、" +
+        override val description = "在聊天中为用户准备一个「前往设置」按钮。page 可选：accessibility（无障碍，开启灵记屏幕操控权限）、" +
             "battery（电池优化）、app_details（灵记应用详情，自启动/权限管理）、wifi、bluetooth、display、sound、" +
-            "storage、location、date、notification、developer。引导用户授权时优先用本工具直接跳转。"
+            "storage、location、date、notification、developer。本工具不会立即跳转：" +
+            "调用后按钮会出现在输入框上方，由用户读完你的说明后自己点击前往。" +
+            "因此调用后必须先用通俗的话说清「到该页面要找到什么、打开哪个开关」，并提醒用户点按钮前往，" +
+            "不要说「我已经跳到设置」或「设置页面已打开」。"
         override val parameters: JsonObject = buildJsonObject {
             "type" to "object"
             "properties" to buildJsonObject {
@@ -169,30 +175,48 @@ object PhoneTools {
 
         override suspend fun execute(params: JsonObject): String {
             val page = params.paramString("page") ?: return missingParameter("page")
-            val intent = when (page) {
-                "accessibility" -> Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-                "battery" -> Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-                "app_details" -> Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
-                "wifi" -> Intent(Settings.ACTION_WIFI_SETTINGS)
-                "bluetooth" -> Intent(Settings.ACTION_BLUETOOTH_SETTINGS)
-                "display" -> Intent(Settings.ACTION_DISPLAY_SETTINGS)
-                "sound" -> Intent(Settings.ACTION_SOUND_SETTINGS)
-                "storage" -> Intent(Settings.ACTION_INTERNAL_STORAGE_SETTINGS)
-                "location" -> Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)
-                "date" -> Intent(Settings.ACTION_DATE_SETTINGS)
-                "notification" -> Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-                "developer" -> Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)
-                else -> return toolError(
+            if (AgentSettingsRequest.intent(context, page) == null) {
+                return toolError(
                     ToolErrorCode.INVALID_PARAMETER,
                     "未知设置页：$page",
                     "suggestion" to "从 description 列出的 page 中选择"
                 )
             }
-            return if (launch(context, intent)) {
-                buildJsonObject { "success" to true; "page" to page }.toString()
-            } else {
-                toolError(ToolErrorCode.EXECUTION_FAILED, "无法打开该设置页", "suggestion" to "改用 app_details 页手动查找")
-            }
+            AgentSettingsRequest.request(page)
+            return buildJsonObject {
+                "success" to true
+                "page" to page
+                "requires_user_action" to true
+                "note" to "「前往设置」按钮已展示给用户，等用户点击后才会跳转；请先说明到了该页面要做什么，不要声称已打开设置"
+            }.toString()
         }
+    }
+}
+
+/**
+ * 信息岛：手机操作的屏幕共享前置校验。
+ *
+ * 没有屏幕捕获时，agent 只能凭控件树盲点，页面切换后看不到结果，表现为长时间空转。
+ * 这里在真正操作前拦住并弹出授权说明，等用户允许后再执行；open_settings 不包裹，
+ * 否则连引导用户去开启权限都会失败。
+ */
+internal class RequireScreenCapture(
+    private val delegate: Tool,
+    private val captureManager: ScreenCaptureManager
+) : Tool {
+
+    override val name: String get() = delegate.name
+    override val description: String get() = delegate.description
+    override val parameters: JsonObject get() = delegate.parameters
+
+    override suspend fun execute(params: JsonObject): String {
+        if (!captureManager.isCapturing && !captureManager.awaitConsent()) {
+            return toolError(
+                ToolErrorCode.SCREEN_CAPTURE_DISABLED,
+                "手机操作前需要先开启屏幕共享（当前未授权）",
+                "suggestion" to "请用户在弹窗中允许屏幕共享，授权完成后重试；授权前不要继续盲操作"
+            )
+        }
+        return delegate.execute(params)
     }
 }

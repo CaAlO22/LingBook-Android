@@ -39,7 +39,7 @@ class NoticeScheduler @Inject constructor(
 
     companion object {
         const val EXTRA_ID = "notice_id"
-        const val EXTRA_OPEN_INBOX = "open_notice_inbox"
+        const val EXTRA_OPEN_CONVERSATION = "open_notice_conversation"
         private const val CHANNEL_ID = "agent_notices"
         private const val TAG = "AgentNotice"
         // 执行服务单次超时 150s，超过该阈值仍为 running 视为被系统强停遗留
@@ -138,20 +138,21 @@ class NoticeScheduler @Inject constructor(
         )
     }
 
-    fun notifyResult(title: String, text: String) {
-        notify(notificationId = ("notice-result:${System.currentTimeMillis()}").hashCode(), title = title, text = text)
+    fun notifyResult(title: String, text: String, conversationId: String? = null) {
+        notify(notificationId = ("notice-result:${System.currentTimeMillis()}").hashCode(), title = title, text = text, conversationId = conversationId)
     }
 
     /** 灵记想说：闲聊与紧急共用通知渠道，标题区分级别。 */
-    fun notifyProactive(urgent: Boolean, text: String) {
+    fun notifyProactive(urgent: Boolean, text: String, conversationId: String) {
         notify(
             notificationId = ("say:${System.currentTimeMillis()}:${text.hashCode()}").hashCode(),
             title = context.getString(if (urgent) R.string.say_urgent_title else R.string.say_chat_title),
-            text = text
+            text = text,
+            conversationId = conversationId
         )
     }
 
-    private fun notify(notificationId: Int, title: String, text: String) {
+    private fun notify(notificationId: Int, title: String, text: String, conversationId: String? = null) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
@@ -162,8 +163,8 @@ class NoticeScheduler @Inject constructor(
         ensureChannel()
         val tapIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            // 信息岛：点通知直接进首页助理动态，而不是停在首页卡片列表
-            putExtra(EXTRA_OPEN_INBOX, true)
+            // 信息岛：点通知直接打开对应的主动会话，而不是停在首页卡片列表
+            if (conversationId != null) putExtra(EXTRA_OPEN_CONVERSATION, conversationId)
         }
         val contentIntent = PendingIntent.getActivity(
             context,

@@ -34,4 +34,7 @@ object DeepSeekConfig : ProviderConfig {
     )
     override val authHeaderName = "Authorization"
     override val authHeaderPrefix = "Bearer "
+
+    /** DeepSeek 官方余额查询接口：GET https://api.deepseek.com/user/balance。 */
+    override val balancePath = "/user/balance"
 }

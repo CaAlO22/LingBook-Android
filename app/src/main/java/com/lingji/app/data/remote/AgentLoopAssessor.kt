@@ -30,9 +30,11 @@ object AgentLoopAssessor {
 - Agent 反复尝试同一失败操作没有变通（固着行为）
 
 请严格只回复一个 JSON 对象（不要 markdown 代码块包裹），格式如下：
-{"decision":"CONTINUE","reason":"简短说明（20字以内）","extra_steps":3}
+{"decision":"CONTINUE","reason":"简短说明（20字以内）","extra_steps":10}
 或
 {"decision":"STOP","reason":"简短说明（20字以内）","extra_steps":0}
+
+extra_steps 表示追加的工具调用轮数，取值范围 1~20，按剩余工作量给出。
 """.trimIndent()
 
     data class Assessment(
@@ -112,7 +114,7 @@ object AgentLoopAssessor {
             Assessment(
                 decision = if (decisionStr == "CONTINUE") Decision.CONTINUE else Decision.STOP,
                 reason = reason,
-                extraSteps = extraSteps.coerceIn(1, 10)
+                extraSteps = extraSteps.coerceIn(1, 20)
             )
         } catch (e: Exception) {
             null

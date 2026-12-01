@@ -6,12 +6,15 @@ import android.util.Base64
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -28,6 +31,7 @@ import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
@@ -55,6 +59,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
@@ -64,6 +69,7 @@ import coil.compose.AsyncImage
 import com.lingji.app.R
 import com.lingji.app.ui.components.MarkdownView
 import com.lingji.app.ui.components.ModeChip
+import com.lingji.app.ui.components.WorkflowMarkdownImages
 import com.lingji.app.ui.components.WorkflowMarkdownVisualTransformation
 import com.lingji.app.ui.viewmodel.WorkflowViewModel
 import kotlinx.coroutines.Dispatchers
@@ -72,6 +78,9 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -79,6 +88,7 @@ fun WorkflowListScreen(
     onBack: () -> Unit,
     onEdit: (String?) -> Unit,
     onOpenRun: (String) -> Unit,
+    onOpenHistory: () -> Unit,
     viewModel: WorkflowViewModel = hiltViewModel()
 ) {
     val workflows by viewModel.workflows.collectAsState()
@@ -105,6 +115,9 @@ fun WorkflowListScreen(
                     }
                 },
                 actions = {
+                    IconButton(onClick = onOpenHistory) {
+                        Icon(Icons.Default.History, contentDescription = stringResource(R.string.workflow_history))
+                    }
                     IconButton(onClick = { onEdit(null) }) {
                         Icon(Icons.Default.Add, contentDescription = stringResource(R.string.workflow_new))
                     }
@@ -219,6 +232,103 @@ fun WorkflowListScreen(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
+fun WorkflowHistoryScreen(
+    onBack: () -> Unit,
+    onOpenRun: (String) -> Unit,
+    viewModel: WorkflowViewModel = hiltViewModel()
+) {
+    val history by viewModel.history.collectAsState()
+    val message by viewModel.message.collectAsState()
+    val context = LocalContext.current
+    val timeFormat = remember { SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()) }
+
+    LaunchedEffect(Unit) { viewModel.loadHistory() }
+    LaunchedEffect(message) {
+        message?.let {
+            Toast.makeText(context, it, Toast.LENGTH_SHORT).show()
+            viewModel.consumeMessage()
+        }
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text(stringResource(R.string.workflow_history)) },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null)
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background
+                )
+            )
+        }
+    ) { padding ->
+        LazyColumn(
+            modifier = Modifier.fillMaxSize().padding(padding).padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            if (history.isEmpty()) {
+                item {
+                    Text(
+                        stringResource(R.string.workflow_history_empty),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 24.dp)
+                    )
+                }
+            }
+            items(history, key = { it.run.id }) { item ->
+                val run = item.run
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(item.workflowName, style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                stringResource(workflowStatusRes(run.status)) + " · " + run.currentNodeName,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                timeFormat.format(Date(run.updatedAt)),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            if (run.input.isNotBlank()) {
+                                Text(
+                                    run.input.replace('\n', ' ').take(60),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                        TextButton(onClick = { onOpenRun(run.id) }) {
+                            Text(stringResource(R.string.workflow_view))
+                        }
+                    }
+                }
+            }
+            item { androidx.compose.foundation.layout.Spacer(modifier = Modifier.size(24.dp)) }
+        }
+    }
+}
+
+@StringRes
+private fun workflowStatusRes(status: String): Int = when (status) {
+    "running" -> R.string.workflow_status_running
+    "paused" -> R.string.workflow_status_paused
+    "done" -> R.string.workflow_status_done
+    "aborted" -> R.string.workflow_status_aborted
+    else -> R.string.workflow_status_failed
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
 fun WorkflowEditScreen(
     workflowId: String?,
     onBack: () -> Unit,
@@ -235,6 +345,11 @@ fun WorkflowEditScreen(
     val markdownTransformation = remember(imagePlaceholder) {
         WorkflowMarkdownVisualTransformation(imagePlaceholder)
     }
+    // 信息岛：小屏 / 横屏下节点弹窗高度不足，内容统一放进可滚动区域，
+    // 避免「插入模板 / 添加图示」等按钮与帮助文案被挤出屏幕。
+    val configuration = LocalConfiguration.current
+    val compactDialog = configuration.screenHeightDp < 720
+    val dialogMaxHeight = (configuration.screenHeightDp.dp - 190.dp).coerceAtLeast(180.dp)
 
     LaunchedEffect(workflowId) { viewModel.openEditor(workflowId) }
     LaunchedEffect(message) {
@@ -414,7 +529,12 @@ fun WorkflowEditScreen(
             },
             title = { Text(stringResource(R.string.workflow_node_edit_title)) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier
+                        .heightIn(max = dialogMaxHeight)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     OutlinedTextField(
                         value = nodeDraft.name,
                         onValueChange = { nodeDraft = nodeDraft.copy(name = it) },
@@ -447,9 +567,22 @@ fun WorkflowEditScreen(
                             }
                         }
                     }
+                    // 操作按钮放在输入框上方：矮屏上正文一多也不会把「添加图示」挤出视野
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = {
+                            nodeDraft = nodeDraft.copy(markdown = com.lingji.app.domain.workflow.WorkflowMarkdown.TEMPLATE)
+                        }) {
+                            Text(stringResource(R.string.workflow_insert_template))
+                        }
+                        OutlinedButton(onClick = { imagePicker.launch("image/*") }) {
+                            Text(stringResource(R.string.workflow_add_image))
+                        }
+                    }
                     if (nodePreview) {
                         Surface(
-                            modifier = Modifier.fillMaxWidth().heightIn(min = 200.dp, max = 360.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 200.dp, max = if (compactDialog) 240.dp else 360.dp),
                             shape = RoundedCornerShape(8.dp),
                             color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
                         ) {
@@ -468,23 +601,17 @@ fun WorkflowEditScreen(
                     } else {
                         OutlinedTextField(
                             value = nodeDraft.markdown,
-                            onValueChange = { nodeDraft = nodeDraft.copy(markdown = it) },
+                            // 信息岛：图示占位符被删坏时立即整段移除残片，
+                            // 否则底层 base64 会直接铺进输入框导致卡死
+                            onValueChange = {
+                                nodeDraft = nodeDraft.copy(markdown = WorkflowMarkdownImages.removeBroken(it))
+                            },
                             label = { Text(stringResource(R.string.workflow_node_markdown_hint)) },
                             visualTransformation = markdownTransformation,
-                            minLines = 8,
-                            maxLines = 14,
+                            minLines = if (compactDialog) 5 else 8,
+                            maxLines = if (compactDialog) 9 else 14,
                             modifier = Modifier.fillMaxWidth()
                         )
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = {
-                            nodeDraft = nodeDraft.copy(markdown = com.lingji.app.domain.workflow.WorkflowMarkdown.TEMPLATE)
-                        }) {
-                            Text(stringResource(R.string.workflow_insert_template))
-                        }
-                        OutlinedButton(onClick = { imagePicker.launch("image/*") }) {
-                            Text(stringResource(R.string.workflow_add_image))
-                        }
                     }
                     Text(
                         stringResource(R.string.workflow_markdown_help),
@@ -522,11 +649,13 @@ fun WorkflowRunScreen(
 ) {
     val view by viewModel.runView.collectAsState()
     val message by viewModel.message.collectAsState()
+    val pollTick by viewModel.runPollTick.collectAsState()
     val context = LocalContext.current
     var answer by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
 
-    LaunchedEffect(runId) {
+    // 续聊会把已结束的运行重新置为 running，pollTick 变化时重新进入轮询
+    LaunchedEffect(runId, pollTick) {
         while (isActive) {
             viewModel.loadRun(runId)
             val status = viewModel.runView.value?.run?.status
@@ -560,18 +689,19 @@ fun WorkflowRunScreen(
             )
         }
     ) { padding ->
-        Column(modifier = Modifier.fillMaxSize().padding(padding).padding(horizontal = 16.dp)) {
+        // 信息岛：键盘弹出时整页随 IME 上抬，回答输入框不会被键盘盖住。
+        // Scaffold 的内边距已扣掉系统栏，先消费掉再叠加 imePadding，避免底部重复留白。
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .consumeWindowInsets(padding)
+                .imePadding()
+                .padding(horizontal = 16.dp)
+        ) {
             val run = view?.run
             if (run != null) {
-                val statusText = stringResource(
-                    when (run.status) {
-                        "running" -> R.string.workflow_status_running
-                        "paused" -> R.string.workflow_status_paused
-                        "done" -> R.string.workflow_status_done
-                        "aborted" -> R.string.workflow_status_aborted
-                        else -> R.string.workflow_status_failed
-                    }
-                )
+                val statusText = stringResource(workflowStatusRes(run.status))
                 val nodeTitle = run.currentNodeName.ifBlank {
                     view?.nodeTitles?.getOrNull(run.currentNodeIndex) ?: ""
                 }
@@ -669,6 +799,33 @@ fun WorkflowRunScreen(
                     modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)
                 ) {
                     Text(stringResource(R.string.workflow_abort))
+                }
+            } else if (run != null) {
+                // 已结束的运行：历史记录里可以继续对话，从当前节点接着推进
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = answer,
+                            onValueChange = { answer = it },
+                            placeholder = { Text(stringResource(R.string.workflow_continue_hint)) },
+                            maxLines = 4,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            onClick = {
+                                viewModel.continueChat(runId, answer)
+                                answer = ""
+                            },
+                            enabled = answer.isNotBlank()
+                        ) { Text(stringResource(R.string.workflow_send)) }
+                    }
                 }
             }
         }

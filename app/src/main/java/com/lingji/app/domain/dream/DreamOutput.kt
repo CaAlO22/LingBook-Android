@@ -2,6 +2,7 @@ package com.lingji.app.domain.dream
 
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import com.lingji.app.domain.memory.MemoryPolicy
 import java.security.MessageDigest
 import java.time.Instant
 import java.time.LocalDate
@@ -11,6 +12,7 @@ import java.time.ZoneId
 /** dream / deep_sleep 模型的结构化产出。所有内容先在内存中校验，再一次性落库。 */
 data class DreamOutput(
     val memories: List<DreamMemory> = emptyList(),
+    val memoryMaintenance: DreamMemoryMaintenance = DreamMemoryMaintenance(),
     val confirmations: List<String> = emptyList(),
     val passive: DreamSayIdea? = null,
     val chatCandidates: List<DreamSayIdea> = emptyList(),
@@ -22,6 +24,15 @@ data class DreamOutput(
 )
 
 data class DreamMemory(val content: String, val category: String)
+
+/** 夜间记忆维护：删除过时/重复条目，或把多条事件压缩成更稳定的一条 preference。 */
+data class DreamMemoryMaintenance(
+    val deletes: List<DreamMemoryDelete> = emptyList(),
+    val updates: List<DreamMemoryUpdate> = emptyList()
+)
+
+data class DreamMemoryDelete(val id: String)
+data class DreamMemoryUpdate(val id: String, val content: String, val category: String)
 
 /** 习惯写入提案。分数、证据窗口、生命周期与审计均由应用计算。 */
 data class DreamHabitAction(
@@ -50,7 +61,7 @@ data class DreamSayIdea(
 data class DreamDiary(val date: String, val body: String, val summary: String)
 
 object DreamOutputParser {
-    private val categories = setOf("profile", "preference", "event", "fact")
+    private val categories = MemoryPolicy.DREAM_WRITABLE
     private val habitActions = setOf("create", "touch", "revise", "retire", "merge")
     private val dateRegex = Regex("^\\d{4}-\\d{2}-\\d{2}$")
 
@@ -59,9 +70,27 @@ object DreamOutputParser {
         val memories = json.array("memories").mapNotNull { element ->
             val obj = element.asJsonObjectOrNull() ?: return@mapNotNull null
             val content = obj.string("content")?.trim()?.take(500) ?: return@mapNotNull null
-            val category = obj.string("category")?.lowercase()?.takeIf { it in categories } ?: "fact"
+            // 事件与事实由日记承载，dream 输出的 event/fact 直接丢弃，不落库。
+            val category = obj.string("category")?.lowercase()?.takeIf { it in categories } ?: return@mapNotNull null
             DreamMemory(content, category)
         }.distinctBy { it.content }
+        val maintenance = json.obj("memory_maintenance")?.let { obj ->
+            val deletes = obj.array("delete").take(MemoryPolicy.MAINTAIN_MAX_ACTIONS).mapNotNull { element ->
+                val item = element.asJsonObjectOrNull() ?: return@mapNotNull null
+                val id = item.string("id")?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+                DreamMemoryDelete(id)
+            }.distinctBy { it.id }
+            val updates = obj.array("update").take(MemoryPolicy.MAINTAIN_MAX_ACTIONS).mapNotNull { element ->
+                val item = element.asJsonObjectOrNull() ?: return@mapNotNull null
+                val id = item.string("id")?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+                val content = item.string("content")?.trim()?.take(500)?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+                // 维护只能改写为 preference，避免把存量 event/fact 又写回新的事件/事实。
+                val category = item.string("category")?.lowercase()?.takeIf { it in MemoryPolicy.MAINTAIN_UPDATABLE }
+                    ?: return@mapNotNull null
+                DreamMemoryUpdate(id, content, category)
+            }.distinctBy { it.id }
+            DreamMemoryMaintenance(deletes, updates)
+        } ?: DreamMemoryMaintenance()
         val confirmations = json.array("confirmations")
             .mapNotNull { it.asStringOrNull()?.trim()?.take(500) }
             .filter { it.isNotEmpty() }
@@ -112,6 +141,7 @@ object DreamOutputParser {
         }
         return DreamOutput(
             memories = memories,
+            memoryMaintenance = maintenance,
             confirmations = confirmations,
             passive = passive,
             chatCandidates = chats,

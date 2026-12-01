@@ -24,6 +24,8 @@ data class SettingsEntity(
     val urgentSayEnabled: Boolean = true,
     /** 应用内免打扰时段开关；系统勿扰始终由代码额外检查。 */
     val dndEnabled: Boolean = false,
+    /** 免打扰生效方式：SCHEDULED（定时时段）/ INDEFINITE（直到手动关闭）。 */
+    val dndMode: String = "SCHEDULED",
     /** 免打扰开始分钟数，0..1439。 */
     val dndStartMinutes: Int = 22 * 60,
     /** 免打扰结束分钟数，0..1439。 */

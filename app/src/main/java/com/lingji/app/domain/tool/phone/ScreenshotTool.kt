@@ -62,6 +62,7 @@ class ScreenshotTool(
         }
         // 页面切换/加载需要时间：先等待再取帧，避免截到跳转前的旧画面导致重复点击
         val waitMs = (params.paramInt("wait_ms") ?: 0).coerceIn(0, 5000)
+        val startedAt = System.currentTimeMillis()
         if (waitMs > 0) delay(waitMs.toLong())
         val frame = captureManager.capture()
             ?: return toolError(
@@ -69,13 +70,18 @@ class ScreenshotTool(
                 "未取到屏幕画面",
                 "suggestion" to "稍等一秒重试；若持续失败请用户从通知栏停止捕获后重新授权"
             )
+        // 信息岛：整步延时 = 等待页面加载 + 取帧压缩，AI 岛据此显示「截屏延时」
+        val elapsedMs = System.currentTimeMillis() - startedAt
         val number = imageStore.addImages(listOf(frame.dataUri)).first()
         return buildJsonObject {
             "success" to true
             "image_number" to number
             "image_width" to frame.imageWidth
             "image_height" to frame.imageHeight
+            "elapsed_ms" to elapsedMs
+            "capture_ms" to frame.captureMs
             "note" to "截图已压缩为 ${frame.imageWidth}x${frame.imageHeight} 并作为图片#$number 附在下一条消息中；" +
+                "本次截屏耗时 ${elapsedMs}ms（等待 ${waitMs}ms，取帧压缩 ${frame.captureMs}ms）；" +
                 "tap/swipe 的坐标直接用这张图的像素，工具会自动换算成屏幕坐标"
         }.toString()
     }

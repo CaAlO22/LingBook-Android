@@ -194,7 +194,8 @@ class AgentService @Inject constructor(
     }
 
     companion object {
-        private const val MAX_ITERATIONS = 10
-        private const val MAX_TOTAL_ITERATIONS = 30
+        // 手机操控等长链路任务单步信息量小，轮数给足，避免任务做到一半被截断
+        private const val MAX_ITERATIONS = 20
+        private const val MAX_TOTAL_ITERATIONS = 60
     }
 }

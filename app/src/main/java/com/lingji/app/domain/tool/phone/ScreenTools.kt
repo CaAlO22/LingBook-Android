@@ -8,6 +8,7 @@ import android.os.Bundle
 import android.view.accessibility.AccessibilityNodeInfo
 import com.google.gson.JsonObject
 import com.lingji.app.data.phone.AccessibilityBridge
+import com.lingji.app.data.phone.AgentOverlayController
 import com.lingji.app.data.phone.LingjiAccessibilityService
 import com.lingji.app.data.phone.ScreenCaptureManager
 import com.lingji.app.domain.tool.Tool
@@ -58,18 +59,22 @@ object ScreenTools {
         return null
     }
 
-    fun create(captureManager: ScreenCaptureManager): List<Tool> = listOf(
+    // 信息岛：屏幕操控前先要屏幕共享权限，未授权时统一由 RequireScreenCapture 弹窗并阻止操作
+    fun create(
+        captureManager: ScreenCaptureManager,
+        overlayController: AgentOverlayController
+    ): List<Tool> = listOf(
         GetScreen(),
-        Tap(captureManager),
+        Tap(captureManager, overlayController),
         TypeText(),
-        Swipe(captureManager),
+        Swipe(captureManager, overlayController),
         GlobalAction()
-    )
+    ).map { RequireScreenCapture(it, captureManager) }
 
     private fun disabledError(): String = toolError(
         ToolErrorCode.ACCESSIBILITY_DISABLED,
         "灵记无障碍服务未开启，无法读取或操控屏幕",
-        "suggestion" to "调用 open_settings(page=\"accessibility\") 打开设置页，引导用户在「已下载的服务/应用」中开启「灵记」，开启后重试"
+        "suggestion" to "调用 open_settings(page=\"accessibility\") 为用户准备「前往设置」按钮，并说明要在「已下载的服务/应用」中开启「灵记」；按钮需用户自己点击，开启后重试"
     )
 
     private fun service(): LingjiAccessibilityService? = AccessibilityBridge.service()
@@ -173,7 +178,10 @@ object ScreenTools {
         }
     }
 
-    private class Tap(private val captureManager: ScreenCaptureManager) : Tool {
+    private class Tap(
+        private val captureManager: ScreenCaptureManager,
+        private val overlayController: AgentOverlayController
+    ) : Tool {
         override val name = "tap"
         override val description = "点击屏幕。优先用 index（get_screen 返回的元素编号，从 1 开始）；" +
             "也可传 x、y 坐标（默认按最近一次 screenshot 的图片像素；从未截图时按屏幕像素），" +
@@ -204,13 +212,15 @@ object ScreenTools {
                     )
                 }
                 val node = snapshot.nodes[index - 1]
+                val bounds = Rect().also { node.getBoundsInScreen(it) }
+                // 信息岛：悬浮窗标注实际点击位置，用户能看到 agent 点在了哪里
+                overlayController.markTap(bounds.centerX().toFloat(), bounds.centerY().toFloat())
                 // 节点本身不可点击时向上找可点击祖先
                 var target: AccessibilityNodeInfo? = node
                 while (target != null && !target.isClickable) target = target.parent
                 if (target != null && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
                     return buildJsonObject { "success" to true; "index" to index }.toString()
                 }
-                val bounds = Rect().also { node.getBoundsInScreen(it) }
                 return if (performGesture(service, tapPath(bounds.centerX().toFloat(), bounds.centerY().toFloat()), 50)) {
                     buildJsonObject { "success" to true; "index" to index; "via" to "gesture" }.toString()
                 } else {
@@ -220,6 +230,7 @@ object ScreenTools {
             if (x != null && y != null) {
                 val sx = captureManager.toScreenX(x)
                 val sy = captureManager.toScreenY(y)
+                overlayController.markTap(sx.toFloat(), sy.toFloat())
                 return if (performGesture(service, tapPath(sx.toFloat(), sy.toFloat()), 50)) {
                     buildJsonObject {
                         "success" to true
@@ -273,7 +284,10 @@ object ScreenTools {
         }
     }
 
-    private class Swipe(private val captureManager: ScreenCaptureManager) : Tool {
+    private class Swipe(
+        private val captureManager: ScreenCaptureManager,
+        private val overlayController: AgentOverlayController
+    ) : Tool {
         override val name = "swipe"
         override val description = "在屏幕上执行滑动手势，适用于列表翻页、轮播，以及游戏/画布等没有控件树界面的拖动、拉杆、划屏操作。" +
             "direction 可选 up / down / left / right（按屏幕中部半屏距离滑动），" +
@@ -306,14 +320,18 @@ object ScreenTools {
             val durationMs = (params.paramInt("duration_ms") ?: 300).coerceIn(50, 3000).toLong()
             val direction = params.paramString("direction")
             val path = Path()
+            val startX: Float
+            val startY: Float
+            val endX: Float
+            val endY: Float
             if (direction != null) {
                 val cx = w / 2
                 val cy = h / 2
                 when (direction) {
-                    "up" -> { path.moveTo(cx, cy + h / 4); path.lineTo(cx, cy - h / 4) }
-                    "down" -> { path.moveTo(cx, cy - h / 4); path.lineTo(cx, cy + h / 4) }
-                    "left" -> { path.moveTo(cx + w / 4, cy); path.lineTo(cx - w / 4, cy) }
-                    "right" -> { path.moveTo(cx - w / 4, cy); path.lineTo(cx + w / 4, cy) }
+                    "up" -> { startX = cx; startY = cy + h / 4; endX = cx; endY = cy - h / 4 }
+                    "down" -> { startX = cx; startY = cy - h / 4; endX = cx; endY = cy + h / 4 }
+                    "left" -> { startX = cx + w / 4; startY = cy; endX = cx - w / 4; endY = cy }
+                    "right" -> { startX = cx - w / 4; startY = cy; endX = cx + w / 4; endY = cy }
                     else -> return toolError(ToolErrorCode.INVALID_PARAMETER, "direction 只能是 up/down/left/right", "suggestion" to "改用合法方向或坐标")
                 }
             } else {
@@ -324,15 +342,15 @@ object ScreenTools {
                 if (x1 == null || y1 == null || x2 == null || y2 == null) {
                     return missingParameter("direction", "x1 + y1 + x2 + y2")
                 }
-                path.moveTo(
-                    captureManager.toScreenX(x1).toFloat(),
-                    captureManager.toScreenY(y1).toFloat()
-                )
-                path.lineTo(
-                    captureManager.toScreenX(x2).toFloat(),
-                    captureManager.toScreenY(y2).toFloat()
-                )
+                startX = captureManager.toScreenX(x1).toFloat()
+                startY = captureManager.toScreenY(y1).toFloat()
+                endX = captureManager.toScreenX(x2).toFloat()
+                endY = captureManager.toScreenY(y2).toFloat()
             }
+            path.moveTo(startX, startY)
+            path.lineTo(endX, endY)
+            // 信息岛：悬浮窗按手势时长同步画出滑动路径，用户能看到滑向哪里
+            overlayController.markSwipe(startX, startY, endX, endY, durationMs)
             return if (performGesture(service, path, durationMs)) {
                 buildJsonObject { "success" to true }.toString()
             } else {

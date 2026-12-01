@@ -1,13 +1,23 @@
 package com.lingji.app.domain.dream
 
 import android.app.NotificationManager
+import com.lingji.app.domain.model.DndMode
 import java.util.Calendar
 import java.util.Random
 
 /** 免打扰与候选状态机的纯规则，方便单测。 */
 object DndPolicy {
-    fun isAppDndActive(nowMinutes: Int, startMinutes: Int, endMinutes: Int, enabled: Boolean): Boolean {
-        if (!enabled || startMinutes == endMinutes) return false
+    fun isAppDndActive(
+        nowMinutes: Int,
+        startMinutes: Int,
+        endMinutes: Int,
+        enabled: Boolean,
+        mode: DndMode = DndMode.SCHEDULED
+    ): Boolean {
+        if (!enabled) return false
+        // 不定时：从打开开关起一直生效，直到用户自己关掉，不再看时段。
+        if (mode == DndMode.INDEFINITE) return true
+        if (startMinutes == endMinutes) return false
         val start = startMinutes.coerceIn(0, 1439)
         val end = endMinutes.coerceIn(0, 1439)
         return if (start < end) nowMinutes in start until end else nowMinutes >= start || nowMinutes < end

@@ -34,7 +34,9 @@ data class CapturedFrame(
     val imageWidth: Int,
     val imageHeight: Int,
     val screenWidth: Int,
-    val screenHeight: Int
+    val screenHeight: Int,
+    /** 取帧 + 缩放 + JPEG 压缩的耗时（毫秒），用于 AI 岛展示截屏延时。 */
+    val captureMs: Long = 0L
 )
 
 /**
@@ -70,6 +72,7 @@ class ScreenCaptureService : Service() {
 
         /** 取最新一帧，压缩到短边 720px 后返回 JPEG data URI；无可用帧时返回 null。 */
         suspend fun capture(): CapturedFrame? = withContext(Dispatchers.IO) {
+            val startedAt = System.currentTimeMillis()
             val r = reader ?: return@withContext null
             val image = r.acquireLatestImage() ?: return@withContext null
             image.use {
@@ -109,7 +112,8 @@ class ScreenCaptureService : Service() {
                     imageWidth = imageWidth,
                     imageHeight = imageHeight,
                     screenWidth = width,
-                    screenHeight = height
+                    screenHeight = height,
+                    captureMs = System.currentTimeMillis() - startedAt
                 )
             }
         }

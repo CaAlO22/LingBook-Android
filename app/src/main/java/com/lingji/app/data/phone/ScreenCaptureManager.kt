@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.media.projection.MediaProjectionManager
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import javax.inject.Inject
@@ -37,6 +38,22 @@ class ScreenCaptureManager @Inject constructor(
         _requestPending.value = false
     }
 
+    /**
+     * 信息岛：手机操作前的授权等待。
+     * 弹出授权说明后轮询屏幕捕获是否已开启，避免工具/工作流在用户还没点「开始」时
+     * 就判定失败并继续盲操作。超时未授权返回 false，由调用方给出明确提示。
+     */
+    suspend fun awaitConsent(timeoutMs: Long = CONSENT_TIMEOUT_MS): Boolean {
+        if (isCapturing) return true
+        requestConsent()
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (isCapturing) return true
+            delay(CONSENT_POLL_MS)
+        }
+        return isCapturing
+    }
+
     fun consentIntent(): Intent {
         val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         return mpm.createScreenCaptureIntent()
@@ -63,4 +80,10 @@ class ScreenCaptureManager @Inject constructor(
     fun toScreenY(y: Int): Int = lastFrame?.let {
         (y.toFloat() * it.screenHeight / it.imageHeight).roundToInt()
     } ?: y
+
+    private companion object {
+        /** 授权弹窗等待上限：足够用户读完说明并点同意，又不会让 agent 长时间空转。 */
+        const val CONSENT_TIMEOUT_MS = 60_000L
+        const val CONSENT_POLL_MS = 300L
+    }
 }

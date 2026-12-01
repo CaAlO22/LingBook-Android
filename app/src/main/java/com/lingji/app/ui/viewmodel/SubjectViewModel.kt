@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.gson.Gson
 import com.google.gson.JsonObject
+import com.lingji.app.data.db.ChatContentRepair
 import com.lingji.app.data.db.dao.HomeChatDao
 import com.lingji.app.data.db.dao.SyncTombstoneDao
 import com.lingji.app.data.agent.AgentRunStatusStore
@@ -22,6 +23,7 @@ import com.lingji.app.data.remote.AgentService
 import com.lingji.app.data.remote.HomeAgentService
 import com.lingji.app.data.remote.IndexService
 import com.lingji.app.data.remote.LLMService
+import com.lingji.app.data.remote.ProviderBalanceService
 import com.lingji.app.data.remote.models.ChatMessage
 import com.lingji.app.data.remote.models.ImageContentPart
 import com.lingji.app.data.remote.models.ImageUrl
@@ -54,6 +56,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -75,11 +78,13 @@ class SubjectViewModel @Inject constructor(
     private val subjectRepository: SubjectRepository,
     private val settingsRepository: SettingsRepository,
     private val llmService: LLMService,
+    private val providerBalanceService: ProviderBalanceService,
     private val agentService: AgentService,
     private val homeAgentService: HomeAgentService,
     private val indexService: IndexService,
     private val fileManager: FileManager,
     private val homeChatDao: HomeChatDao,
+    private val chatContentRepair: ChatContentRepair,
     private val conversationImageStore: ConversationImageStore,
     private val syncTombstoneDao: SyncTombstoneDao,
     private val agentRunStatusStore: AgentRunStatusStore,
@@ -136,7 +141,9 @@ class SubjectViewModel @Inject constructor(
         // 全局悬浮岛：把应用内的运行岛状态同步出去（应用退到后台后仍可展示）
         viewModelScope.launch {
             uiState.collect { state ->
-                val lastLine = state.aiIslandLines.lastOrNull()
+                // 信息岛：外部悬浮岛只展示最后一行。仅思考、尚未生成正文时，
+                // 末尾的空正文行会盖掉思考内容，用户只能盲等；这里取最后一条非空行。
+                val lastLine = state.aiIslandLines.lastOrNull { it.text.isNotBlank() }
                 agentRunStatusStore.sync(
                     running = state.isProcessing,
                     title = state.processingMessage,
@@ -153,7 +160,10 @@ class SubjectViewModel @Inject constructor(
                     it.copy(
                         workflowRunning = workflow.isRunning,
                         workflowTaskName = workflow.taskName,
-                        workflowNodeName = workflow.nodeName
+                        workflowNodeName = workflow.nodeName,
+                        workflowDetail = workflow.detail,
+                        workflowReasoningLine = workflow.reasoningLine,
+                        workflowOutputLine = workflow.outputLine
                     )
                 }
             }
@@ -201,7 +211,7 @@ class SubjectViewModel @Inject constructor(
                 state.homeMessages.forEach { msg ->
                     val label = when (msg.role) {
                         "user" -> "你"
-                        "assistant" -> "灵记"
+                        "assistant", "note" -> "灵记"
                         "tool" -> "工具"
                         "system" -> "系统"
                         else -> msg.role
@@ -224,6 +234,12 @@ class SubjectViewModel @Inject constructor(
     }
 
     fun setCurrentSubject(id: String?) = _uiState.update { it.copy(currentSubjectId = id) }
+
+    /**
+     * 信息岛：笔记详情页需要完整页面正文。首页列表为了省内存只订阅页面摘要，
+     * 这里按 id 单独订阅当前笔记（含正文）的完整数据。
+     */
+    fun watchSubject(id: String): Flow<Subject?> = subjectRepository.getSubjectById(id)
 
     fun saveLastOpenedPageId(subjectId: String, pageId: String?) {
         viewModelScope.launch {
@@ -807,7 +823,7 @@ class SubjectViewModel @Inject constructor(
                         },
                     onReasoning = { reasoning -> appendReasoning(reasoning) },
             onToolCall = { toolName, args, result ->
-                        val desc = formatToolCall(toolName, args)
+                        val desc = formatToolCall(toolName, args, result)
                         val display = if (result.startsWith("Error:")) "⚠️ $desc（未成功）" else "🔧 $desc"
                         appendStream(display + "\n\n")
                     },
@@ -973,7 +989,7 @@ class SubjectViewModel @Inject constructor(
         }
     }
 
-    /** Lingent 页可见即清未读，不要求用户正在看助理动态会话。 */
+    /** Lingent 页可见即清未读，不要求用户正在看某条主动消息。 */
     fun markLingentVisible() {
         viewModelScope.launch { homeChatDao.markProactiveRead(System.currentTimeMillis()) }
     }
@@ -1019,6 +1035,14 @@ class SubjectViewModel @Inject constructor(
 
     fun saveModelConfig(config: ModelConfig) {
         viewModelScope.launch { settingsRepository.saveModelConfig(config) }
+    }
+
+    /** 查询某条模型配置对应供应商的账户余额；失败时返回可读错误。 */
+    fun queryModelBalance(config: ModelConfig, onResult: (Boolean, String) -> Unit) {
+        viewModelScope.launch {
+            val result = providerBalanceService.query(config.provider, config.baseUrl, config.apiKey)
+            onResult(result.isSuccess, result.getOrElse { it.message ?: "查询失败" })
+        }
     }
 
     fun deleteModelConfig(id: String) {
@@ -1172,9 +1196,15 @@ class SubjectViewModel @Inject constructor(
     }
 
     private fun buildIslandLines(reasoning: String, content: String): List<AiIslandLine> {
-        val reasoningLines = reasoning.split('\n').map { line -> AiIslandLine(line, isReasoning = true) }
-        val contentLines = content.split('\n').map { line -> AiIslandLine(line, isReasoning = false) }
-        return reasoningLines + contentLines
+        // 信息岛：过滤空行。思考/正文任一侧为空时，split 会产生一个空字符串条目，
+        // 它会成为"最后一行"，让外部悬浮岛显示空白、看不到思考内容。
+        val reasoningLines = reasoning.lineSequence()
+            .filter { it.isNotBlank() }
+            .map { line -> AiIslandLine(line, isReasoning = true) }
+        val contentLines = content.lineSequence()
+            .filter { it.isNotBlank() }
+            .map { line -> AiIslandLine(line, isReasoning = false) }
+        return reasoningLines.toList() + contentLines.toList()
     }
 
     private fun AISettings.isConfigured(): Boolean {
@@ -1192,9 +1222,9 @@ class SubjectViewModel @Inject constructor(
         }
     }
 
-    // 信息岛：助理提醒通知点击后定位到 Lingent 页的助理动态会话
-    fun openNoticeInboxChat() {
-        loadConversation(com.lingji.app.data.reminder.NoticeExecutionService.INBOX_CONVERSATION_ID)
+    // 信息岛：助理通知点击后定位到 Lingent 页对应的主动会话
+    fun openNoticeConversationChat(conversationId: String) {
+        loadConversation(conversationId)
         loadHomeConversations()
         requestLingentPage()
     }
@@ -1282,7 +1312,20 @@ class SubjectViewModel @Inject constructor(
             homeIsLoading = false,
             aiErrorMessage = null
         ) }
+        startMessagesCollector(id)
+    }
+
+    /**
+     * 订阅会话消息表，落库变化后重建带 id 的 UI 消息。
+     *
+     * 信息岛：长按气泡菜单依赖消息 id，新建会话若不走这里，内存里的临时消息 id 为 null，
+     * 会导致整轮对话都长按无反应，必须等重新打开历史会话才恢复。
+     */
+    private fun startMessagesCollector(id: String) {
+        messagesCollectJob?.cancel()
         messagesCollectJob = viewModelScope.launch {
+            // 信息岛：旧版超大图片消息会让整行读取抛 CursorWindow 异常，先修复再订阅
+            chatContentRepair.repairConversation(id)
             activeLeafId = homeChatDao.getConversationById(id)?.active_leaf_id
             homeChatDao.getMessages(id).collect { entities ->
                 currentEntities = entities
@@ -1332,18 +1375,14 @@ class SubjectViewModel @Inject constructor(
 
         fun isProactiveMessage(e: HomeMessageEntity): Boolean {
             if (e.proactive_type.isNotEmpty()) return true
+            // 兼容早期没有系统标记的定时提醒消息；普通用户回合始终不算主动消息。
             var cur = e
             val seen = mutableSetOf<String>()
-            var hasUserAncestor = false
             while (seen.add(cur.id)) {
-                if (cur.role == "user") hasUserAncestor = true
                 if (cur.role == "system" && cur.content.startsWith("⏰ 定时提醒")) return true
                 cur = cur.parent_id?.let { byId[it] } ?: break
             }
-            // 兼容早期没有系统标记的主动消息；普通用户回合始终不算主动消息。
-            return !hasUserAncestor &&
-                _uiState.value.homeCurrentConversationId ==
-                com.lingji.app.data.reminder.NoticeExecutionService.INBOX_CONVERSATION_ID
+            return false
         }
 
         val turnStarts = entities.filter { it.role != "user" }.map { turnStart(it) }.distinctBy { it.id }
@@ -1383,11 +1422,11 @@ class SubjectViewModel @Inject constructor(
         }
     }
 
-    /** 由活动路径重建回传模型的上下文（与落库读回同一规则：跳过 tool/system 行）。 */
+    /** 由活动路径重建回传模型的上下文（与落库读回同一规则：跳过 tool/system/note 行）。 */
     private fun rebuildAgentContext(entities: List<HomeMessageEntity>, path: List<HomeMessageEntity>) {
         val pathIds = path.map { it.id }.toSet()
         homeAgentMessageCache["_current"] = entities
-            .filter { it.id in pathIds && it.role != "tool" && it.role != "system" }
+            .filter { it.id in pathIds && it.role != "tool" && it.role != "system" && it.role != "note" }
             .map { e ->
                 if (e.tool_calls_json != null) {
                     val tc = Gson().fromJson(e.tool_calls_json, Array<ToolCall>::class.java)
@@ -1481,7 +1520,7 @@ class SubjectViewModel @Inject constructor(
             if (p.role == "user") { userRow = p; break }
             cur = p
         }
-        val user = userRow ?: return // 无用户上文（如助理动态）不支持重试
+        val user = userRow ?: return // 无用户上文（如主动气泡）不支持重试
         if (!ensureAiConfigured()) return
         val previousLeafId = activeLeafId
         processingJob?.cancel()
@@ -1597,7 +1636,8 @@ class SubjectViewModel @Inject constructor(
 
     fun deleteConversation(id: String) {
         viewModelScope.launch {
-            val messageIds = homeChatDao.getMessagesOnce(id).map { it.id }
+            // 信息岛：只取 id 写墓碑；旧版超大图片消息不能整行读取，否则删除也会闪退
+            val messageIds = homeChatDao.getMessageIds(id)
             val now = System.currentTimeMillis()
             homeChatDao.deleteConversation(id)
             syncTombstoneDao.insertAll(
@@ -1814,7 +1854,6 @@ class SubjectViewModel @Inject constructor(
             "$text${if (text.isNotBlank()) "\n\n" else ""}" +
                 images.joinToString("\n\n") { "![图片]($it)" }
         } else text
-        val userMessage = HomeChatMessage(role = "user", content = displayContent, timestamp = timestamp)
 
         processingJob?.cancel()
         processingJob = viewModelScope.launch {
@@ -1832,6 +1871,8 @@ class SubjectViewModel @Inject constructor(
                     return@launch
                 }
                 _uiState.update { it.copy(homeCurrentConversationId = convId) }
+                // 新会话同样要订阅消息表，否则本轮消息没有 id，长按菜单会被禁用
+                startMessagesCollector(convId)
             }
 
             try {
@@ -1863,8 +1904,8 @@ class SubjectViewModel @Inject constructor(
             }
 
             setProcessing(true, "AI 回答中…")
-            _uiState.update { it.copy(homeMessages = it.homeMessages + userMessage, homeStreamLine = "", homeIsLoading = true, aiErrorMessage = null) }
-            homeMessageCache[convId] = _uiState.value.homeMessages
+            // 用户消息已落库，由消息表订阅回推带 id 的气泡；这里不再追加无 id 的临时消息
+            _uiState.update { it.copy(homeStreamLine = "", homeIsLoading = true, aiErrorMessage = null) }
             runHomeAgent(text, convId, images, displayContent, turnParentId = activeLeafId)
         }
         return true
@@ -1893,7 +1934,9 @@ class SubjectViewModel @Inject constructor(
             homeAgentMessageCache["_current"] ?: emptyList()
         }
         val collectedMessages = mutableListOf<ChatMessage>()
-        val toolCallDescriptions = mutableListOf<HomeChatMessage>()
+        // 本回合用户可见的中间过程（工具调用 + 中途发言），按发生顺序落库，
+        // 避免「任务完成就只剩最后一句」。
+        val visibleMessages = mutableListOf<HomeChatMessage>()
         suspend fun restoreFailureLeaf() {
             val from = failureFallbackFromLeafId ?: return
             val fallback = failureFallbackLeafId
@@ -1928,14 +1971,24 @@ class SubjectViewModel @Inject constructor(
                     onToolCall = onToolCall@{ toolName, args, result ->
                         if (!isActiveConversation(convId)) return@onToolCall
                         // AI 岛用中文映射展示当前调用的工具，避免暴露原始工具名与参数 JSON
-                        val desc = formatToolCall(toolName, args)
+                        val desc = formatToolCall(toolName, args, result)
                         val islandDisplay = if (result.startsWith("Error:")) "⚠️ $desc（未成功）" else "🔧 $desc"
                         appendStream(islandDisplay + "\n\n")
                         // 聊天列表保持简洁显示
                         val chatDisplay = desc
                         val toolMsg = HomeChatMessage(role = "tool", content = chatDisplay)
-                        toolCallDescriptions.add(toolMsg)
+                        visibleMessages.add(toolMsg)
                         _uiState.update { it.copy(homeMessages = it.homeMessages + toolMsg) }
+                    },
+                    onInterimText = onInterimText@{ text ->
+                        if (!isActiveConversation(convId)) return@onInterimText
+                        // 中途发言：落成一条独立气泡，并把流式行清空，
+                        // 让后续轮的输出从新气泡开始，而不是覆盖掉刚才这句话。
+                        val noteMsg = HomeChatMessage(role = "note", content = text)
+                        visibleMessages.add(noteMsg)
+                        _uiState.update {
+                            it.copy(homeMessages = it.homeMessages + noteMsg, homeStreamLine = "")
+                        }
                     },
                     onToken = onToken@{ token ->
                         if (!isActiveConversation(convId)) return@onToken
@@ -1958,24 +2011,24 @@ class SubjectViewModel @Inject constructor(
                             homeMessageCache[convId] = _uiState.value.homeMessages
                         }
                         // 即使已切走，回答仍归属原会话，照常落库
-                        // 保存用户可见的消息：工具调用描述 + 最终回答（跳过原始 tool 结果和空内容消息）
-                        // 消息树：回合内行沿 parent 线性链（用户消息 → tool₁ → … → assistant）
+                        // 保存用户可见的消息：工具调用描述 + 中途发言 + 最终回答（跳过原始 tool 结果和空内容消息）
+                        // 消息树：回合内行沿 parent 线性链（用户消息 → tool₁ → note₁ → … → assistant）
                         var chainParent = turnParentId
-                        val toolEntities = toolCallDescriptions.map { msg ->
+                        val visibleEntities = visibleMessages.map { msg ->
                             val eid = UUID.randomUUID().toString()
                             val e = HomeMessageEntity(id = eid, conversation_id = convId, role = msg.role, content = msg.content, tool_calls_json = null, timestamp = msg.timestamp, parent_id = chainParent)
                             chainParent = eid
                             e
                         }
                         val assistantId = UUID.randomUUID().toString()
-                        val visibleEntities = toolEntities + listOf(HomeMessageEntity(id = assistantId, conversation_id = convId, role = "assistant", content = answer, tool_calls_json = null, timestamp = System.currentTimeMillis(), parent_id = chainParent))
+                        val turnEntities = visibleEntities + listOf(HomeMessageEntity(id = assistantId, conversation_id = convId, role = "assistant", content = answer, tool_calls_json = null, timestamp = System.currentTimeMillis(), parent_id = chainParent))
                         // 先推进活动 leaf 再落库：消息 Flow 重发射时路径解析必须已指向新回合，
                         // 否则 UI 会短暂（甚至持续）停留在旧路径上。
                         if (isActiveConversation(convId)) activeLeafId = assistantId
                         viewModelScope.launch {
                             try {
                                 homeChatDao.insertMessagesAndAdvanceLeaf(
-                                    messages = visibleEntities,
+                                    messages = turnEntities,
                                     conversationId = convId,
                                     title = conversationTitle.take(50).replace("\n", " "),
                                     updatedAt = System.currentTimeMillis(),
@@ -2029,7 +2082,7 @@ class SubjectViewModel @Inject constructor(
      * 将工具调用转换为用户可读的中文描述。
      * 例如：create_subject + {"title":"日记"} → "创建笔记：日记"
      */
-    private fun formatToolCall(toolName: String, args: String): String {
+    private fun formatToolCall(toolName: String, args: String, result: String = ""): String {
         val params = try {
             gson.fromJson(args, JsonObject::class.java) ?: JsonObject()
         } catch (e: Exception) {
@@ -2094,7 +2147,10 @@ class SubjectViewModel @Inject constructor(
                 "notifications" -> "展开通知栏"
                 else -> "执行系统操作"
             }
-            "screenshot" -> "截屏查看画面"
+            // 信息岛：截屏是手机操控里最慢的一步，把本次整步延时直接显示在 AI 岛
+            "screenshot" -> parseToolElapsedMs(result)?.let {
+                "截屏查看画面（延时 ${formatLatency(it)}）"
+            } ?: "截屏查看画面"
             // 工作流
             "list_workflows" -> "查询工作流列表"
             "load_workflow" -> "读取工作流详情"
@@ -2105,7 +2161,15 @@ class SubjectViewModel @Inject constructor(
             // 历史对话
             "list_conversations" -> "查询历史对话列表"
             "get_conversation" -> "查看历史对话：${p("id") ?: ""}"
+            "search_conversations" -> "搜索聊天记录：${p("keyword") ?: ""}"
             else -> "调用工具：$toolName"
         }
     }
+
+    /** 从工具结果 JSON 中读取 elapsed_ms；非 JSON 或旧结果返回 null。 */
+    private fun parseToolElapsedMs(result: String): Long? =
+        Regex("\"elapsed_ms\"\\s*:\\s*(\\d+)").find(result)?.groupValues?.getOrNull(1)?.toLongOrNull()
+
+    private fun formatLatency(ms: Long): String =
+        if (ms < 1000) "${ms}ms" else String.format(java.util.Locale.US, "%.1fs", ms / 1000.0)
 }

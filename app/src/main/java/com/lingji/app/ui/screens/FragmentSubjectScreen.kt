@@ -343,8 +343,8 @@ fun FragmentSubjectScreen(
                                     // 否则刚写还没保存的内容会被判定为空，ASK 模式无法提问。
                                     targetContent = noteText,
                                     noteTitle = liveSubject.title,
-                                    // 信息岛：询问提示修复——NOTE 范围读取 noteContent，必须传入编辑器当前文本。
-                                    noteContent = noteText,
+                                    // 信息岛：聊天栏只需可用性标记，真正的整本内容由 ViewModel 在发送时拼接。
+                                    noteContentAvailable = noteText.isNotBlank(),
                                     initialScope = ChatScope.NOTE,
                                     conversationHistory = noteChatHistory,
                                     currentAnswer = noteChatAnswer,

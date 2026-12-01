@@ -2,7 +2,9 @@ package com.lingji.app.domain.tool.memory
 
 import com.google.gson.JsonObject
 import com.lingji.app.data.db.dao.AgentMemoryDao
+import com.lingji.app.data.db.dao.MemoryInsertResult
 import com.lingji.app.data.db.entities.AgentMemoryEntity
+import com.lingji.app.domain.memory.MemoryPolicy
 import com.lingji.app.domain.tool.Tool
 import com.lingji.app.domain.tool.ToolErrorCode
 import com.lingji.app.domain.tool.buildJsonArray
@@ -23,9 +25,8 @@ import java.util.UUID
  */
 object MemoryTools {
 
-    val CATEGORIES = setOf("profile", "preference", "event", "fact")
-    const val PROFILE_CATEGORY = "profile"
-    private const val PROFILE_LIMIT = 20
+    val CATEGORIES = MemoryPolicy.CATEGORIES
+    const val PROFILE_CATEGORY = MemoryPolicy.PROFILE
 
     fun create(dao: AgentMemoryDao): List<Tool> = listOf(
         Remember(dao),
@@ -49,6 +50,7 @@ object MemoryTools {
             "记录一条关于用户的长期信息。content 写成第三人称短句（如「用户养了一只叫团子的猫」），" +
                 "category 可选 profile（称呼/生日等档案信息）/ preference（偏好）/ event（重要事件）/ fact（其他事实），默认 fact。" +
                 "只记稳定信息，不记一次性闲聊内容；健康、财务、他人隐私等敏感信息须先征得用户同意再记录。" +
+                "非同档案类别有容量上限，超出时最旧条目会被自动淘汰；同类内容尽量合并成一条再记。" +
                 "用户说「记住……」或出现明显稳定的信息时主动调用。"
         override val parameters: JsonObject = buildJsonObject {
             "type" to "object"
@@ -79,10 +81,6 @@ object MemoryTools {
                     "suggestion" to "改用合法的 category 重试"
                 )
             }
-            val all = dao.getAllOnce()
-            all.firstOrNull { it.content == content }?.let { existing ->
-                return duplicateResult(existing)
-            }
             val now = System.currentTimeMillis()
             val entity = AgentMemoryEntity(
                 id = UUID.randomUUID().toString(),
@@ -91,22 +89,25 @@ object MemoryTools {
                 createdAt = now,
                 updatedAt = now
             )
-            // 事务内二次去重与上限校验：并发调用不会产生重复记忆或超出档案上限
-            when (dao.insertIfAllowed(entity, PROFILE_LIMIT)) {
-                0 -> {
-                    dao.getAllOnce().firstOrNull { it.content == content }?.let { return duplicateResult(it) }
-                }
-                -1 -> return toolError(
+            // 事务内去重与容量校验：非 profile 类别超限时自动淘汰最旧条目
+            val inserted = when (val result = dao.insertWithPolicy(entity, MemoryPolicy.LIMITS)) {
+                is MemoryInsertResult.Duplicate -> return duplicateResult(result.existing)
+                MemoryInsertResult.ProfileFull -> return toolError(
                     ToolErrorCode.INVALID_PARAMETER,
-                    "用户档案已满（$PROFILE_LIMIT 条），请先合并或更新已有档案条目",
+                    "用户档案已满（${MemoryPolicy.PROFILE_LIMIT} 条），请先合并或更新已有档案条目",
                     "suggestion" to "用 search_memory 找到相关档案条目，forget_memory 删除旧条目后再记录合并后的新条目"
                 )
+                is MemoryInsertResult.Inserted -> result
             }
             return buildJsonObject {
                 "id" to entity.id
                 "content" to content
                 "category" to category
                 "created_at" to formatTime(now)
+                if (inserted.evicted.isNotEmpty()) {
+                    "evicted" to inserted.evicted.size
+                    "note" to "已到类别上限，自动淘汰最旧的 ${inserted.evicted.size} 条记忆"
+                }
             }.toString()
         }
 

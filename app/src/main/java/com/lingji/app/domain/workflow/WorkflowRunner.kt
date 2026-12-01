@@ -3,6 +3,7 @@ package com.lingji.app.domain.workflow
 import com.google.gson.Gson
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
+import android.content.Context
 import com.lingji.app.data.agent.AgentRunStatusStore
 import com.lingji.app.data.db.dao.WorkflowDao
 import com.lingji.app.data.db.dao.WorkflowRunDao
@@ -10,6 +11,8 @@ import com.lingji.app.data.db.entities.AgentWorkflowEntity
 import com.lingji.app.data.db.entities.WorkflowNodeEntity
 import com.lingji.app.data.db.entities.WorkflowRunEntity
 import com.lingji.app.data.db.entities.WorkflowRunMessageEntity
+import com.lingji.app.data.phone.ScreenCaptureManager
+import com.lingji.app.data.phone.AccessibilitySelfHealer
 import com.lingji.app.data.remote.LLMService
 import com.lingji.app.data.remote.ToolImageInjection
 import com.lingji.app.data.remote.models.ChatMessage
@@ -35,6 +38,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import dagger.hilt.android.qualifiers.ApplicationContext
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
@@ -66,10 +70,12 @@ class WorkflowRunner @Inject constructor(
     private val runDao: WorkflowRunDao,
     private val noticeScheduler: NoticeScheduler,
     private val agentRunStatusStore: AgentRunStatusStore,
-    private val imageStore: ConversationImageStore
+    private val imageStore: ConversationImageStore,
+    private val screenCaptureManager: ScreenCaptureManager,
+    @ApplicationContext private val context: Context
 ) {
     companion object {
-        private const val NODE_MAX_ITERATIONS = 16
+        private const val NODE_MAX_ITERATIONS = 30
         private const val MAX_RUN_INPUT_CHARS = 20_000
         private const val MAX_RUN_INPUT_IMAGES = 9
     }
@@ -89,6 +95,13 @@ class WorkflowRunner @Inject constructor(
         inputImages: List<String> = emptyList(),
         announce: Boolean = true
     ): String {
+        // 信息岛：无障碍自愈——系统强停清空无障碍开关后，工作流启动前自动写回
+        AccessibilitySelfHealer.ensureEnabled(context)
+        // 信息岛：手机操作前先要屏幕共享权限——未授权时弹窗等待，
+        // 避免工作流在没有画面反馈的情况下盲跑、空转。
+        if (!screenCaptureManager.isCapturing && !screenCaptureManager.awaitConsent()) {
+            throw IllegalStateException("手机操控前需要先开启屏幕共享，请在弹窗中允许后重试")
+        }
         val workflow = workflowDao.getByIdOnce(workflowId)
             ?: throw IllegalArgumentException("工作流不存在：$workflowId")
         val nodes = workflowDao.getNodesOnce(workflowId)
@@ -133,6 +146,25 @@ class WorkflowRunner @Inject constructor(
     }
 
     fun isRunning(runId: String): Boolean = activeRuns.containsKey(runId)
+
+    /**
+     * 从历史记录继续对话：把用户新消息作为当前节点的补充输入重新推进。
+     *
+     * 与 [resume] 的区别是允许 done / failed / aborted 等已结束的运行；
+     * 跳转次数清零，避免多轮续聊被死循环上限误伤。
+     */
+    suspend fun resumeConversation(runId: String, text: String): Boolean {
+        val run = runDao.getByIdOnce(runId) ?: return false
+        if (run.status == "running" || activeRuns.containsKey(runId)) return false
+        val now = System.currentTimeMillis()
+        log(runId, run.currentNodeIndex, "user", text)
+        runDao.updateVisitCount(runId, 0, now)
+        runDao.updateProgress(runId, run.currentNodeIndex, run.currentNodeName, run.handoff, "running", now)
+        val workflowName = workflowDao.getByIdOnce(run.workflowId)?.name ?: "手机操控"
+        agentRunStatusStore.syncWorkflow(runId, true, workflowName, run.currentNodeName)
+        activeRuns[runId] = scope.launch { executeRun(runId, resumeAnswer = text) }
+        return true
+    }
 
     /** 全局「停止」：终止当前所有活动运行（通知栏停止按钮使用）。 */
     suspend fun cancelAll() {
@@ -301,10 +333,35 @@ class WorkflowRunner @Inject constructor(
         }
 
         var budget = NODE_MAX_ITERATIONS
+        // 信息岛：节点内模型的思考与输出实时同步到运行岛（节流 ~120ms，只取最新一行）
+        var lastStreamPushAt = 0L
         while (budget > 0 && control.signal == null) {
             budget--
-            val response = llmService.streamChatWithTools(messages, tools, settings, {}, {})
+            val reasoningBuffer = StringBuilder()
+            val contentBuffer = StringBuilder()
+            val pushStream = {
+                val now = System.currentTimeMillis()
+                if (now - lastStreamPushAt >= 120) {
+                    lastStreamPushAt = now
+                    agentRunStatusStore.syncWorkflowStream(
+                        runId,
+                        lastNonBlankLine(reasoningBuffer),
+                        lastNonBlankLine(contentBuffer)
+                    )
+                }
+            }
+            val response = llmService.streamChatWithTools(
+                messages, tools, settings,
+                onToken = { token -> contentBuffer.append(token); pushStream() },
+                onReasoning = { token -> reasoningBuffer.append(token); pushStream() }
+            )
             val message = response.choices?.firstOrNull()?.message
+            // 本轮收尾补一次同步，避免节流丢掉最后一行
+            agentRunStatusStore.syncWorkflowStream(
+                runId,
+                lastNonBlankLine(reasoningBuffer),
+                lastNonBlankLine(contentBuffer)
+            )
             val toolCalls = message?.tool_calls
             if (toolCalls.isNullOrEmpty()) {
                 val content = LLMService.sanitizeOutput(message?.content?.let { it as? String } ?: "")
@@ -338,8 +395,16 @@ class WorkflowRunner @Inject constructor(
                 messages.add(ChatMessage("tool", result, toolCallId = tc.id))
                 pendingImages.addAll(ToolImageInjection.imageParts(result, imageStore, gson))
                 if (name == "screenshot") {
+                    // 信息岛：截屏是最耗时的一步，把整步延时同步到 AI 岛并写进运行日志
+                    val latency = parseToolElapsedMs(result)?.let(::formatLatency)
+                    if (latency != null) {
+                        agentRunStatusStore.syncWorkflow(
+                            runId, true, workflow.name, node.name, detail = "截屏延时 $latency"
+                        )
+                    }
                     parseImageNumber(result)?.let { n ->
-                        imageStore.getImage(n)?.let { log(runId, node.orderIndex, "agent", "屏幕截图 #$n", it) }
+                        val suffix = latency?.let { "（延时 $it）" }.orEmpty()
+                        imageStore.getImage(n)?.let { log(runId, node.orderIndex, "agent", "屏幕截图 #$n$suffix", it) }
                     }
                 }
                 if (control.signal != null) break
@@ -423,4 +488,16 @@ class WorkflowRunner @Inject constructor(
     private fun parseImageNumber(result: String): Int? = runCatching {
         gson.fromJson(result, JsonObject::class.java)?.get("image_number")?.asInt
     }.getOrNull()
+
+    /** 流式文本的最后一行非空内容，用于运行岛展示；只扫尾部避免长文本全量遍历。 */
+    private fun lastNonBlankLine(text: CharSequence): String =
+        text.takeLast(2000).lineSequence().map { it.trim() }.lastOrNull { it.isNotEmpty() }.orEmpty()
+
+    /** 截屏工具在结果里回报的整步延时（含 wait_ms 等待与取帧压缩）。 */
+    private fun parseToolElapsedMs(result: String): Long? = runCatching {
+        gson.fromJson(result, JsonObject::class.java)?.get("elapsed_ms")?.asLong
+    }.getOrNull()
+
+    private fun formatLatency(ms: Long): String =
+        if (ms < 1000) "${ms}ms" else String.format(java.util.Locale.US, "%.1fs", ms / 1000.0)
 }

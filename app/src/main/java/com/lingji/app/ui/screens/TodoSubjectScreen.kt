@@ -741,13 +741,31 @@ private fun TodoList(
         }
     }
 
-    // 仅在新条目加入（数量增加）时滚到底部，初始加载、删除、排序不触发。
-    var prevSize by remember { mutableIntStateOf(items.size) }
-    LaunchedEffect(items.size) {
-        if (items.size > prevSize) {
-            listState.animateScrollToItem(items.lastIndex)
+    // 信息岛：新增条目后滚动到该条目本身。自动排序开启时新待办会插到已完成项之前，
+    // 原先固定滚到列表末尾会停在已完成项上，看起来"新待办没有自动出现在上面"。
+    var prevIds by remember { mutableStateOf(items.map { it.id }) }
+    LaunchedEffect(items.map { it.id }) {
+        val currentIds = items.map { it.id }
+        val added = currentIds.filterNot { it in prevIds }
+        prevIds = currentIds
+        when {
+            added.size == 1 -> {
+                val index = currentIds.indexOf(added.first())
+                if (index >= 0) listState.animateScrollToItem(index)
+            }
+            // 首次加载等批量变化仍贴到底部，保持原行为
+            added.size > 1 -> listState.animateScrollToItem(items.lastIndex)
         }
-        prevSize = items.size
+    }
+
+    // 信息岛：自动排序开启时，勾选完成的条目会沉到列表末尾。
+    // LazyColumn 会按 key 把视口锚到被移动的条目上，表现为整页跟着刚完成的待办一路滚到最底部。
+    // 勾选瞬间记下当前视口，顺序变化后按原位次还原，列表就停在原处。
+    var pendingViewportRestore by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+    LaunchedEffect(items.map { it.id }) {
+        val restore = pendingViewportRestore ?: return@LaunchedEffect
+        pendingViewportRestore = null
+        listState.requestScrollToItem(restore.first, restore.second)
     }
 
     // 拖动检测挂在列表容器上，而不是挂在每一行：
@@ -832,7 +850,11 @@ private fun TodoList(
                     modifier = Modifier
                         .graphicsLayer { translationY = shift }
                         .alpha(if (isDragging) 0.15f else 1f),
-                    onToggle = { onToggle(item, it) },
+                    onToggle = { done ->
+                        pendingViewportRestore = listState.firstVisibleItemIndex to
+                            listState.firstVisibleItemScrollOffset
+                        onToggle(item, done)
+                    },
                     onEdit = { onEdit(item) },
                     onDelete = { onDelete(item) },
                     onCopy = { onCopy(item) },

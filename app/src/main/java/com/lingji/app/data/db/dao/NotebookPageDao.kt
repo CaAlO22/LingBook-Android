@@ -19,6 +19,17 @@ interface NotebookPageDao {
     @Query("SELECT * FROM notebook_pages ORDER BY orderIndex ASC")
     fun getAllPages(): Flow<List<NotebookPageEntity>>
 
+    /**
+     * 信息岛：首页卡片只需要页面数量与时间戳，不读取 content。
+     * PDF 导入的页面正文是整页图片的 Base64，整库正文一次性载入会把进程堆撑爆，
+     * 表现为导入大 PDF 结束后回到首页时闪退。
+     */
+    @Query(
+        "SELECT id, subjectId, title, '' AS content, orderIndex, createdAt, updatedAt, indexedAt " +
+            "FROM notebook_pages ORDER BY orderIndex ASC"
+    )
+    fun getAllPageSummaries(): Flow<List<NotebookPageEntity>>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(page: NotebookPageEntity)
 

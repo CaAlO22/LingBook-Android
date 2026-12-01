@@ -10,6 +10,7 @@ import com.lingji.app.data.db.dao.DiaryDao
 import com.lingji.app.data.db.dao.DiaryRevisionDao
 import com.lingji.app.data.db.dao.HabitAuditDao
 import com.lingji.app.data.db.dao.HabitDao
+import com.lingji.app.data.db.dao.MemoryInsertResult
 import com.lingji.app.data.db.dao.ProfileClueDao
 import com.lingji.app.data.db.entities.AgentMemoryEntity
 import com.lingji.app.data.db.entities.DiaryEntity
@@ -23,6 +24,7 @@ import com.lingji.app.data.dream.HabitMaintenance
 import com.lingji.app.data.sync.SyncRepository
 import com.lingji.app.domain.dream.DreamHabitAction
 import com.lingji.app.domain.dream.HabitStatementRevision
+import com.lingji.app.domain.memory.MemoryPolicy
 import com.lingji.app.domain.tool.memory.MemoryTools
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
@@ -182,7 +184,7 @@ class MemoryViewModel @Inject constructor(
             captureFailure("档案线索确认失败") {
                 database.withTransaction {
                     val now = System.currentTimeMillis()
-                    val inserted = dao.insertIfAllowed(
+                    val inserted = dao.insertWithPolicy(
                         AgentMemoryEntity(
                             id = UUID.randomUUID().toString(),
                             content = clue.content,
@@ -190,9 +192,11 @@ class MemoryViewModel @Inject constructor(
                             createdAt = now,
                             updatedAt = now
                         ),
-                        profileLimit = 20
+                        MemoryPolicy.LIMITS
                     )
-                    if (inserted < 0) error("档案已满（20 条），请先合并或删除旧条目")
+                    if (inserted is MemoryInsertResult.ProfileFull) {
+                        error("档案已满（${MemoryPolicy.PROFILE_LIMIT} 条），请先合并或删除旧条目")
+                    }
                     profileClueDao.updateStatus(clue.id, "CONFIRMED", now)
                 }
             } ?: return@launch
@@ -222,15 +226,27 @@ class MemoryViewModel @Inject constructor(
         viewModelScope.launch {
             val now = System.currentTimeMillis()
             if (id == null) {
-                if (category == MemoryTools.PROFILE_CATEGORY &&
-                    dao.countByCategory(MemoryTools.PROFILE_CATEGORY) >= 20
-                ) {
-                    _message.value = "档案已满（20 条），请先合并或删除旧条目"
-                    return@launch
+                when (val result = dao.insertWithPolicy(
+                    AgentMemoryEntity(UUID.randomUUID().toString(), text, category, now, now),
+                    MemoryPolicy.LIMITS
+                )) {
+                    MemoryInsertResult.ProfileFull -> {
+                        _message.value = "档案已满（${MemoryPolicy.PROFILE_LIMIT} 条），请先合并或删除旧条目"
+                        return@launch
+                    }
+                    is MemoryInsertResult.Duplicate -> {
+                        _message.value = "这条记忆已存在"
+                        return@launch
+                    }
+                    is MemoryInsertResult.Inserted -> if (result.evicted.isNotEmpty()) {
+                        _message.value = "已到类别上限，自动淘汰最旧的 ${result.evicted.size} 条记忆"
+                    }
                 }
-                dao.insert(AgentMemoryEntity(UUID.randomUUID().toString(), text, category, now, now))
             } else {
                 dao.update(id, text, category, now)
+                if (category != MemoryPolicy.PROFILE) {
+                    MemoryPolicy.LIMITS[category]?.let { dao.trimToLimit(category, it) }
+                }
             }
             load()
         }

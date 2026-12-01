@@ -1,5 +1,6 @@
 package com.lingji.app.domain.dream
 
+import com.lingji.app.domain.model.DndMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -23,6 +24,17 @@ class DreamPolicyTest {
         assertFalse(DndPolicy.isAppDndActive(12 * 60, 22 * 60, 8 * 60, true))
         assertTrue(DndPolicy.isAppDndActive(10 * 60, 9 * 60, 12 * 60, true))
         assertFalse(DndPolicy.isAppDndActive(10 * 60, 9 * 60, 12 * 60, false))
+    }
+
+    @Test
+    fun appDnd_indefiniteModeStaysActiveUntilTurnedOff() {
+        // 不定时模式全天生效，与时段设置无关
+        assertTrue(DndPolicy.isAppDndActive(12 * 60, 22 * 60, 8 * 60, true, DndMode.INDEFINITE))
+        assertTrue(DndPolicy.isAppDndActive(23 * 60, 12 * 60, 12 * 60, true, DndMode.INDEFINITE))
+        // 关闭开关后不再生效
+        assertFalse(DndPolicy.isAppDndActive(12 * 60, 22 * 60, 8 * 60, false, DndMode.INDEFINITE))
+        // 定时模式仍按时间窗判断
+        assertFalse(DndPolicy.isAppDndActive(12 * 60, 22 * 60, 8 * 60, true, DndMode.SCHEDULED))
     }
 
     @Test

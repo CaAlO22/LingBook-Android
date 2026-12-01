@@ -9,11 +9,14 @@ import com.lingji.app.data.db.entities.HomeConversationEntity
 import com.lingji.app.data.db.entities.HomeFragmentEntity
 import com.lingji.app.data.db.entities.HomeMessageEntity
 import kotlinx.coroutines.flow.Flow
+import java.time.Instant
+import java.time.ZoneId
 
 @Dao
 interface HomeChatDao {
 
-    @Query("SELECT * FROM home_conversations ORDER BY updated_at DESC")
+    /** 旧的「助理动态」统一收件箱不再展示，主动消息改为按天独立会话。 */
+    @Query("SELECT * FROM home_conversations WHERE id != 'agent-notice-inbox' ORDER BY updated_at DESC")
     fun getConversations(): Flow<List<HomeConversationEntity>>
 
     @Query("SELECT * FROM home_conversations WHERE id = :id")
@@ -46,12 +49,12 @@ interface HomeChatDao {
     @Query("SELECT * FROM home_messages WHERE conversation_id = :conversationId ORDER BY timestamp ASC")
     fun getMessages(conversationId: String): Flow<List<HomeMessageEntity>>
 
-    /** Lingent 胶囊未读点：只统计助理动态中有结构化来源的主动消息。 */
-    @Query("SELECT COUNT(*) FROM home_messages WHERE conversation_id = 'agent-notice-inbox' AND proactive_type != '' AND read_at = 0")
+    /** Lingent 胶囊未读点：统计主动会话中的结构化主动消息，隐藏的旧收件箱不计入。 */
+    @Query("SELECT COUNT(*) FROM home_messages WHERE conversation_id != 'agent-notice-inbox' AND proactive_type != '' AND read_at = 0")
     fun observeUnreadProactiveCount(): Flow<Int>
 
-    /** 打开 Lingent 页即清除主动消息未读，不要求当前会话切到助理动态。 */
-    @Query("UPDATE home_messages SET read_at = :now WHERE conversation_id = 'agent-notice-inbox' AND proactive_type != '' AND read_at = 0")
+    /** 打开 Lingent 页即清除主动消息未读，不要求当前会话切到对应会话。 */
+    @Query("UPDATE home_messages SET read_at = :now WHERE conversation_id != 'agent-notice-inbox' AND proactive_type != '' AND read_at = 0")
     suspend fun markProactiveRead(now: Long): Int
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -62,17 +65,19 @@ interface HomeChatDao {
     suspend fun insertMessageIgnore(message: HomeMessageEntity): Long
 
     /**
-     * 主动消息统一写入助理动态，并按 event_key 去重。会话创建、消息插入与活动路径推进同事务。
+     * 主动消息按天写入独立会话，并按 event_key 去重。
+     * 会话创建、消息插入与活动路径推进同事务；会话标题只在首次创建时写入。
      */
     @Transaction
-    suspend fun appendProactiveMessageIfAbsent(message: HomeMessageEntity, inboxTitle: String): Boolean {
-        val now = System.currentTimeMillis()
-        val existing = getConversationById(NoticeInboxConversationId)
+    suspend fun appendProactiveMessage(message: HomeMessageEntity, title: String): Boolean {
+        val conversationId = message.conversation_id
+        val existing = getConversationById(conversationId)
         if (existing == null) {
+            val now = System.currentTimeMillis()
             insertConversation(
                 HomeConversationEntity(
-                    id = NoticeInboxConversationId,
-                    title = inboxTitle,
+                    id = conversationId,
+                    title = title,
                     created_at = now,
                     updated_at = now
                 )
@@ -82,8 +87,8 @@ interface HomeChatDao {
         val inserted = insertMessageIgnore(row)
         if (inserted <= 0) return false
         updateConversationTitleAndLeaf(
-            id = NoticeInboxConversationId,
-            title = inboxTitle,
+            id = conversationId,
+            title = existing?.title ?: title,
             updatedAt = row.updatedAt,
             leafId = row.id
         )
@@ -91,7 +96,14 @@ interface HomeChatDao {
     }
 
     companion object {
-        const val NoticeInboxConversationId = "agent-notice-inbox"
+        /** 主动会话按自然日分组：每天一个会话，避免上下文无限累积。 */
+        fun proactiveConversationId(timestamp: Long): String =
+            "proactive:" + Instant.ofEpochMilli(timestamp).atZone(ZoneId.systemDefault()).toLocalDate()
+
+        fun proactiveConversationTitle(timestamp: Long): String {
+            val date = Instant.ofEpochMilli(timestamp).atZone(ZoneId.systemDefault()).toLocalDate()
+            return "灵记 · ${date.monthValue}月${date.dayOfMonth}日"
+        }
     }
 
     /** 消息树：插入消息与推进活动 leaf 必须同事务，避免进程中断后新消息被旧路径隐藏。 */
@@ -155,6 +167,40 @@ interface HomeChatDao {
 
     @Query("SELECT * FROM home_messages WHERE conversation_id = :conversationId")
     suspend fun getMessagesOnce(conversationId: String): List<HomeMessageEntity>
+
+    /** 信息岛：只取消息 id（删除会话写墓碑用），避免把超大正文读进 CursorWindow。 */
+    @Query("SELECT id FROM home_messages WHERE conversation_id = :conversationId")
+    suspend fun getMessageIds(conversationId: String): List<String>
+
+    // ── 信息岛：历史超大图片消息修复 ──
+    // 旧版把多张无损 PNG 图片 base64 内联进 content，单行超过 CursorWindow（约 2MB）后
+    // 任何整行读取都会抛异常，导致会话打不开、删不掉。以下查询都只投影必要列或分块读取。
+
+    /** 全库正文超过阈值的消息 id；WHERE 中的 length() 在 SQLite 内部计算，不经过 CursorWindow。 */
+    @Query("SELECT id FROM home_messages WHERE length(CAST(content AS BLOB)) > :thresholdBytes")
+    suspend fun getOversizedMessageIds(thresholdBytes: Int): List<String>
+
+    /** 指定会话内正文超过阈值的消息 id。 */
+    @Query("SELECT id FROM home_messages WHERE conversation_id = :conversationId AND length(CAST(content AS BLOB)) > :thresholdBytes")
+    suspend fun getOversizedMessageIdsInConversation(conversationId: String, thresholdBytes: Int): List<String>
+
+    @Query("SELECT length(content) FROM home_messages WHERE id = :id")
+    suspend fun getMessageContentLength(id: String): Int?
+
+    /** 分块读取正文；单块长度远低于 CursorWindow 上限。 */
+    @Query("SELECT substr(content, :start, :count) FROM home_messages WHERE id = :id")
+    suspend fun readMessageContentChunk(id: String, start: Int, count: Int): String?
+
+    @Query("UPDATE home_messages SET content = :content, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun updateMessageContent(id: String, content: String, updatedAt: Long)
+
+    /** 跨会话按关键词搜索消息正文；conversationId 为 null 时搜索全部会话。 */
+    @Query(
+        "SELECT * FROM home_messages WHERE content LIKE :pattern ESCAPE '\\' " +
+            "AND (:conversationId IS NULL OR conversation_id = :conversationId) " +
+            "ORDER BY timestamp DESC LIMIT :limit"
+    )
+    suspend fun searchMessages(pattern: String, conversationId: String?, limit: Int): List<HomeMessageEntity>
 
     @Query("SELECT EXISTS(SELECT 1 FROM home_messages WHERE conversation_id = :id LIMIT 1)")
     suspend fun conversationHasMessages(id: String): Boolean
