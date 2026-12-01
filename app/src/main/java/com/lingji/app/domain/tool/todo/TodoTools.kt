@@ -282,7 +282,7 @@ object TodoTools {
             if (done) repo.setTodoItemDone(item.id, true)
             return buildJsonObject {
                 "id" to item.id
-                "index" to subject.todoItems.size
+                "index" to if (subject.todoAutoSortDone && !done) 0 else subject.todoItems.size
                 "content" to item.content
                 "is_done" to done
                 "reminder" to when {

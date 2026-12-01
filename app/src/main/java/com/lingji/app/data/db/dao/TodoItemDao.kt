@@ -67,6 +67,10 @@ interface TodoItemDao {
     @Query("SELECT COALESCE(MAX(sortOrder), -1) FROM todo_items WHERE subjectId = :subjectId")
     suspend fun maxSortOrder(subjectId: String): Int
 
+    /** 当前学科下的最小排序位次；没有条目时返回 null。 */
+    @Query("SELECT MIN(sortOrder) FROM todo_items WHERE subjectId = :subjectId")
+    suspend fun minSortOrder(subjectId: String): Int?
+
     @Query("UPDATE todo_items SET sortOrder = :sortOrder, updatedAt = :updatedAt WHERE id = :id")
     suspend fun updateSortOrder(id: String, sortOrder: Int, updatedAt: Long)
 

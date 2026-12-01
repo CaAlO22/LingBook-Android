@@ -6,12 +6,16 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberCoroutineScope
+import com.lingji.app.ui.components.mouseDragPageTurn
+import com.lingji.app.ui.components.mouseWheelPageTurn
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.lingji.app.domain.model.HorizontalSwipeAction
 import com.lingji.app.domain.model.NotebookPage
 import com.lingji.app.ui.components.NotebookPageEditor
 import com.lingji.app.ui.components.NotebookPageEditorHostState
+import kotlinx.coroutines.launch
 
 @Composable
 fun NotebookEditorArea(
@@ -24,8 +28,10 @@ fun NotebookEditorArea(
     onUpdate: (NotebookPage) -> Unit,
     onPageChange: (String) -> Unit,
     onCursorYChange: ((Float) -> Unit)? = null,
-    onDebugInfo: ((String) -> Unit)? = null
+    onDebugInfo: ((String) -> Unit)? = null,
+    onImageClick: ((String, Int) -> Unit)? = null
 ) {
+    val scope = rememberCoroutineScope()
     when (swipeAction) {
         HorizontalSwipeAction.TOGGLE_PREVIEW -> {
             val pagerState = rememberPagerState(
@@ -43,7 +49,24 @@ fun NotebookEditorArea(
             }
             HorizontalPager(
                 state = pagerState,
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .mouseWheelPageTurn(
+                        enabled = true,
+                        canTurnPage = { direction -> pagerState.currentPage + direction in 0..1 }
+                    ) { direction ->
+                        scope.launch {
+                            pagerState.animateScrollToPage((pagerState.currentPage + direction).coerceIn(0, 1))
+                        }
+                    }
+                    .mouseDragPageTurn(
+                        enabled = true,
+                        canTurnPage = { direction -> pagerState.currentPage + direction in 0..1 }
+                    ) { direction ->
+                        scope.launch {
+                            pagerState.animateScrollToPage((pagerState.currentPage + direction).coerceIn(0, 1))
+                        }
+                    },
                 userScrollEnabled = true
             ) { pageIndex ->
                 if (editorHostState.isPreview != (pageIndex == 1)) {
@@ -60,7 +83,8 @@ fun NotebookEditorArea(
                         .fillMaxSize()
                         .padding(start = 12.dp, end = 12.dp, top = 8.dp),
                     onCursorYChange = onCursorYChange,
-                    onDebugInfo = onDebugInfo
+                    onDebugInfo = onDebugInfo,
+                    onImageClick = onImageClick
                 )
             }
         }
@@ -83,7 +107,32 @@ fun NotebookEditorArea(
             }
             HorizontalPager(
                 state = pagerState,
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .mouseWheelPageTurn(
+                        enabled = true,
+                        canTurnPage = { direction ->
+                            pages.getOrNull(pagerState.currentPage + direction) != null
+                        }
+                    ) { direction ->
+                        scope.launch {
+                            pagerState.animateScrollToPage(
+                                (pagerState.currentPage + direction).coerceIn(pages.indices)
+                            )
+                        }
+                    }
+                    .mouseDragPageTurn(
+                        enabled = true,
+                        canTurnPage = { direction ->
+                            pages.getOrNull(pagerState.currentPage + direction) != null
+                        }
+                    ) { direction ->
+                        scope.launch {
+                            pagerState.animateScrollToPage(
+                                (pagerState.currentPage + direction).coerceIn(pages.indices)
+                            )
+                        }
+                    },
                 userScrollEnabled = true
             ) { pageIndex ->
                 val displayPage = pages.getOrNull(pageIndex) ?: return@HorizontalPager
@@ -98,7 +147,8 @@ fun NotebookEditorArea(
                         .fillMaxSize()
                         .padding(start = 12.dp, end = 12.dp, top = 8.dp),
                     onCursorYChange = onCursorYChange,
-                    onDebugInfo = onDebugInfo
+                    onDebugInfo = onDebugInfo,
+                    onImageClick = onImageClick
                 )
             }
         }
@@ -114,7 +164,8 @@ fun NotebookEditorArea(
                     .fillMaxSize()
                     .padding(start = 12.dp, end = 12.dp, top = 8.dp),
                 onCursorYChange = onCursorYChange,
-                onDebugInfo = onDebugInfo
+                onDebugInfo = onDebugInfo,
+                onImageClick = onImageClick
             )
         }
     }

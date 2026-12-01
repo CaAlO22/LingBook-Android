@@ -67,7 +67,7 @@
     <string name="todo_menu_repeat">重复规则</string>
     <string name="todo_menu_repeat_readonly">%1$s（创建后不可修改）</string>
     <string name="todo_menu_auto_sort">自动排序</string>
-    <string name="todo_menu_auto_sort_on">已开启：完成项沉底，取消完成自动上浮</string>
+    <string name="todo_menu_auto_sort_on">已开启：完成项沉底，新增项置顶，取消完成自动上浮</string>
     <string name="todo_menu_auto_sort_off">已关闭：勾选完成的待办保持原位</string>
     <string name="todo_reminder_title_item">待办提醒</string>
     <string name="todo_reminder_title_list">列表提醒</string>
@@ -186,6 +186,9 @@
     <string name="cd_generate_index">生成索引</string>
 
     <string name="cd_remove_image">移除图片</string>
+    <string name="cd_view_image">笔记图片，点击查看大图</string>
+    <string name="image_load_failed">图片加载失败</string>
+    <string name="cd_close_image_viewer">关闭图片查看器</string>
     <string name="content_hint">在此输入页面内容…</string>
     <string name="chat_placeholder">询问 AI 关于当前页的内容…</string>
     <string name="chat_target">询问：%1$s</string>

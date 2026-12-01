@@ -381,6 +381,7 @@ fun TodoSubjectScreen(
                         TodoList(
                             items = liveSubject.todoItems,
                             repeat = liveSubject.todoRepeat,
+                            autoSortDone = liveSubject.todoAutoSortDone,
                             modifier = Modifier.weight(1f),
                             onToggle = { item, done -> viewModel.setTodoItemDone(item.id, done) },
                             onEdit = { editingItem = it },
@@ -641,13 +642,14 @@ private fun TodoInputBar(
 }
 
 /**
- * 待办列表：左侧手柄拖动排序、长按条目复制正文、新增条目后自动滚到底部。
+ * 待办列表：左侧手柄拖动排序、长按条目复制正文；新增条目时滚动到其所在位置。
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun TodoList(
     items: List<TodoItem>,
     repeat: TodoRepeat,
+    autoSortDone: Boolean,
     onToggle: (TodoItem, Boolean) -> Unit,
     onEdit: (TodoItem) -> Unit,
     onDelete: (TodoItem) -> Unit,
