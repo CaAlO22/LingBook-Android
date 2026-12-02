@@ -1,0 +1,56 @@
+# Gradle files
+.gradle/
+build/
+app/build/
+
+# Local configuration file (sdk path, etc)
+local.properties
+
+# Android Studio / IntelliJ
+.idea/
+*.iml
+*.ipr
+*.iws
+
+# Kotlin
+.kotlin/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Log files
+*.log
+
+# Android captures
+/captures
+.externalNativeBuild
+.cxx/
+
+# APK / AAB artifacts
+*.apk
+*.ap_
+*.aab
+/app/release/
+/app/debug/
+
+# Keystore files
+*.jks
+*.keystore
+
+# Project private docs
+AGENTS.md
+MIGRATION_PLAN.md
+
+# Temporary working files
+tmp/
+
+# Release temp files (contain Gitee access_token - DO NOT commit)
+release_body.json
+release_v*.json
+
+# Compose worktrees (isolated feature development)
+.worktrees/
+
+# Node dependencies for icon generation scripts
+scripts/node_modules/

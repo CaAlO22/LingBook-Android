@@ -1,0 +1,111 @@
+package com.lingji.core.agent.windows
+
+import com.google.gson.JsonArray
+import com.google.gson.JsonObject
+import com.lingji.agent.image.InMemoryImageStore
+import com.lingji.agent.tool.Tool
+import com.lingji.core.agent.desktop.DesktopNoteStore
+import com.lingji.core.agent.desktop.DesktopNoteTools
+import com.lingji.core.agent.desktop.NotePage
+import com.lingji.core.agent.desktop.NoteSubject
+import com.lingji.core.model.AISettings
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+
+/**
+ * 桌面工具与手机端「同名同参」的回归测试：名称、properties 键、required 必须逐一相等。
+ * 差异只允许出现在 description 与 execute 实现。
+ */
+class WindowsToolSchemaTest {
+
+    private val tools: Map<String, Tool> by lazy {
+        WindowsTools.create(WindowsExecutor(), InMemoryImageStore(), AISettings()).associateBy { it.name } +
+            DesktopNoteTools.create(object : DesktopNoteStore {
+                override suspend fun listSubjects(): List<NoteSubject> = emptyList()
+                override suspend fun createSubject(title: String, type: String) = NoteSubject("id", title, type)
+                override suspend fun createPage(subjectId: String, title: String, content: String): NotePage? = null
+            }).associateBy { it.name }
+    }
+
+    private fun params(tool: String): JsonObject = tools.getValue(tool).parameters
+
+    private fun props(tool: String): List<String> =
+        params(tool).getAsJsonObject("properties")?.keySet()?.sorted() ?: emptyList()
+
+    private fun required(tool: String): List<String> =
+        params(tool).getAsJsonArray("required")?.map { it.asString }?.sorted() ?: emptyList()
+
+    private fun enumOf(tool: String, param: String): List<String> =
+        params(tool).getAsJsonObject("properties").getAsJsonObject(param)
+            .getAsJsonArray("enum").map { it.asString }
+
+    @Test
+    fun phoneTools_keepSameNamesAndParameters() {
+        assertEquals(listOf("app"), props("open_app"))
+        assertEquals(listOf("app"), required("open_app"))
+
+        // dial 仅在系统存在 tel: 处理器时注册；参数仍是手机端的 {number}
+        if (tools.containsKey("dial")) {
+            assertEquals(listOf("number"), props("dial"))
+            assertEquals(listOf("number"), required("dial"))
+        }
+
+        assertEquals(listOf("page"), props("open_settings"))
+        assertEquals(listOf("page"), required("open_settings"))
+        assertEquals(
+            listOf("accessibility", "app_details", "battery", "bluetooth", "date", "developer", "display", "location", "notification", "sound", "storage", "wifi"),
+            enumOf("open_settings", "page").sorted()
+        )
+
+        assertEquals(emptyList(), props("get_screen"))
+
+        assertEquals(listOf("index", "x", "y"), props("tap"))
+        assertEquals(emptyList(), required("tap"))
+
+        assertEquals(listOf("text"), props("type_text"))
+        assertEquals(listOf("text"), required("type_text"))
+
+        assertEquals(listOf("direction", "duration_ms", "x1", "x2", "y1", "y2"), props("swipe"))
+        assertEquals(emptyList(), required("swipe"))
+        assertEquals(listOf("down", "left", "right", "up"), enumOf("swipe", "direction").sorted())
+
+        assertEquals(listOf("action"), props("global_action"))
+        assertEquals(listOf("action"), required("global_action"))
+        assertEquals(listOf("back", "home", "notifications", "recents"), enumOf("global_action", "action").sorted())
+
+        assertEquals(listOf("wait_ms"), props("screenshot"))
+        assertEquals(emptyList(), required("screenshot"))
+    }
+
+    @Test
+    fun noteTools_keepSameNamesAndParameters() {
+        assertEquals(emptyList(), props("list_subjects"))
+
+        assertEquals(
+            listOf("repeat_days", "repeat_interval_days", "repeat_type", "title", "type"),
+            props("create_subject")
+        )
+        assertEquals(listOf("title"), required("create_subject"))
+        assertEquals(listOf("FRAGMENT", "NOTEBOOK", "TODO"), enumOf("create_subject", "type").sorted())
+
+        assertEquals(listOf("content", "subject_id", "title"), props("create_page"))
+        assertEquals(listOf("subject_id"), required("create_page"))
+    }
+
+    @Test
+    fun everyToolIsObjectSchemaWithName() {
+        tools.values.forEach { tool ->
+            assertTrue(tool.name.isNotBlank(), "tool name blank")
+            assertEquals("object", tool.parameters.get("type").asString, "${tool.name} parameters type")
+            assertTrue(tool.parameters.has("properties"), "${tool.name} missing properties")
+            val required = tool.parameters.getAsJsonArray("required") ?: JsonArray()
+            required.forEach { assertTrue(tool.parameters.getAsJsonObject("properties").has(it.asString), "${tool.name} required ${it.asString} missing") }
+        }
+    }
+
+    @Test
+    fun shareText_isNotRegisteredOnDesktop() {
+        assertTrue(!tools.containsKey("share_text"), "Windows 无系统分享面板，share_text 不应注册")
+    }
+}

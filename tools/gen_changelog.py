@@ -25,9 +25,10 @@ import urllib.request
 from datetime import date as _date
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-GRADLE_FILE = os.path.join(REPO_ROOT, "app", "build.gradle.kts")
-CURRENT_MD = os.path.join(REPO_ROOT, "docs", "changelog", "current.md")
-OUTPUT = os.path.join(REPO_ROOT, "app", "src", "main", "res", "raw", "changelog.json")
+ANDROID_ROOT = os.path.join(REPO_ROOT, "android")
+GRADLE_FILE = os.path.join(ANDROID_ROOT, "app", "build.gradle.kts")
+CURRENT_MD = os.path.join(ANDROID_ROOT, "docs", "changelog", "current.md")
+OUTPUT = os.path.join(ANDROID_ROOT, "app", "src", "main", "res", "raw", "changelog.json")
 API = "https://api.github.com/repos/CaAlO22/LingBook-Android/releases?per_page=100"
 
 # 纯安装说明类句子，对更新日志没有价值

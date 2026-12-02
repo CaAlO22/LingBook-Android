@@ -1,0 +1,373 @@
+package com.lingji.app.data.agent
+
+import com.google.gson.JsonArray
+import com.google.gson.JsonObject
+import com.lingji.agent.image.ImageStore
+import com.lingji.agent.llm.ChatMessage
+import com.lingji.agent.llm.ChatResponse
+import com.lingji.agent.model.Workflow
+import com.lingji.agent.model.WorkflowNode
+import com.lingji.agent.model.WorkflowRun
+import com.lingji.agent.model.WorkflowRunMessage
+import com.lingji.agent.port.AgentLlm
+import com.lingji.agent.port.DeviceProfile
+import com.lingji.agent.port.NoticeSink
+import com.lingji.agent.port.PromptContext
+import com.lingji.agent.port.PromptHabit
+import com.lingji.agent.port.RunLogSink
+import com.lingji.agent.port.RunStatusSink
+import com.lingji.agent.port.SettingsSource
+import com.lingji.agent.port.ToolProvider
+import com.lingji.agent.port.WorkflowRunStore
+import com.lingji.agent.port.WorkflowStore
+import com.lingji.app.data.db.dao.AgentMemoryDao
+import com.lingji.app.data.db.dao.DiaryDao
+import com.lingji.app.data.db.dao.HabitDao
+import com.lingji.app.data.db.dao.WorkflowDao
+import com.lingji.app.data.db.dao.WorkflowRunDao
+import com.lingji.app.data.db.entities.AgentWorkflowEntity
+import com.lingji.app.data.db.entities.WorkflowNodeEntity
+import com.lingji.app.data.db.entities.WorkflowRunEntity
+import com.lingji.app.data.db.entities.WorkflowRunMessageEntity
+import com.lingji.app.data.remote.LLMService
+import com.lingji.app.data.reminder.NoticeScheduler
+import com.lingji.app.data.repository.SettingsRepository
+import com.lingji.app.domain.dream.HabitPolicy
+import com.lingji.app.domain.model.AISettings
+import com.lingji.app.domain.model.ThinkingLevel
+import com.lingji.app.domain.model.toAISettings
+import com.lingji.app.domain.provider.ProviderRegistry
+import com.lingji.app.domain.tool.ScopedToolRegistry
+import com.lingji.app.domain.tool.ToolRegistry
+import com.lingji.app.domain.tool.memory.MemoryTools
+import java.util.UUID
+
+/**
+ * 安卓侧对共享 agent 内核（com.lingji.agent）的端口实现。
+ *
+ * 共享层只依赖接口；这里把 Room、ToolRegistry、LLMService、通知/运行岛/会话图片
+ * 等平台能力适配进去，避免在共享代码里出现任何 Android 依赖。
+ */
+
+// ───────────────────────── 数据模型映射 ─────────────────────────
+
+internal fun AgentWorkflowEntity.toModel() = Workflow(
+    id = id,
+    name = name,
+    description = description,
+    createdAt = createdAt,
+    updatedAt = updatedAt
+)
+
+internal fun WorkflowNodeEntity.toModel() = WorkflowNode(
+    id = id,
+    workflowId = workflowId,
+    orderIndex = orderIndex,
+    name = name,
+    markdown = markdown,
+    createdAt = createdAt,
+    updatedAt = updatedAt
+)
+
+internal fun WorkflowNode.toEntity() = WorkflowNodeEntity(
+    id = id,
+    workflowId = workflowId,
+    orderIndex = orderIndex,
+    name = name,
+    markdown = markdown,
+    createdAt = createdAt,
+    updatedAt = updatedAt
+)
+
+internal fun WorkflowRunEntity.toModel() = WorkflowRun(
+    id = id,
+    workflowId = workflowId,
+    currentNodeIndex = currentNodeIndex,
+    currentNodeName = currentNodeName,
+    status = status,
+    handoff = handoff,
+    pendingQuestion = pendingQuestion,
+    pendingImage = pendingImage,
+    input = input,
+    inputImagesJson = inputImagesJson,
+    visitCount = visitCount,
+    createdAt = createdAt,
+    updatedAt = updatedAt
+)
+
+internal fun WorkflowRun.toEntity() = WorkflowRunEntity(
+    id = id,
+    workflowId = workflowId,
+    currentNodeIndex = currentNodeIndex,
+    currentNodeName = currentNodeName,
+    status = status,
+    handoff = handoff,
+    pendingQuestion = pendingQuestion,
+    pendingImage = pendingImage,
+    input = input,
+    inputImagesJson = inputImagesJson,
+    visitCount = visitCount,
+    createdAt = createdAt,
+    updatedAt = updatedAt
+)
+
+internal fun WorkflowRunMessageEntity.toModel() = WorkflowRunMessage(
+    id = id,
+    runId = runId,
+    nodeIndex = nodeIndex,
+    role = role,
+    content = content,
+    imageUri = imageUri,
+    timestamp = timestamp
+)
+
+// ───────────────────────── 存储 / 日志 / 状态 ─────────────────────────
+
+class RoomWorkflowStore(private val dao: WorkflowDao) : WorkflowStore {
+    override suspend fun all(): List<Workflow> = dao.getAllOnce().map { it.toModel() }
+
+    override suspend fun byId(id: String): Workflow? = dao.getByIdOnce(id)?.toModel()
+
+    override suspend fun byName(name: String): Workflow? = dao.getByNameOnce(name)?.toModel()
+
+    override suspend fun nodes(workflowId: String): List<WorkflowNode> =
+        dao.getNodesOnce(workflowId).map { it.toModel() }
+
+    override suspend fun insert(workflow: Workflow) = dao.insert(
+        AgentWorkflowEntity(
+            id = workflow.id,
+            name = workflow.name,
+            description = workflow.description,
+            createdAt = workflow.createdAt,
+            updatedAt = workflow.updatedAt
+        )
+    )
+
+    override suspend fun update(id: String, name: String, description: String, updatedAt: Long) =
+        dao.update(id, name, description, updatedAt)
+
+    override suspend fun delete(id: String) = dao.deleteById(id)
+
+    override suspend fun insertNode(node: WorkflowNode) = dao.insertNode(node.toEntity())
+
+    override suspend fun deleteNodes(workflowId: String) = dao.deleteNodesByWorkflow(workflowId)
+}
+
+class RoomWorkflowRunStore(private val dao: WorkflowRunDao) : WorkflowRunStore {
+    override suspend fun run(id: String): WorkflowRun? = dao.getByIdOnce(id)?.toModel()
+
+    override suspend fun active(): List<WorkflowRun> = dao.getActiveOnce().map { it.toModel() }
+
+    override suspend fun recent(limit: Int): List<WorkflowRun> =
+        dao.getRecentOnce(limit).map { it.toModel() }
+
+    override suspend fun insert(run: WorkflowRun) = dao.insert(run.toEntity())
+
+    override suspend fun updateProgress(
+        id: String,
+        nodeIndex: Int,
+        nodeName: String,
+        handoff: String,
+        status: String,
+        at: Long
+    ) = dao.updateProgress(id, nodeIndex, nodeName, handoff, status, at)
+
+    override suspend fun setPaused(id: String, question: String, image: String?, at: Long) =
+        dao.setPaused(id, question, image, at)
+
+    override suspend fun updateVisitCount(id: String, count: Int, at: Long) =
+        dao.updateVisitCount(id, count, at)
+
+    override suspend fun finish(id: String, status: String, at: Long) = dao.finish(id, status, at)
+
+    override suspend fun insertMessage(message: WorkflowRunMessage) = dao.insertMessage(
+        WorkflowRunMessageEntity(
+            id = message.id,
+            runId = message.runId,
+            nodeIndex = message.nodeIndex,
+            role = message.role,
+            content = message.content,
+            imageUri = message.imageUri,
+            timestamp = message.timestamp
+        )
+    )
+
+    override suspend fun messages(runId: String): List<WorkflowRunMessage> =
+        dao.getMessagesOnce(runId).map { it.toModel() }
+}
+
+/** 节点/执行器日志写入 workflow_run_messages。 */
+class AndroidRunLogSink(private val dao: WorkflowRunDao) : RunLogSink {
+    override suspend fun log(message: WorkflowRunMessage) {
+        dao.insertMessage(
+            WorkflowRunMessageEntity(
+                id = message.id.ifBlank { UUID.randomUUID().toString() },
+                runId = message.runId,
+                nodeIndex = message.nodeIndex,
+                role = message.role,
+                content = message.content,
+                imageUri = message.imageUri,
+                timestamp = message.timestamp
+            )
+        )
+    }
+}
+
+class AndroidRunStatusSink(private val store: AgentRunStatusStore) : RunStatusSink {
+    override fun syncWorkflow(runId: String, running: Boolean, taskName: String, nodeName: String, detail: String) =
+        store.syncWorkflow(runId, running, taskName, nodeName, detail)
+
+    override fun syncWorkflowStream(runId: String, reasoningLine: String, outputLine: String) =
+        store.syncWorkflowStream(runId, reasoningLine, outputLine)
+}
+
+class AndroidNoticeSink(private val scheduler: NoticeScheduler) : NoticeSink {
+    override suspend fun notifyResult(title: String, text: String) = scheduler.notifyResult(title, text)
+}
+
+class AndroidSettingsSource(
+    private val settingsRepository: SettingsRepository,
+    private val fixedSettings: AISettings? = null
+) : SettingsSource {
+    override suspend fun isConfigured(): Boolean {
+        val settings = fixedSettings ?: settingsRepository.getSettingsOnce()
+        return settings.apiKey.isNotBlank() && settings.baseUrl.isNotBlank() && settings.modelName.isNotBlank()
+    }
+}
+
+// ───────────────────────── 工具 ─────────────────────────
+
+class AndroidToolProvider(
+    private val registry: ToolRegistry,
+    private val scoped: ScopedToolRegistry? = null
+) : ToolProvider {
+
+    override fun getTool(name: String): com.lingji.agent.tool.Tool? = registry.getTool(name)
+
+    override fun schemas(): JsonArray = scoped?.toOpenAITools() ?: registry.toOpenAITools()
+
+    override suspend fun executeTool(name: String, params: JsonObject): String =
+        scoped?.executeTool(name, params) ?: registry.executeTool(name, params)
+}
+
+// ───────────────────────── LLM ─────────────────────────
+
+class AndroidAgentLlm(
+    private val llmService: LLMService,
+    private val settingsRepository: SettingsRepository,
+    private val fixedSettings: AISettings? = null
+) : AgentLlm {
+
+    private suspend fun current(): AISettings = fixedSettings ?: settingsRepository.getSettingsOnce()
+
+    override suspend fun hasAssistant(): Boolean = current().assistantModel != null
+
+    override suspend fun keepReasoning(): Boolean {
+        val settings = current()
+        return ProviderRegistry.requiresReasoningHistory(settings.provider, settings.thinkingLevel)
+    }
+
+    override suspend fun keepAssistantReasoning(): Boolean {
+        val assistant = current().assistantModel ?: return false
+        return ProviderRegistry.requiresReasoningHistory(assistant.provider, assistant.thinkingLevel)
+    }
+
+    override suspend fun supportsVision(): Boolean {
+        val settings = current()
+        return ProviderRegistry.supportsVision(settings.provider, settings.modelName)
+    }
+
+    override suspend fun streamChat(
+        messages: List<ChatMessage>,
+        tools: JsonArray,
+        onToken: (String) -> Unit,
+        onReasoning: (String) -> Unit
+    ): ChatResponse = llmService.streamChatWithTools(messages, tools, current(), onToken, onReasoning)
+
+    override suspend fun chatAsAssistant(messages: List<ChatMessage>, tools: JsonArray): ChatResponse {
+        val settings = current()
+        val assistant = settings.assistantModel ?: error("未配置辅助模型")
+        return llmService.chatWithTools(messages, tools, assistant.toAISettings(settings.agentTemperature))
+    }
+
+    override suspend fun review(messages: List<ChatMessage>): ChatResponse =
+        llmService.chatWithTools(
+            messages,
+            JsonArray(),
+            current().copy(thinkingLevel = ThinkingLevel.OFF)
+        )
+}
+
+// ───────────────────────── 提示词上下文 ─────────────────────────
+
+class AndroidPromptContext(
+    private val agentMemoryDao: AgentMemoryDao,
+    private val diaryDao: DiaryDao,
+    private val habitDao: HabitDao,
+    private val workflowDao: WorkflowDao,
+    override val device: DeviceProfile
+) : PromptContext {
+
+    override suspend fun profile(): List<String> =
+        agentMemoryDao.getByCategoryOnce(MemoryTools.PROFILE_CATEGORY).map { it.content }
+
+    override suspend fun diaries(): List<Pair<String, String>> =
+        diaryDao.getRecent(3)
+            .filter { it.summary.isNotBlank() }
+            .map { it.date to it.summary }
+
+    override suspend fun habits(): List<PromptHabit> =
+        habitDao.getActiveTop(HabitPolicy.ACTIVE_TOP_K)
+            .map { PromptHabit(it.statement, it.triggerJson, it.score.toLong()) }
+
+    override suspend fun workflows(): List<Pair<String, String>> =
+        workflowDao.getAllOnce().map { it.name to it.description }
+}
+
+/**
+ * 手机设备档案：提示词中的手机措辞与「盲跑前先要屏幕共享」检查。
+ * 单笔记链路不会执行工作流，传入默认 prepare（恒 null）即可。
+ */
+class AndroidPhoneProfile(
+    private val prepareCheck: suspend () -> String? = { null }
+) : DeviceProfile {
+
+    override val agentName: String = AGENT_NAME
+    override val deviceLabel: String = "手机"
+    override val personaLine: String =
+        "- 操控手机时：涉及付款、发送消息、删除数据等不可逆动作，执行前必须向用户确认；截屏内容会发给 AI 模型，隐私界面先征得同意。"
+    override val rules: String = PHONE_RULES
+    override val visualRules: String = VISUAL_RULES
+    override val nodeRules: String = NODE_RULES
+
+    override fun nodeRulesFor(nextTargets: List<String>): String =
+        NODE_RULES.replace("（由节点解析结果给出）", "（${nextTargets.joinToString(" / ")}）")
+
+    override suspend fun prepare(): String? = prepareCheck()
+
+    companion object {
+        const val AGENT_NAME = "手机操作"
+
+        private const val PHONE_RULES = """【手机操控】
+- 手机操作前需要先开启屏幕共享：工具返回 SCREEN_CAPTURE_DISABLED 时已弹授权窗，等用户允许后再重试，授权前不要盲操作。
+- 点击、滑动、返回都可能触发界面切换或加载：需要确认跳转结果时，截图必须带 wait_ms=1000~2000 延时，等界面稳定后再看。
+- 若截图仍是旧画面，加大 wait_ms 重拍，直到确认画面确实变化或稳定；确认画面未变化之前不要补点同一位置。
+- 应用启动、页面加载、提交表单优先等待，不要连续空点；每次操作后用 get_screen / screenshot 核对结果。
+- 游戏、画布等没有控件树的界面，先用 screenshot 定位，再用 swipe 的坐标模式滑动；需要慢速拖动时加大 duration_ms。"""
+
+        private const val VISUAL_RULES = """【图示】需要图示复杂内容（图表、流程、结构、对比）时，可在回复中输出 ```html 围栏块，前端会渲染为内联可交互图示。
+- 内容必须完全自包含：内联 CSS/JS，禁止引用任何外部资源；唯一例外是 chart.js，可写 https://cdn.jsdelivr.net/npm/chart.js@4/dist/chart.umd.js，应用会本地供给。
+- 图示简洁清晰、适合手机宽度查看；几句话能说清的内容不要用它。"""
+
+        /** 工作流节点【规则】段，与旧 WorkflowRunner.buildNodePrompt 逐字一致。 */
+        private val NODE_RULES = """
+- 节点指示是经验提示，不是脚本：每步以当前屏幕实际状态为准，先 get_screen（控件树不够用时 screenshot）再操作。
+- 涉及付款、发送消息、删除数据等不可逆动作，必须先 ask_user 征得用户同意。
+- 达成当前节点的结束条件后调用 go_next，node 必须取自本节点「下个节点名称」（由节点解析结果给出），handoff 写清屏幕状态与目标节点需知事实；「结束」表示完成工作流。未达成条件禁止跳转。
+- 同一动作失败两次就换策略；仍无望则 abort 说明原因，不要空转。
+- 需要用户决策或信息时 ask_user（可附截图编号），流程会暂停等待回答。
+- 点击、滑动、返回可能触发界面切换或加载：需要确认跳转结果时，截图必须带 wait_ms=1000~2000 延时；仍是旧画面就加大 wait_ms 重拍，确认画面确实未变化前不要补点同一位置。
+- 页面加载/应用启动用 wait 等待，不要连续空点。
+- 游戏、画布等没有控件树的界面，先用 screenshot 定位，再用 swipe 的坐标模式滑动；需要慢速拖动时加大 duration_ms。""".trimIndent()
+    }
+}

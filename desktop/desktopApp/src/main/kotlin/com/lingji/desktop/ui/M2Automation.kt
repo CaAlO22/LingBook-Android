@@ -1,0 +1,233 @@
+package com.lingji.desktop.ui
+
+import com.lingji.core.model.Subject
+import com.lingji.core.model.SubjectType
+import com.lingji.core.model.TodoItem
+import com.lingji.desktop.data.io.LibraryIo
+import kotlinx.coroutines.delay
+import java.awt.Rectangle
+import java.awt.Robot
+import java.awt.Window
+import java.awt.event.KeyEvent
+import java.io.File
+import javax.imageio.ImageIO
+
+/**
+ * M2 自动化取证：
+ * - `--ui DIR`：建库 → 截图（列表 / 编辑器 / 预览含表格与 HTML 块 / 待办 / 原生输入回车提交）→ 导出 JSON+Markdown。
+ * - `--check DIR`：用同一数据库重启，读库截图并逐项校验持久化结果。
+ * 证据全部写进 DIR（新目录），不覆盖 M1 的 evidence。
+ */
+suspend fun runM2UiAutomation(store: LibraryStore, window: Window, dir: File) {
+    val log = StringBuilder()
+    fun logln(line: String) = log.appendLine(line)
+    runCatching {
+        dir.mkdirs()
+        val shots = File(dir, "screens").apply { mkdirs() }
+        logln("M2 UI 自动化 ${java.time.LocalDateTime.now()}")
+        logln("data=${store.dbPath}")
+        logln("window=${window.bounds}")
+
+        delay(1200)
+        window.isAlwaysOnTop = true
+        window.toFront()
+        window.requestFocus()
+        delay(600)
+        logln("bounds(capture)=${window.bounds} alwaysOnTop=${window.isAlwaysOnTop}")
+
+        // 造数据：文件夹 + 笔记本（表格/代码/行内 HTML/复杂 HTML 块）+ 待办 + 碎片
+        val folder = store.repo.createFolder("学习")
+        val note = store.repo.createNote(SubjectType.NOTEBOOK, folder.id, "灵记桌面版 M2")
+        val firstPage = note.pages.orEmpty().first()
+        store.repo.savePage(note.id, firstPage.copy(title = "渲染验证", content = DEMO_MARKDOWN))
+
+        val todo = store.repo.createNote(SubjectType.TODO, null, "今日待办")
+        store.repo.upsertTodo(todo.id, TodoItem(content = "验证 SQLite 持久化", sortOrder = 0))
+        store.repo.upsertTodo(todo.id, TodoItem(content = "检查表格与 HTML 兜底", sortOrder = 1))
+        store.repo.upsertTodo(todo.id, TodoItem(content = "导出 JSON / Markdown", sortOrder = 2, isDone = true))
+
+        val fragment = store.repo.createNote(SubjectType.FRAGMENT, folder.id, "碎片示例")
+        store.repo.updateSubject(
+            fragment.copy(
+                aggregatedNote = "# 碎片聚合\n\n- 碎片输入 → AI 合并（M3 接入）\n- 桌面端已具备本地编辑与渲染能力"
+            )
+        )
+
+        store.reload()
+        delay(900)
+        capture(window, File(shots, "01-library.png"))
+        logln("shot 01-library.png")
+
+        store.openNote(note.id)
+        delay(900)
+        capture(window, File(shots, "02-editor-source.png"))
+        logln("shot 02-editor-source.png")
+
+        store.togglePreview()
+        delay(3500) // 等 JavaFX WebView 首次初始化
+        capture(window, File(shots, "03-preview-top.png"))
+        logln("shot 03-preview-top.png")
+
+        val robot = Robot()
+        robot.mouseMove(window.bounds.x + 460, window.bounds.y + 620)
+        robot.mouseWheel(10)
+        delay(900)
+        capture(window, File(shots, "04-preview-html.png"))
+        logln("shot 04-preview-html.png（滚轮下滑，WebView HTML 块）")
+
+        store.openNote(todo.id)
+        delay(900)
+        capture(window, File(shots, "05-todo.png"))
+        logln("shot 05-todo.png")
+
+        // 原生输入窗口真的能写回：打开添加框 → Robot 输入 ASCII → 空格提交中文输入法组合 → Enter
+        store.requestTodoInput()
+        delay(2200)
+        typeAscii(robot, "auto-ime-test")
+        robot.delay(250)
+        robot.keyPress(KeyEvent.VK_SPACE)
+        robot.keyRelease(KeyEvent.VK_SPACE)
+        robot.delay(300)
+        robot.keyPress(KeyEvent.VK_ENTER)
+        robot.keyRelease(KeyEvent.VK_ENTER)
+        delay(1000)
+        if (store.repo.stats().todos < 4) {
+            // 首次 Enter 可能被输入法用于上屏，补一次
+            robot.keyPress(KeyEvent.VK_ENTER)
+            robot.keyRelease(KeyEvent.VK_ENTER)
+            delay(1000)
+        }
+        val afterIme = store.repo.stats()
+        logln("native ime submit -> todos=${afterIme.todos} (期望 4)")
+        capture(window, File(shots, "06-todo-ime-added.png"))
+        logln("shot 06-todo-ime-added.png（NativeImeTextField + Enter 提交）")
+
+        store.closeEditor()
+        delay(700)
+        capture(window, File(shots, "07-library-after.png"))
+        logln("shot 07-library-after.png")
+
+        // 导出
+        val snapshot = store.repo.load()
+        val json = LibraryIo.writeJson(File(dir, "library.json"), snapshot)
+        val mdCount = LibraryIo.writeAllMarkdown(File(dir, "markdown"), snapshot)
+        val stats = store.repo.stats()
+        logln("stats: folders=${stats.folders} subjects=${stats.subjects} pages=${stats.pages} fragments=${stats.fragments} todos=${stats.todos}")
+        logln("export json=${json.absolutePath} (${json.length()} bytes)")
+        logln("export markdown count=$mdCount -> ${File(dir, "markdown").absolutePath}")
+        snapshot.subjects.forEach { s ->
+            logln("subject ${s.type} ${s.id} title=${s.title} folder=${s.folderId} pages=${s.pages?.size ?: 0} todos=${s.todoItems.size}")
+        }
+        logln("RESULT: PASS")
+    }.onFailure { e ->
+        logln("RESULT: FAIL")
+        logln(e.stackTraceToString())
+        runCatching { capture(window, File(dir, "screens/failure.png")) }
+    }
+    File(dir, "run.txt").writeText(log.toString(), Charsets.UTF_8)
+}
+
+suspend fun runM2Check(store: LibraryStore, window: Window, dir: File) {
+    val log = StringBuilder()
+    fun logln(line: String) = log.appendLine(line)
+    runCatching {
+        dir.mkdirs()
+        val shots = File(dir, "screens").apply { mkdirs() }
+        delay(1500)
+        window.isAlwaysOnTop = true
+        window.toFront()
+        window.requestFocus()
+        store.reload()
+        delay(900)
+        capture(window, File(shots, "10-relaunch.png"))
+
+        val snapshot = store.repo.load()
+        val stats = store.repo.stats()
+        val notebook = snapshot.subjects.firstOrNull { it.type == SubjectType.NOTEBOOK && it.title == "灵记桌面版 M2" }
+        val todo = snapshot.subjects.firstOrNull { it.type == SubjectType.TODO }
+        val content = notebook?.pages.orEmpty().firstOrNull()?.content.orEmpty()
+        val checks = listOf(
+            "文件夹「学习」存在" to snapshot.folders.any { it.name == "学习" },
+            "笔记本「灵记桌面版 M2」存在" to (notebook != null),
+            "Markdown 内容含表格" to content.contains("| 模块 |"),
+            "Markdown 内容含 JavaFX WebView 段落" to content.contains("JavaFX WebView"),
+            "待办 4 条（含原生输入项）" to (todo?.todoItems?.size == 4 && todo.todoItems.any { it.content == "auto-ime-test" }),
+        )
+        logln("M2 重启校验 ${java.time.LocalDateTime.now()}")
+        logln("data=${store.dbPath}")
+        logln("stats: folders=${stats.folders} subjects=${stats.subjects} pages=${stats.pages} fragments=${stats.fragments} todos=${stats.todos}")
+        logln("shot 10-relaunch.png")
+        checks.forEach { (name, ok) -> logln("${if (ok) "PASS" else "FAIL"}  $name") }
+        val exported = File(dir, "library.json")
+        if (exported.exists()) {
+            val imported = runCatching { LibraryIo.readJson(exported) }.getOrNull()
+            logln("json 回读：${if (imported != null) "PASS subjects=${imported.subjects.size}" else "FAIL"}")
+        } else {
+            logln("json 回读：FAIL 文件不存在")
+        }
+        val mdDir = File(dir, "markdown")
+        logln("markdown 导出文件：${mdDir.listFiles()?.joinToString { it.name } ?: "无"}")
+        snapshot.subjects.forEach { s -> logln("subject ${s.type} title=${s.title}") }
+        val allPass = checks.all { it.second }
+        logln("RESULT: ${if (allPass) "PASS" else "FAIL"}")
+    }.onFailure { e ->
+        logln("RESULT: FAIL")
+        logln(e.stackTraceToString())
+    }
+    File(dir, "check.txt").writeText(log.toString(), Charsets.UTF_8)
+}
+
+private fun capture(window: Window, file: File) {
+    file.parentFile?.mkdirs()
+    val component = (window as? javax.swing.RootPaneContainer)?.contentPane ?: window
+    val origin = component.locationOnScreen
+    val bounds = Rectangle(origin.x, origin.y, component.width, component.height)
+    val image = Robot().createScreenCapture(bounds)
+    ImageIO.write(image, "png", file)
+}
+
+private fun typeAscii(robot: Robot, text: String) {
+    text.forEach { ch ->
+        val code = KeyEvent.getExtendedKeyCodeForChar(ch.code)
+        if (code != KeyEvent.VK_UNDEFINED) {
+            robot.keyPress(code)
+            robot.keyRelease(code)
+            robot.delay(40)
+        }
+    }
+}
+
+private val DEMO_MARKDOWN = """
+# 灵记桌面版 M2
+
+本地优先的知识库 **桌面端骨架**：SQLite 持久化，commonmark 渲染。
+
+## 能力清单
+
+- 文件夹 / 笔记 / 待办列表与编辑
+- Markdown 渲染：commonmark + Jsoup 白名单
+- 复杂 HTML：JavaFX WebView 兜底
+- 导入导出：JSON 与 Markdown
+
+| 模块 | 实现 | 状态 |
+| --- | :---: | ---: |
+| 数据层 | SQLite JDBC | 完成 |
+| Markdown | commonmark | 完成 |
+| HTML 兜底 | JavaFX WebView | 验证中 |
+
+```kotlin
+fun greeting() = "灵记 desktop M2"
+```
+
+行内 HTML：<mark>高亮</mark>、<span style="color:#9333EA">紫色强调</span>；危险标签会被清洗：<script>alert("x")</script>
+
+> 约束：不改 Android 源码；每个里程碑都要有可运行证据。
+
+<div style="padding:14px;background:#F3E8FF;border:1px solid #D8B4FE;border-radius:12px">
+  <b>复杂 HTML 块</b><br/>
+  这一段由 JavaFX WebView 渲染，覆盖 commonmark 无法表达的 HTML。
+</div>
+""".trimIndent()
+
+@Suppress("unused")
+private fun Subject.debugLine(): String = "$type ${title}"
