@@ -2,9 +2,12 @@ package com.lingji.app.data.workflow
 
 import com.google.gson.Gson
 import com.google.gson.JsonObject
+import com.lingji.agent.workflow.WorkflowMarkdown
+import com.lingji.agent.workflow.WorkflowReferences
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.UUID
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
@@ -16,8 +19,27 @@ data class WorkflowPackageNode(
     val markdown: String
 )
 
-/** 导出的工作流内容（不含 id，id 由导入端决定）。 */
+/** 包内的子工作流快照（导出时附带，导入时重新分配 id）。 */
+data class WorkflowPackageWorkflow(
+    val id: String = "",
+    val name: String,
+    val description: String,
+    val nodes: List<WorkflowPackageNode>
+)
+
+/** 导出的工作流内容（id 仅用于导入时重建子流程引用）。 */
 data class WorkflowPackageContent(
+    val name: String,
+    val description: String,
+    val nodes: List<WorkflowPackageNode>,
+    val id: String = "",
+    /** 主工作流直接或间接引用到的子工作流，随包携带，避免导入后引用悬空。 */
+    val subWorkflows: List<WorkflowPackageWorkflow> = emptyList()
+)
+
+/** 导入后的一个工作流；assignedId 由导入端分配，供写库使用。 */
+data class WorkflowImportedWorkflow(
+    val id: String,
     val name: String,
     val description: String,
     val nodes: List<WorkflowPackageNode>
@@ -28,7 +50,11 @@ data class WorkflowImportContent(
     val name: String,
     val description: String,
     val nodes: List<WorkflowPackageNode>,
-    val missingAssets: List<String>
+    val missingAssets: List<String>,
+    /** 随包导入的子工作流（引用 id 已改写为新 id）。 */
+    val subWorkflows: List<WorkflowImportedWorkflow> = emptyList(),
+    /** 引用了包内未携带的工作流：保留引用但提示用户补齐。 */
+    val missingSubWorkflows: List<String> = emptyList()
 )
 
 /**
@@ -58,10 +84,23 @@ class WorkflowPackageFiles(private val rootDir: File) {
         val exportedAt: Long = 0,
         val workflow: ManifestWorkflow? = null,
         val nodes: List<ManifestNode>? = null,
-        val assets: List<ManifestAsset>? = null
+        val assets: List<ManifestAsset>? = null,
+        val subWorkflows: List<ManifestSubWorkflow>? = null
     )
 
-    private data class ManifestWorkflow(val name: String? = null, val description: String? = null)
+    private data class ManifestWorkflow(
+        val id: String? = null,
+        val name: String? = null,
+        val description: String? = null
+    )
+
+    private data class ManifestSubWorkflow(
+        val id: String? = null,
+        val name: String? = null,
+        val description: String? = null,
+        val nodes: List<ManifestNode>? = null,
+        val assets: List<ManifestAsset>? = null
+    )
 
     private data class ManifestNode(val file: String? = null, val name: String? = null, val order: Int = 0)
 
@@ -70,9 +109,11 @@ class WorkflowPackageFiles(private val rootDir: File) {
     companion object {
         const val FORMAT = "lingji.workflow"
         const val FORMAT_VERSION = 1
+        const val FORMAT_VERSION_SUB = 2
         const val MANIFEST_FILE = "manifest.json"
         const val NODES_DIR = "nodes"
         const val ASSETS_DIR = "assets"
+        const val SUB_DIR = "sub"
 
         private const val MAX_ENTRIES = 2_000
         private const val MAX_TOTAL_BYTES = 64L * 1024 * 1024
@@ -113,36 +154,45 @@ class WorkflowPackageFiles(private val rootDir: File) {
 
     fun export(workflowId: String, content: WorkflowPackageContent): ByteArray {
         val out = ByteArrayOutputStream()
-        val included = linkedSetOf<String>()
-        val manifestNodes = mutableListOf<JsonObject>()
         val nodeFiles = mutableListOf<Pair<String, String>>() // entry name to markdown
+        val mainAssets = linkedSetOf<String>()
+        val mainNodes = manifestNodes(
+            workflowId, content.nodes, NODES_DIR, mainAssets, nodeFiles
+        )
 
-        content.nodes.sortedBy { it.order }.forEachIndexed { index, node ->
-            val entry = "$NODES_DIR/${index.toString().padStart(2, '0')}.md"
-            val markdown = rewriteForExport(workflowId, node.markdown, included)
-            nodeFiles += entry to markdown
-            manifestNodes += JsonObject().apply {
-                addProperty("file", entry)
-                addProperty("name", node.name)
-                addProperty("order", node.order)
-            }
+        val subEntries = mutableListOf<SubExport>()
+        content.subWorkflows.forEachIndexed { index, sub ->
+            val prefix = "$SUB_DIR/${index.toString().padStart(2, '0')}"
+            val assets = linkedSetOf<String>()
+            val nodes = manifestNodes(sub.id, sub.nodes, "$prefix/$NODES_DIR", assets, nodeFiles)
+            subEntries += SubExport(sub, prefix, nodes, assets)
         }
 
         val manifest = JsonObject().apply {
             addProperty("format", FORMAT)
-            addProperty("formatVersion", FORMAT_VERSION)
+            addProperty(
+                "formatVersion",
+                if (content.subWorkflows.isEmpty()) FORMAT_VERSION else FORMAT_VERSION_SUB
+            )
             addProperty("exportedAt", System.currentTimeMillis())
             add("workflow", JsonObject().apply {
+                if (content.id.isNotBlank()) addProperty("id", content.id)
                 addProperty("name", content.name)
                 addProperty("description", content.description)
             })
-            add("nodes", gson.toJsonTree(manifestNodes))
-            add("assets", gson.toJsonTree(included.sorted().map {
-                JsonObject().apply {
-                    addProperty("file", "$ASSETS_DIR/$it")
-                    addProperty("mime", mimeFor(it))
-                }
-            }))
+            add("nodes", gson.toJsonTree(mainNodes))
+            add("assets", gson.toJsonTree(assetObjects(mainAssets, ASSETS_DIR)))
+            if (subEntries.isNotEmpty()) {
+                add("subWorkflows", gson.toJsonTree(subEntries.map { entry ->
+                    JsonObject().apply {
+                        if (entry.workflow.id.isNotBlank()) addProperty("id", entry.workflow.id)
+                        addProperty("name", entry.workflow.name)
+                        addProperty("description", entry.workflow.description)
+                        add("nodes", gson.toJsonTree(entry.nodes))
+                        add("assets", gson.toJsonTree(assetObjects(entry.assets, "${entry.prefix}/$ASSETS_DIR")))
+                    }
+                }))
+            }
         }
 
         ZipOutputStream(out).use { zip ->
@@ -150,13 +200,50 @@ class WorkflowPackageFiles(private val rootDir: File) {
             nodeFiles.forEach { (entry, markdown) ->
                 putEntry(zip, entry, markdown.toByteArray(Charsets.UTF_8))
             }
-            included.sorted().forEach { name ->
-                val bytes = assets.read(workflowId, name) ?: return@forEach
-                putEntry(zip, "$ASSETS_DIR/$name", bytes)
+            mainAssets.sorted().forEach { name ->
+                assets.read(workflowId, name)?.let { putEntry(zip, "$ASSETS_DIR/$name", it) }
+            }
+            subEntries.forEach { entry ->
+                entry.assets.sorted().forEach { name ->
+                    assets.read(entry.workflow.id, name)
+                        ?.let { putEntry(zip, "${entry.prefix}/$ASSETS_DIR/$name", it) }
+                }
             }
         }
         return out.toByteArray()
     }
+
+    private data class SubExport(
+        val workflow: WorkflowPackageWorkflow,
+        val prefix: String,
+        val nodes: List<JsonObject>,
+        val assets: Set<String>
+    )
+
+    private fun manifestNodes(
+        workflowId: String,
+        nodes: List<WorkflowPackageNode>,
+        nodesPrefix: String,
+        assetsOut: MutableSet<String>,
+        filesOut: MutableList<Pair<String, String>>
+    ): List<JsonObject> = nodes.sortedBy { it.order }.mapIndexed { index, node ->
+        val entry = "$nodesPrefix/${index.toString().padStart(2, '0')}.md"
+        val markdown = rewriteForExport(workflowId, node.markdown, assetsOut)
+        filesOut += entry to markdown
+        JsonObject().apply {
+            addProperty("file", entry)
+            addProperty("name", node.name)
+            addProperty("order", node.order)
+        }
+    }
+
+    private fun assetObjects(names: Set<String>, prefix: String): List<JsonObject> =
+        names.sorted().map { name ->
+            JsonObject().apply {
+                addProperty("file", "$prefix/$name")
+                addProperty("mime", mimeFor(name))
+            }
+        }
 
     /** 把 lingji 引用改写为包内相对路径；资产不存在时退化为 alt 文本（导出不生成坏引用）。 */
     private fun rewriteForExport(workflowId: String, markdown: String, included: MutableSet<String>): String {
@@ -190,52 +277,139 @@ class WorkflowPackageFiles(private val rootDir: File) {
         val manifest = runCatching { gson.fromJson(String(manifestBytes, Charsets.UTF_8), Manifest::class.java) }
             .getOrNull() ?: throw IllegalArgumentException("manifest.json 无法解析")
         if (manifest.format != FORMAT) throw IllegalArgumentException("不是灵记工作流包")
-        if (manifest.formatVersion !in 1..FORMAT_VERSION) {
+        if (manifest.formatVersion !in 1..FORMAT_VERSION_SUB) {
             throw IllegalArgumentException("不支持的包格式版本：${manifest.formatVersion}")
         }
 
-        // 资产：优先按 manifest 清单，同时兜底写入所有 assets/ 下的条目
-        val writtenAssets = linkedSetOf<String>()
-        val assetNames = linkedSetOf<String>()
-        manifest.assets.orEmpty().forEach { asset ->
-            asset.file?.let { path -> safeEntryName(path) }?.let { assetNames += it }
-        }
-        entries.keys.filter { it.startsWith("$ASSETS_DIR/") }.forEach { assetNames += it }
-        assetNames.forEach { entry ->
-            val name = entry.substringAfterLast('/')
-            if (!WorkflowAssetSync.isSafeName(name)) return@forEach
-            val bytes = entries[entry] ?: return@forEach
-            if (assets.put(targetWorkflowId, name, bytes)) writtenAssets += name
-        }
-
-        val importedNodes = mutableListOf<WorkflowPackageNode>()
-        val seenFiles = mutableSetOf<String>()
-        manifest.nodes.orEmpty().forEachIndexed { index, node ->
-            val entry = node.file?.let { safeEntryName(it) } ?: return@forEachIndexed
-            if (!seenFiles.add(entry)) return@forEachIndexed
-            val markdown = entries[entry]?.toString(Charsets.UTF_8) ?: return@forEachIndexed
-            importedNodes += WorkflowPackageNode(
-                name = node.name.orEmpty().trim(),
-                order = node.order,
-                markdown = rewriteForImport(markdown)
+        // 子流程在包内按 sub/<序号> 存放；导入时分配新 id 并同步改写引用
+        val subPlans = manifest.subWorkflows.orEmpty().mapIndexed { index, sub ->
+            SubPlan(
+                oldId = sub.id.orEmpty(),
+                newId = UUID.randomUUID().toString(),
+                name = sub.name.orEmpty().trim(),
+                description = sub.description.orEmpty().trim(),
+                prefix = "$SUB_DIR/${index.toString().padStart(2, '0')}",
+                nodes = sub.nodes.orEmpty(),
+                assets = sub.assets.orEmpty()
             )
         }
-        if (importedNodes.isEmpty()) throw IllegalArgumentException("压缩包里没有可导入的节点")
-
+        val mapping = buildMap {
+            manifest.workflow?.id?.takeIf { it.isNotBlank() }?.let { put(it, targetWorkflowId) }
+            subPlans.filter { it.oldId.isNotBlank() }.forEach { put(it.oldId, it.newId) }
+        }
         val missing = linkedSetOf<String>()
-        importedNodes.forEach { node ->
-            LOCAL_REF.findAll(node.markdown).forEach { match ->
-                val name = match.groupValues[2].substringAfter("lingji://img/")
-                if (name !in writtenAssets) missing += name
+        val missingSubs = linkedSetOf<String>()
+
+        val mainAssets = importAssets(
+            entries, manifest.assets.orEmpty(), ASSETS_DIR, targetWorkflowId
+        )
+        val mainNodes = importNodes(
+            entries, manifest.nodes.orEmpty(), null, mapping, mainAssets, missing, ""
+        )
+        if (mainNodes.isEmpty()) throw IllegalArgumentException("压缩包里没有可导入的节点")
+
+        val importedSubs = subPlans.map { plan ->
+            val assetDir = "${plan.prefix}/$ASSETS_DIR"
+            val written = importAssets(entries, plan.assets, assetDir, plan.newId)
+            val nodes = importNodes(
+                entries, plan.nodes, "${plan.prefix}/", mapping, written, missing, "${plan.name}/"
+            )
+            WorkflowImportedWorkflow(
+                id = plan.newId,
+                name = plan.name,
+                description = plan.description,
+                nodes = nodes.sortedBy { it.order }
+            )
+        }
+
+        val includedIds = mapping.values.toSet()
+        val includedNames = (listOf(manifest.workflow?.name.orEmpty()) + subPlans.map { it.name })
+            .filter { it.isNotBlank() }
+            .toSet()
+        (mainNodes + importedSubs.flatMap { it.nodes }).forEach { node ->
+            WorkflowMarkdown.parse(node.markdown).subWorkflow?.let { ref ->
+                val knownId = ref.workflowId.isNotBlank() && ref.workflowId in includedIds
+                val knownName = ref.name.isNotBlank() && includedNames.any { it.equals(ref.name, ignoreCase = true) }
+                if (!knownId && !knownName) {
+                    missingSubs += ref.name.ifBlank { ref.workflowId }
+                }
             }
         }
 
         return WorkflowImportContent(
             name = manifest.workflow?.name.orEmpty().trim(),
             description = manifest.workflow?.description.orEmpty().trim(),
-            nodes = importedNodes.sortedBy { it.order },
-            missingAssets = missing.toList()
+            nodes = mainNodes.sortedBy { it.order },
+            missingAssets = missing.toList(),
+            subWorkflows = importedSubs,
+            missingSubWorkflows = missingSubs.toList()
         )
+    }
+
+    private data class SubPlan(
+        val oldId: String,
+        val newId: String,
+        val name: String,
+        val description: String,
+        val prefix: String,
+        val nodes: List<ManifestNode>,
+        val assets: List<ManifestAsset>
+    )
+
+    /** 写入一个工作流的资产，返回实际落盘的文件名。 */
+    private fun importAssets(
+        entries: Map<String, ByteArray>,
+        declared: List<ManifestAsset>,
+        assetDir: String,
+        targetWorkflowId: String
+    ): Set<String> {
+        val names = linkedSetOf<String>()
+        declared.forEach { asset ->
+            asset.file?.let { safeEntryName(it) }?.let { names += it }
+        }
+        entries.keys.filter { it.startsWith("$assetDir/") }.forEach { names += it }
+        val written = linkedSetOf<String>()
+        names.forEach { entry ->
+            val name = entry.substringAfterLast('/')
+            if (!WorkflowAssetSync.isSafeName(name)) return@forEach
+            val bytes = entries[entry] ?: return@forEach
+            if (assets.put(targetWorkflowId, name, bytes)) written += name
+        }
+        return written
+    }
+
+    /**
+     * 导入节点：把包内图片路径改写回 lingji 引用，再把子流程 id 映射为新 id。
+     * 缺资产只记录在 [missing]，不阻断导入。
+     */
+    private fun importNodes(
+        entries: Map<String, ByteArray>,
+        manifestNodes: List<ManifestNode>,
+        requiredPrefix: String?,
+        mapping: Map<String, String>,
+        writtenAssets: Set<String>,
+        missing: MutableSet<String>,
+        label: String
+    ): List<WorkflowPackageNode> {
+        val nodes = mutableListOf<WorkflowPackageNode>()
+        val seen = mutableSetOf<String>()
+        manifestNodes.forEachIndexed { index, node ->
+            val entry = node.file?.let { safeEntryName(it) } ?: return@forEachIndexed
+            if (requiredPrefix != null && !entry.startsWith(requiredPrefix)) return@forEachIndexed
+            if (!seen.add(entry)) return@forEachIndexed
+            val markdown = entries[entry]?.toString(Charsets.UTF_8) ?: return@forEachIndexed
+            val rewritten = WorkflowReferences.rewriteRefIds(rewriteForImport(markdown), mapping)
+            nodes += WorkflowPackageNode(
+                name = node.name.orEmpty().trim().ifBlank { "节点 ${index + 1}" },
+                order = node.order,
+                markdown = rewritten
+            )
+            LOCAL_REF.findAll(rewritten).forEach { match ->
+                val name = match.groupValues[2].substringAfter("lingji://img/")
+                if (name !in writtenAssets) missing += label + name
+            }
+        }
+        return nodes
     }
 
     /** 把包内相对引用改写回 lingji 引用；非法资产名降级为 alt 文本。 */

@@ -252,10 +252,12 @@ class AgentConversation(val conversationId: String) :
  *
  * 共享层只对 agent 发起的运行调用；这里再校验 origin 与 originRef，
  * 会话已被删除或缺少定位信息时安全跳过，不影响运行收尾。
- * 写入 system 角色：在会话里作为「灵记」回执展示，并在下一轮 agent 上下文里按用户输入注入。
+ * 使用 context_only 角色落库：只进入下一轮 agent 上下文，不渲染成用户可见气泡。
  */
 class AndroidWorkflowCompletionSink(
-    private val homeChatDao: HomeChatDao
+    private val homeChatDao: HomeChatDao,
+    /** 回执成功落库后通知进程内队列，由会话页在空闲时自动触发汇报。 */
+    private val onReportReady: (WorkflowReportEvent) -> Unit = {}
 ) : WorkflowCompletionSink {
 
     override suspend fun onWorkflowCompleted(report: WorkflowCompletionReport) {
@@ -264,17 +266,28 @@ class AndroidWorkflowCompletionSink(
         val conversation = runCatching { homeChatDao.getConversationById(conversationId) }
             .getOrNull() ?: return
         val now = System.currentTimeMillis()
-        runCatching {
+        val receiptId = UUID.randomUUID().toString()
+        val inserted = runCatching {
             homeChatDao.insertMessageAndAdvanceLeaf(
                 HomeMessageEntity(
-                    id = UUID.randomUUID().toString(),
+                    id = receiptId,
                     conversation_id = conversationId,
-                    role = "system",
+                    role = WorkflowCompletionReport.CONTEXT_ONLY_ROLE,
                     content = report.toAgentMessage(),
                     tool_calls_json = null,
                     timestamp = now,
                     updatedAt = now,
                     parent_id = conversation.active_leaf_id
+                )
+            )
+        }.isSuccess
+        if (inserted) {
+            onReportReady(
+                WorkflowReportEvent(
+                    conversationId = conversationId,
+                    runId = report.runId,
+                    receiptId = receiptId,
+                    status = report.status
                 )
             )
         }

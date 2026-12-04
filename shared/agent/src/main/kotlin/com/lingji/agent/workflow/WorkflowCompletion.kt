@@ -70,7 +70,40 @@ data class WorkflowCompletionReport(
 
     companion object {
         const val HEADER = "【工作流运行回执】"
+
+        /**
+         * 只进入 agent 上下文、不在聊天界面显示的消息角色。
+         *
+         * 回执需要按会话分支落库（保证下一轮能读到），但它不是用户可见消息，
+         * 因此用独立角色区分；两端 UI 通过 [isContextMessage] 过滤。
+         */
+        const val CONTEXT_ONLY_ROLE = "context_only"
+
+        /**
+         * 回执落库后自动触发一轮 agent 时使用的用户指令。
+         * 回执已经在上下文里，这里只要求模型用自然语言汇报，不粘贴原始日志。
+         */
+        const val FOLLOW_UP_PROMPT =
+            "请根据最近一条【工作流运行回执】向用户汇报本次工作流结果：" +
+                "若已完成，用一两句话说明关键结果；若失败或终止，说明原因，并给出用户可以采取的下一步。" +
+                "不要粘贴原始步骤列表，也不要提到“回执”“上下文”“系统消息”。"
+
         private const val STEP_CONTENT_CHARS = 300
+
+        /** 该消息是否只作为 agent 上下文，不应渲染成用户可见气泡。 */
+        fun isContextMessage(role: String, content: String): Boolean =
+            role == CONTEXT_ONLY_ROLE || (role == "system" && content.startsWith(HEADER))
+
+        /** 聊天时间线只保留该函数判定为可见的消息。 */
+        fun isVisibleMessage(role: String, content: String): Boolean =
+            !isContextMessage(role, content)
+
+        /**
+         * 上下文消息喂给模型时应使用的角色。
+         * 模型接口不接受自定义角色名，统一按用户输入注入；其余消息返回 null。
+         */
+        fun contextRole(role: String, content: String): String? =
+            if (isContextMessage(role, content)) "user" else null
 
         fun statusLabel(status: String): String = when (status) {
             "done" -> "已完成"

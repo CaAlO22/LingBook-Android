@@ -80,6 +80,45 @@ class WorkflowPackageTest {
     }
 
     @Test
+    fun `export bundles reachable sub workflow and import rewrites its reference and assets`() {
+        val shared = WorkflowAssetFiles(root)
+        val image = workflowTestImage()
+        assertTrue(shared.put("source", "sub.png", image))
+        assertTrue(shared.put("child-old", "sub.png", image))
+        val parentMarkdown = "#描述\n调用子流程\n#代理者\n子工作流\n#子工作流\nchild-old|子流程\n#操作与结束条件\n执行\n#下个节点名称\n结束"
+        val childNode = "#描述\n子流程内容\n![图](lingji://img/sub.png)\n#代理者\n手机操作\n#操作与结束条件\n完成\n#下个节点名称\n结束"
+        val bytes = packages.export("source", WorkflowPackageContent(
+            "父流程", "说明", listOf(WorkflowPackageNode("调用", 0, parentMarkdown)), id = "parent-old",
+            subWorkflows = listOf(WorkflowPackageWorkflow("child-old", "子流程", "子说明",
+                listOf(WorkflowPackageNode("子节点", 0, childNode))))
+        ))
+        val entries = readZip(bytes)
+        assertEquals(setOf("manifest.json", "nodes/00.md", "sub/00/nodes/00.md", "sub/00/assets/sub.png"), entries.keys)
+        val manifest = JsonParser.parseString(entries.getValue("manifest.json").decodeToString()).asJsonObject
+        assertEquals(2, manifest["formatVersion"].asInt)
+        assertEquals("子流程", manifest["subWorkflows"].asJsonArray[0].asJsonObject["name"].asString)
+
+        val imported = packages.import(bytes, "copy")
+        val sub = imported.subWorkflows.single()
+        assertEquals("子流程", sub.name)
+        assertEquals(listOf("子节点"), sub.nodes.map { it.name })
+        val ref = com.lingji.agent.workflow.WorkflowMarkdown.parse(imported.nodes.single().markdown).subWorkflow!!
+        assertEquals(sub.id, ref.workflowId)
+        assertTrue(imported.missingSubWorkflows.isEmpty())
+        assertContentEquals(image, File(root, "${sub.id}/assets/sub.png").readBytes())
+    }
+
+    @Test
+    fun `sub workflow referenced but absent from the package is reported for manual completion`() {
+        val parent = "#描述\n调用\n#代理者\n子工作流\n#子工作流\nmissing-id|未随包\n#操作与结束条件\n执行\n#下个节点名称\n结束"
+        val json = """{"format":"lingji.workflow","formatVersion":2,"workflow":{"name":"父","description":""},
+            "nodes":[{"file":"nodes/00.md","name":"调用","order":0}],"assets":[],"subWorkflows":[]}"""
+        val imported = packages.import(simpleZip(parent, json), "copy")
+        assertEquals(listOf("未随包"), imported.missingSubWorkflows)
+        assertTrue(imported.subWorkflows.isEmpty())
+    }
+
+    @Test
     fun `missing asset is reported once and reference retained without deleting another workflow`() {
         assertTrue(WorkflowAssetFiles(root).put("existing", "gone.png", workflowTestImage()))
         val bytes = simpleZip("![图](../assets/gone.png) ![再用](assets/gone.png) ![](lingji://img/other.png)")
@@ -122,7 +161,7 @@ class WorkflowPackageTest {
             zipOf("nodes/00.md" to byteArrayOf(1)),
             zipOf("manifest.json" to "not-json".toByteArray()),
             simpleZip(manifest = manifest().replace("lingji.workflow", "unknown")),
-            simpleZip(manifest = manifest().replace("\"formatVersion\":1", "\"formatVersion\":2")),
+            simpleZip(manifest = manifest().replace("\"formatVersion\":1", "\"formatVersion\":3")),
             simpleZip(manifest = manifest().replace("\"formatVersion\":1", "\"formatVersion\":1.5")),
             simpleZip(manifest = manifest().replace("\"formatVersion\":1", "\"formatVersion\":\"1\"")),
             byteArrayOf(1, 2, 3)

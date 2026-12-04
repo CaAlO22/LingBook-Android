@@ -80,6 +80,7 @@ class WorkflowRunnerInputTest {
             imageStore = mockk<ConversationImageStore>(relaxed = true),
             workflowAssets = mockk(relaxed = true),
             screenCaptureManager = captureManager,
+            reportNotifier = mockk(relaxed = true),
             context = mockk(relaxed = true)
         )
         val started = async(start = CoroutineStart.UNDISPATCHED) { runner.runStarted.first() }

@@ -32,7 +32,9 @@ class NodeControlTools(
     private val nodeIndex: Int,
     private val logSink: RunLogSink,
     private val imageStore: ImageStore,
-    private val allowedTargets: List<String>
+    private val allowedTargets: List<String>,
+    /** 子工作流层级缩进前缀，让日志保持父子层级而不是平铺。 */
+    private val logPrefix: String = ""
 ) {
     @Volatile
     var signal: NodeSignal? = null
@@ -45,7 +47,7 @@ class NodeControlTools(
                 runId = runId,
                 nodeIndex = nodeIndex,
                 role = role,
-                content = content,
+                content = logPrefix + content,
                 imageUri = image,
                 timestamp = System.currentTimeMillis()
             )

@@ -40,6 +40,8 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -74,11 +76,15 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import com.lingji.app.R
+import com.lingji.agent.workflow.WorkflowMarkdown
+import com.lingji.agent.workflow.WorkflowReferences
 import com.lingji.app.ui.components.MarkdownView
 import com.lingji.app.ui.components.ModeChip
+import com.lingji.app.ui.components.OwnedBitmapState
 import com.lingji.app.ui.components.WorkflowMarkdownImages
 import com.lingji.app.ui.components.WorkflowMarkdownVisualTransformation
 import com.lingji.app.ui.components.decodeBase64Image
+import com.lingji.app.ui.components.rememberOwnedBitmapState
 import com.lingji.app.ui.viewmodel.WorkflowViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -102,8 +108,8 @@ fun WorkflowListScreen(
     val workflows by viewModel.workflows.collectAsState()
     val activeRuns by viewModel.activeRuns.collectAsState()
     val message by viewModel.message.collectAsState()
+    val deletePrompt by viewModel.deletePrompt.collectAsState()
     val context = LocalContext.current
-    var deleting by remember { mutableStateOf<com.lingji.app.data.db.entities.AgentWorkflowEntity?>(null) }
     var exportTarget by remember { mutableStateOf<com.lingji.app.data.db.entities.AgentWorkflowEntity?>(null) }
 
     // 导入：任意 zip（部分文件管理器给 octet-stream，故带兜底 MIME）
@@ -243,7 +249,7 @@ fun WorkflowListScreen(
                                     modifier = Modifier.padding(start = 4.dp)
                                 )
                             }
-                            TextButton(onClick = { deleting = workflow }) {
+                            TextButton(onClick = { viewModel.requestDelete(workflow) }) {
                                 Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Text(stringResource(R.string.workflow_delete), modifier = Modifier.padding(start = 4.dp))
                             }
@@ -255,19 +261,35 @@ fun WorkflowListScreen(
         }
     }
 
-    deleting?.let { workflow ->
+    deletePrompt?.let { prompt ->
         AlertDialog(
-            onDismissRequest = { deleting = null },
+            onDismissRequest = { viewModel.dismissDeletePrompt() },
             title = { Text(stringResource(R.string.workflow_delete)) },
-            text = { Text(stringResource(R.string.workflow_delete_confirm, workflow.name)) },
+            text = {
+                Column {
+                    Text(stringResource(R.string.workflow_delete_confirm, prompt.workflow.name))
+                    if (prompt.referencedBy.isNotEmpty()) {
+                        Text(
+                            stringResource(
+                                R.string.workflow_delete_referenced,
+                                prompt.referencedBy.joinToString("、")
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.padding(top = 8.dp)
+                        )
+                    }
+                }
+            },
             confirmButton = {
-                TextButton(onClick = {
-                    viewModel.deleteWorkflow(workflow.id)
-                    deleting = null
-                }) { Text(stringResource(R.string.workflow_delete)) }
+                TextButton(onClick = { viewModel.confirmDeletePrompt() }) {
+                    Text(stringResource(R.string.workflow_delete))
+                }
             },
             dismissButton = {
-                TextButton(onClick = { deleting = null }) { Text(stringResource(android.R.string.cancel)) }
+                TextButton(onClick = { viewModel.dismissDeletePrompt() }) {
+                    Text(stringResource(android.R.string.cancel))
+                }
             }
         )
     }
@@ -332,7 +354,8 @@ fun WorkflowHistoryScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(item.workflowName, style = MaterialTheme.typography.titleMedium)
                             Text(
-                                stringResource(workflowStatusRes(run.status)) + " · " + run.currentNodeName,
+                                stringResource(workflowStatusRes(run.status)) + " · " +
+                                    WorkflowReferences.displayNodeName(run.currentNodeName),
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.primary
                             )
@@ -375,15 +398,21 @@ private fun workflowStatusRes(status: String): Int = when (status) {
 fun WorkflowEditScreen(
     workflowId: String?,
     onBack: () -> Unit,
+    onOpenWorkflow: (String) -> Unit = {},
     viewModel: WorkflowViewModel = hiltViewModel()
 ) {
     val editor by viewModel.editor.collectAsState()
+    val workflows by viewModel.workflows.collectAsState()
     val message by viewModel.message.collectAsState()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var editingNode by remember { mutableIntStateOf(-1) }
     var nodeDraft by remember { mutableStateOf(WorkflowViewModel.NodeDraft()) }
     var nodePreview by remember { mutableStateOf(false) }
+    var addMenuOpen by remember { mutableStateOf(false) }
+    // -2 关闭；-1 追加子工作流节点；>=0 替换指定节点
+    var pickerFor by remember { mutableIntStateOf(-2) }
+    var subEditing by remember { mutableIntStateOf(-1) }
     val imagePlaceholder = stringResource(R.string.workflow_image_placeholder)
     val markdownTransformation = remember(imagePlaceholder) {
         WorkflowMarkdownVisualTransformation(imagePlaceholder)
@@ -395,6 +424,7 @@ fun WorkflowEditScreen(
     val dialogMaxHeight = (configuration.screenHeightDp.dp - 190.dp).coerceAtLeast(180.dp)
 
     LaunchedEffect(workflowId) { viewModel.openEditor(workflowId) }
+    LaunchedEffect(Unit) { viewModel.loadWorkflows() }
     LaunchedEffect(message) {
         message?.let {
             Toast.makeText(context, it, Toast.LENGTH_SHORT).show()
@@ -496,6 +526,11 @@ fun WorkflowEditScreen(
                 val parsed = remember(node.markdown) {
                     com.lingji.agent.workflow.WorkflowMarkdown.parse(node.markdown)
                 }
+                val subRef = parsed.subWorkflow
+                val subTarget = subRef?.let { ref ->
+                    workflows.firstOrNull { it.id == ref.workflowId }
+                        ?: workflows.firstOrNull { it.name.equals(ref.name, ignoreCase = true) }
+                }
                 Card(modifier = Modifier.fillMaxWidth()) {
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(12.dp),
@@ -503,20 +538,43 @@ fun WorkflowEditScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text("${index + 1}. ${node.name.ifBlank { "（未命名）" }}", style = MaterialTheme.typography.bodyLarge)
-                            if (parsed.description.isNotBlank()) {
+                            if (subRef != null) {
+                                val label = subTarget?.name ?: subRef.name.ifBlank { subRef.workflowId }
                                 Text(
-                                    parsed.description,
+                                    "子工作流：$label" + if (subTarget == null) "（已删除，运行会失败）" else "",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 2
+                                    color = if (subTarget == null) MaterialTheme.colorScheme.error
+                                    else MaterialTheme.colorScheme.primary
+                                )
+                                if (parsed.description.isNotBlank()) {
+                                    Text(
+                                        parsed.description,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2
+                                    )
+                                }
+                                Text(
+                                    "其全部节点完成后 → " + parsed.nextTargets.joinToString(";").ifBlank { "?" },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            } else {
+                                if (parsed.description.isNotBlank()) {
+                                    Text(
+                                        parsed.description,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2
+                                    )
+                                }
+                                Text(
+                                    "代理：${parsed.agent.ifBlank { "?" }} → ${parsed.nextTargets.joinToString(";").ifBlank { "?" }}" +
+                                        if (parsed.images.isNotEmpty()) " · ${parsed.images.size} 张图示" else "",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
                                 )
                             }
-                            Text(
-                                "代理：${parsed.agent.ifBlank { "?" }} → ${parsed.nextTargets.joinToString(";").ifBlank { "?" }}" +
-                                    if (parsed.images.isNotEmpty()) " · ${parsed.images.size} 张图示" else "",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary
-                            )
                         }
                         IconButton(onClick = {
                             if (index > 0) viewModel.updateEditor {
@@ -533,9 +591,13 @@ fun WorkflowEditScreen(
                             }
                         }) { Icon(Icons.Default.ArrowDownward, contentDescription = null, modifier = Modifier.size(18.dp)) }
                         IconButton(onClick = {
-                            editingNode = index
-                            nodeDraft = node
-                            nodePreview = false
+                            if (subRef != null) {
+                                subEditing = index
+                            } else {
+                                editingNode = index
+                                nodeDraft = node
+                                nodePreview = false
+                            }
                         }) { Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(18.dp)) }
                         IconButton(onClick = {
                             viewModel.updateEditor {
@@ -546,18 +608,42 @@ fun WorkflowEditScreen(
                 }
             }
             item {
-                OutlinedButton(
-                    onClick = {
-                        val newIndex = state.nodes.size
-                        viewModel.updateEditor { it.copy(nodes = it.nodes + WorkflowViewModel.NodeDraft()) }
-                        editingNode = newIndex
-                        nodeDraft = WorkflowViewModel.NodeDraft()
-                        nodePreview = false
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Text(stringResource(R.string.workflow_add_node), modifier = Modifier.padding(start = 4.dp))
+                Box {
+                    OutlinedButton(
+                        onClick = { addMenuOpen = true },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Text(
+                            stringResource(R.string.workflow_add_node),
+                            modifier = Modifier.padding(start = 4.dp)
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = addMenuOpen,
+                        onDismissRequest = { addMenuOpen = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.workflow_add_node)) },
+                            onClick = {
+                                addMenuOpen = false
+                                val newIndex = state.nodes.size
+                                viewModel.updateEditor {
+                                    it.copy(nodes = it.nodes + WorkflowViewModel.NodeDraft())
+                                }
+                                editingNode = newIndex
+                                nodeDraft = WorkflowViewModel.NodeDraft()
+                                nodePreview = false
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.workflow_add_subflow)) },
+                            onClick = {
+                                addMenuOpen = false
+                                pickerFor = -1
+                            }
+                        )
+                    }
                 }
             }
             item { androidx.compose.foundation.layout.Spacer(modifier = Modifier.size(24.dp)) }
@@ -683,6 +769,135 @@ fun WorkflowEditScreen(
             }
         )
     }
+
+    // 子工作流节点：查看引用目标、打开编辑或更换
+    if (subEditing >= 0) {
+        val node = editor?.nodes?.getOrNull(subEditing)
+        val ref = node?.let { WorkflowMarkdown.parse(it.markdown).subWorkflow }
+        val target = ref?.let { value ->
+            workflows.firstOrNull { it.id == value.workflowId }
+                ?: workflows.firstOrNull { it.name.equals(value.name, ignoreCase = true) }
+        }
+        AlertDialog(
+            onDismissRequest = { subEditing = -1 },
+            title = { Text(node?.name ?: stringResource(R.string.workflow_subflow_title)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "子工作流：" + (target?.name ?: ref?.name?.ifBlank { ref.workflowId }.orEmpty())
+                    )
+                    if (target == null) {
+                        Text(
+                            stringResource(R.string.workflow_subflow_missing),
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                    if (ref != null) {
+                        Text(
+                            "引用 id：${ref.workflowId}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    TextButton(onClick = {
+                        pickerFor = subEditing
+                        subEditing = -1
+                    }) { Text(stringResource(R.string.workflow_subflow_change)) }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = target != null,
+                    onClick = {
+                        target?.let { onOpenWorkflow(it.id) }
+                        subEditing = -1
+                    }
+                ) { Text(stringResource(R.string.workflow_subflow_open)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { subEditing = -1 }) {
+                    Text(stringResource(android.R.string.cancel))
+                }
+            }
+        )
+    }
+
+    // 选择已有工作流作为子流程；排除自身（间接环由保存前校验拦截）
+    if (pickerFor >= -1) {
+        val editingId = editor?.workflowId
+        val candidates = workflows.filter { it.id != editingId }
+        AlertDialog(
+            onDismissRequest = { pickerFor = -2 },
+            title = { Text(stringResource(R.string.workflow_subflow_pick)) },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .heightIn(max = 360.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (candidates.isEmpty()) {
+                        Text(stringResource(R.string.workflow_subflow_empty))
+                    }
+                    candidates.forEach { candidate ->
+                        OutlinedButton(
+                            onClick = {
+                                val ref = WorkflowMarkdown.SubWorkflowRef(candidate.id, candidate.name)
+                                val replacing = pickerFor
+                                viewModel.updateEditor { current ->
+                                    if (replacing < 0) {
+                                        val name = WorkflowReferences.uniqueNodeName(
+                                            "调用「${candidate.name}」",
+                                            current.nodes.map { it.name }
+                                        )
+                                        current.copy(
+                                            nodes = current.nodes + WorkflowViewModel.NodeDraft(
+                                                name = name,
+                                                markdown = WorkflowMarkdown.subWorkflowMarkdown(ref)
+                                            )
+                                        )
+                                    } else {
+                                        current.copy(
+                                            nodes = current.nodes.mapIndexed { i, draft ->
+                                                if (i != replacing) draft else {
+                                                    val next = WorkflowMarkdown.parse(draft.markdown)
+                                                        .nextTargets.firstOrNull() ?: WorkflowMarkdown.END
+                                                    draft.copy(
+                                                        markdown = WorkflowMarkdown.subWorkflowMarkdown(ref, next)
+                                                    )
+                                                }
+                                            }
+                                        )
+                                    }
+                                }
+                                pickerFor = -2
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Text(candidate.name)
+                                if (candidate.description.isNotBlank()) {
+                                    Text(
+                                        candidate.description,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { pickerFor = -2 }) {
+                    Text(stringResource(android.R.string.cancel))
+                }
+            }
+        )
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -750,7 +965,7 @@ fun WorkflowRunScreen(
                 val statusText = stringResource(workflowStatusRes(run.status))
                 val nodeTitle = run.currentNodeName.ifBlank {
                     view?.nodeTitles?.getOrNull(run.currentNodeIndex) ?: ""
-                }
+                }.let { WorkflowReferences.displayNodeName(it) }
                 Text(
                     stringResource(
                         R.string.workflow_node_progress,
@@ -887,48 +1102,45 @@ fun WorkflowRunScreen(
         }
     }
 }
-/** 运行记录附图的解码状态：异步解码，失败时给出可读原因。 */
-private sealed interface RunLogImageState {
-    data object Loading : RunLogImageState
-    data class Ready(val bitmap: Bitmap) : RunLogImageState
-    data class Failed(@StringRes val reason: Int) : RunLogImageState
-}
-
 /**
  * 运行记录里的截图/附图。
  *
  * Coil 2.6 没有 data: 协议的 Fetcher，直接给 AsyncImage 只会静默空白；
  * 截图和数据 URI 统一走项目已有的 [decodeBase64Image] 在 IO 线程解码后再渲染。
+ *
+ * 位图不再在本页自行 `recycle()`：滚出屏幕时由 [rememberOwnedBitmapState] 按笔记 / 聊天
+ * 同一套 [com.lingji.app.ui.components.BitmapRelease] 策略登记延迟释放，既不常驻也不会在
+ * 还有帧没画完时把位图抽走（Canvas: trying to use a recycled bitmap）。
  */
 @Composable
 private fun RunLogImage(image: String, modifier: Modifier = Modifier) {
-    val state by produceState<RunLogImageState>(RunLogImageState.Loading, image) {
-        value = when {
-            image.isBlank() -> RunLogImageState.Failed(R.string.workflow_run_image_empty)
-            !image.startsWith("data:image/", ignoreCase = true) ->
-                RunLogImageState.Failed(R.string.workflow_run_image_unsupported)
-            else -> {
-                val bitmap = withContext(Dispatchers.IO) { decodeBase64Image(image) }
-                if (bitmap != null) RunLogImageState.Ready(bitmap)
-                else RunLogImageState.Failed(R.string.image_load_failed)
-            }
-        }
+    val state = rememberOwnedBitmapState(image) {
+        if (isInlineDataImage(image)) decodeBase64Image(image) else null
     }
-    when (val current = state) {
-        is RunLogImageState.Ready -> Image(
-            bitmap = current.bitmap.asImageBitmap(),
+    when {
+        state is OwnedBitmapState.Ready && !state.bitmap.isRecycled -> Image(
+            bitmap = state.bitmap.asImageBitmap(),
             contentDescription = null,
             contentScale = ContentScale.Fit,
             modifier = modifier
         )
-        RunLogImageState.Loading -> RunLogImagePlaceholder(R.string.processing_image, modifier)
-        is RunLogImageState.Failed -> RunLogImagePlaceholder(current.reason, modifier)
+        // Loading，以及理论上不该再出现的“已解码但位图已被别处回收”，都退回占位而不是画坏图
+        state is OwnedBitmapState.Ready -> RunLogImagePlaceholder(R.string.processing_image, modifier)
+        state is OwnedBitmapState.Loading -> RunLogImagePlaceholder(R.string.processing_image, modifier)
+        else -> RunLogImagePlaceholder(runLogImageFailure(image), modifier)
     }
-    // 列表滚出屏幕后释放解码出的位图，避免多张截图同时常驻内存
-    val bitmap = (state as? RunLogImageState.Ready)?.bitmap
-    DisposableEffect(bitmap) {
-        onDispose { bitmap?.takeIf { !it.isRecycled }?.recycle() }
-    }
+}
+
+/** 只有 `data:image/` 内联图片才值得解码；工作流截图与用户附图都是这一类。 */
+private fun isInlineDataImage(image: String): Boolean =
+    image.isNotBlank() && image.startsWith("data:image/", ignoreCase = true)
+
+/** 没出图时的具体原因，供占位文案区分“没有图 / 不是图片 / 图片读坏了”。 */
+@StringRes
+private fun runLogImageFailure(image: String): Int = when {
+    image.isBlank() -> R.string.workflow_run_image_empty
+    !image.startsWith("data:image/", ignoreCase = true) -> R.string.workflow_run_image_unsupported
+    else -> R.string.image_load_failed
 }
 
 @Composable

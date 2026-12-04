@@ -5,6 +5,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
+import com.lingji.agent.workflow.WorkflowMarkdown
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -106,6 +107,74 @@ class WorkflowPackageTest {
         val imported = packages.import(zip, "w3")
         assertTrue(imported.nodes[0].markdown.contains("lingji://img/gone.png"))
         assertEquals(listOf("gone.png"), imported.missingAssets)
+    }
+
+    @Test
+    fun `export bundles sub workflow and import rewrites reference and assets`() {
+        assertTrue(assets.put("w1", "shot.png", imageBytes))
+        assertTrue(assets.put("child-old", "sub.png", imageBytes))
+        val parent = """
+            #描述
+            调用子流程
+            #代理者
+            子工作流
+            #子工作流
+            child-old|子流程
+            #操作与结束条件
+            执行
+            #下个节点名称
+            结束
+        """.trimIndent()
+        val child = """
+            #描述
+            子流程内容
+            ![图](lingji://img/sub.png)
+            #代理者
+            手机操作
+            #操作与结束条件
+            完成
+            #下个节点名称
+            结束
+        """.trimIndent()
+        val zip = packages.export(
+            "w1",
+            WorkflowPackageContent(
+                name = "父流程", description = "", id = "w1",
+                nodes = listOf(WorkflowPackageNode("调用", 0, parent)),
+                subWorkflows = listOf(WorkflowPackageWorkflow("child-old", "子流程", "",
+                    listOf(WorkflowPackageNode("子节点", 0, child))))
+            )
+        )
+        val entries = readZip(zip)
+        assertTrue(entries.containsKey("sub/00/nodes/00.md"))
+        assertArrayEquals(imageBytes, entries.getValue("sub/00/assets/sub.png"))
+
+        val imported = packages.import(zip, "w2")
+        val sub = imported.subWorkflows.single()
+        assertEquals("子流程", sub.name)
+        assertEquals(listOf("子节点"), sub.nodes.map { it.name })
+        val ref = WorkflowMarkdown.parse(imported.nodes.single().markdown).subWorkflow!!
+        assertEquals(sub.id, ref.workflowId)
+        assertTrue(imported.missingSubWorkflows.isEmpty())
+        assertArrayEquals(imageBytes, File(root, "${sub.id}/assets/sub.png").readBytes())
+    }
+
+    @Test
+    fun `referenced sub workflow absent from package is reported`() {
+        val parent = "#描述\n调用\n#代理者\n子工作流\n#子工作流\nmissing-id|未随包\n" +
+            "#操作与结束条件\n执行\n#下个节点名称\n结束"
+        val zip = zipOf(
+            "manifest.json" to """
+                {"format":"lingji.workflow","formatVersion":2,
+                 "workflow":{"name":"父","description":""},
+                 "nodes":[{"file":"nodes/00.md","name":"调用","order":0}],
+                 "assets":[],"subWorkflows":[]}
+            """.trimIndent(),
+            "nodes/00.md" to parent
+        )
+        val imported = packages.import(zip, "w3")
+        assertEquals(listOf("未随包"), imported.missingSubWorkflows)
+        assertTrue(imported.subWorkflows.isEmpty())
     }
 
     @Test

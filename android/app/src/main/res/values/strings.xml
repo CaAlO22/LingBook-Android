@@ -237,6 +237,7 @@
     <string name="copy_too_large_title">内容过大</string>
     <string name="copy_too_large">笔记内容过长，不建议通过剪贴板导出，请改用文件导出或 PDF 导出。</string>
     <string name="page_content_too_large_for_image">当前页面图片过多，无法继续插入图片</string>
+    <string name="notebook_content_not_ready">笔记正文尚未载入完成，请稍后再试</string>
 
     <!-- 设置 -->
     <string name="settings_title">设置</string>
@@ -589,6 +590,7 @@
     <string name="say_source_chat">闲聊</string>
     <string name="say_source_urgent">紧急</string>
     <string name="say_source_notice">定时提醒</string>
+    <string name="say_source_confirm">待确认</string>
     <string name="say_not_urgent">这条不紧急</string>
     <string name="notice_permission_title">让灵记按时替你办事</string>
     <string name="notice_permission_text">定时自我提醒需要灵记在后台被系统唤醒。请允许灵记「自启动」，并将电池策略设为「无限制」，否则提醒可能延迟到你下次打开应用时才执行。</string>
@@ -672,6 +674,7 @@
     <string name="workflow_export">导出</string>
     <string name="workflow_import">导入工作流包</string>
     <string name="workflow_delete_confirm">删除工作流「%1$s」及其全部节点？</string>
+    <string name="workflow_delete_referenced">以下工作流正在引用它，删除后这些子流程节点会在运行时失败：%1$s</string>
     <string name="workflow_active_runs">进行中的运行</string>
     <string name="workflow_view">查看</string>
     <string name="workflow_history">历史记录</string>
@@ -682,6 +685,13 @@
     <string name="workflow_desc_hint">一句话说明何时使用</string>
     <string name="workflow_nodes">节点</string>
     <string name="workflow_add_node">添加节点</string>
+    <string name="workflow_add_subflow">添加工作流</string>
+    <string name="workflow_subflow_pick">选择子工作流</string>
+    <string name="workflow_subflow_empty">还没有其他工作流可引用，先创建并保存一个工作流。</string>
+    <string name="workflow_subflow_title">子工作流节点</string>
+    <string name="workflow_subflow_open">打开子工作流</string>
+    <string name="workflow_subflow_change">更换子工作流</string>
+    <string name="workflow_subflow_missing">引用的工作流已不存在，运行到该节点会失败；请更换引用或重新导入。</string>
     <string name="workflow_node_edit_title">编辑节点</string>
     <string name="workflow_node_name_hint">节点名称（跳转靠它引用，必填）</string>
     <string name="workflow_node_markdown_hint">节点 Markdown</string>

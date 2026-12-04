@@ -568,7 +568,8 @@ fun LingjiNavigation(
                 DeviceRoundedPage(deviceCornerRadius) {
                     WorkflowEditScreen(
                         workflowId = id,
-                        onBack = { navController.popBackStack() }
+                        onBack = { navController.popBackStack() },
+                        onOpenWorkflow = { target -> navController.navigate("workflow_edit/$target") }
                     )
                 }
             }

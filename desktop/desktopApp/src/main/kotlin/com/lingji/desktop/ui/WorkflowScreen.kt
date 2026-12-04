@@ -19,8 +19,10 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.lingji.agent.model.Workflow
 import com.lingji.agent.model.WorkflowRun
 import com.lingji.agent.workflow.WorkflowMarkdown
+import com.lingji.agent.workflow.WorkflowReferences
 import com.lingji.desktop.markdown.MarkdownView
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -75,8 +77,13 @@ fun WorkflowScreen(controller: WorkflowController, ownerWindow: Window, onBack: 
         state.notice?.let { Text(it, color = InkSoft, fontSize = 12.sp) }
         val editor = state.editor
         if (editor != null) {
-            WorkflowEditor(editor, state.busy, ownerWindow, controller::editDraft, controller::save,
+            WorkflowEditor(editor, state.workflows, state.busy, ownerWindow, controller::editDraft, controller::save,
                 onCancel = { confirm = "放弃尚未保存的工作流编辑？" to controller::cancelEditor },
+                onOpenWorkflow = { target ->
+                    confirm = "打开子工作流「${target.name}」会离开当前编辑，未保存的修改将丢失。继续？" to {
+                        controller.cancelEditor(); controller.select(target.id)
+                    }
+                },
                 onImage = { index, clipboard ->
                     image({ uri ->
                         val current = controller.state.value.editor
@@ -107,7 +114,7 @@ fun WorkflowScreen(controller: WorkflowController, ownerWindow: Window, onBack: 
                         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(state.workflows.find { it.id == run.workflowId }?.name ?: "已删除的工作流", fontSize = 13.sp, color = Ink)
                             Text("${workflowStatus(run)} · ${SimpleDateFormat("MM/dd HH:mm").format(Date(run.updatedAt))}", fontSize = 11.sp, color = InkSoft)
-                            Text(run.currentNodeName, fontSize = 11.sp, color = InkSoft)
+                            Text(WorkflowReferences.displayNodeName(run.currentNodeName), fontSize = 11.sp, color = InkSoft)
                         }
                     }
                 }
@@ -122,7 +129,7 @@ fun WorkflowScreen(controller: WorkflowController, ownerWindow: Window, onBack: 
                             confirm = "终止这次执行？已完成的电脑操作不会撤销。" to controller::stop
                         }) { Text("终止") }
                     }
-                    Text("当前节点：${run.currentNodeName} · 已访问 ${run.visitCount} 次", color = InkSoft, fontSize = 12.sp)
+                    Text("当前节点：${WorkflowReferences.displayNodeName(run.currentNodeName)} · 已访问 ${run.visitCount} 次", color = InkSoft, fontSize = 12.sp)
                     val logScroll = rememberLazyListState()
                     LaunchedEffect(run.id, state.messages.size, run.status) {
                         if (state.messages.isNotEmpty()) logScroll.scrollToItem(state.messages.lastIndex)
@@ -176,14 +183,24 @@ fun WorkflowScreen(controller: WorkflowController, ownerWindow: Window, onBack: 
                             }
                         }
                         WorkflowButton("删除", enabled = !state.busy && !active) {
-                            confirm = "删除工作流「${workflow.name}」及其图示？删除会同步到其他设备；运行记录保留在本机。" to { controller.delete(workflow.id) }
+                            confirm = "删除工作流「${workflow.name}」及其图示？删除会同步到其他设备；运行记录保留在本机。" to { controller.requestDelete(workflow.id) }
                         }
                     }
                     if (active) Text("有运行或暂停中的任务，终止后才能编辑/删除。", color = InkSoft, fontSize = 12.sp)
                     LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         items(state.nodes, key = { it.id }) { node ->
+                            val sub = remember(node.markdown) { WorkflowMarkdown.parse(node.markdown).subWorkflow }
+                            val child = sub?.let { WorkflowReferences.resolve(it, state.workflows) }
                             WorkflowCard {
                                 Text("${node.orderIndex + 1}. ${node.name}", color = Ink, fontWeight = FontWeight.SemiBold)
+                                if (sub != null) Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        child?.let { "子工作流：${it.name}" }
+                                            ?: "子工作流：${sub.name.ifBlank { sub.workflowId }}（本机未找到）",
+                                        color = if (child != null) Accent else MaterialTheme.colorScheme.error, fontSize = 12.sp
+                                    )
+                                    if (child != null) TextButton(enabled = !state.busy, onClick = { controller.select(child.id) }) { Text("查看/编辑") }
+                                }
                                 WorkflowPreview(controller, node.workflowId, node.markdown)
                             }
                         }
@@ -211,19 +228,52 @@ fun WorkflowScreen(controller: WorkflowController, ownerWindow: Window, onBack: 
             confirmButton = { TextButton(onClick = { confirm = null; action() }) { Text("继续") } },
             dismissButton = { TextButton(onClick = { confirm = null }) { Text("取消") } })
     }
+    state.deletePrompt?.let { prompt ->
+        AlertDialog(onDismissRequest = controller::dismissDeletePrompt, title = { Text("子工作流仍被引用") },
+            text = {
+                Text("「${prompt.workflow.name}」正被 ${prompt.referencedBy.joinToString("、")} 引用。删除后这些工作流运行到该节点会失败；已有运行记录不受影响。")
+            },
+            confirmButton = { TextButton(onClick = controller::confirmDeletePrompt) { Text("仍然删除") } },
+            dismissButton = { TextButton(onClick = controller::dismissDeletePrompt) { Text("取消") } })
+    }
 }
 
 @Composable
-private fun WorkflowEditor(editor: WorkflowController.Editor, busy: Boolean, owner: Window,
-    onEdit: (WorkflowController.Editor) -> Unit, onSave: () -> Unit, onCancel: () -> Unit, onImage: (Int, Boolean) -> Unit) {
+private fun WorkflowEditor(editor: WorkflowController.Editor, workflows: List<Workflow>, busy: Boolean, owner: Window,
+    onEdit: (WorkflowController.Editor) -> Unit, onSave: () -> Unit, onCancel: () -> Unit,
+    onOpenWorkflow: (Workflow) -> Unit, onImage: (Int, Boolean) -> Unit) {
     fun nodeEdit(index: Int, node: WorkflowController.NodeDraft) = onEdit(editor.copy(nodes = editor.nodes.mapIndexed { i, old -> if (i == index) node else old }))
+    var addMenu by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             WorkflowButton("保存", primary = true, enabled = !busy, action = onSave)
             WorkflowButton("取消", enabled = !busy, action = onCancel)
-            WorkflowButton("添加节点", enabled = !busy) { onEdit(editor.copy(nodes = editor.nodes + WorkflowController.NodeDraft())) }
+            Box {
+                WorkflowButton("添加节点 ▾", enabled = !busy) { addMenu = true }
+                DropdownMenu(expanded = addMenu, onDismissRequest = { addMenu = false }) {
+                    DropdownMenuItem(text = { Text("添加节点") }, onClick = {
+                        addMenu = false
+                        onEdit(editor.copy(nodes = editor.nodes + WorkflowController.NodeDraft()))
+                    })
+                    HorizontalDivider()
+                    DropdownMenuItem(text = { Text("添加工作流（递归调用）") }, enabled = false, onClick = {})
+                    val candidates = workflows.filter { it.id != editor.id }
+                    if (candidates.isEmpty()) {
+                        DropdownMenuItem(text = { Text("还没有可引用的工作流", fontSize = 12.sp) }, enabled = false, onClick = {})
+                    } else candidates.forEach { target ->
+                        DropdownMenuItem(text = { Text(target.name, fontSize = 13.sp) }, onClick = {
+                            addMenu = false
+                            val ref = WorkflowMarkdown.SubWorkflowRef(target.id, target.name)
+                            val name = WorkflowReferences.uniqueNodeName(
+                                "调用「${target.name}」", editor.nodes.map { it.name })
+                            onEdit(editor.copy(nodes = editor.nodes + WorkflowController.NodeDraft(
+                                name = name, markdown = WorkflowMarkdown.subWorkflowMarkdown(ref))))
+                        })
+                    }
+                }
+            }
         }
-        Text("沿用安卓四字段 Markdown；代理者保留「手机操作」，在此由 Windows 同名工具执行。节点按名称跳转，重命名后请同步修改跳转目标。", color = InkSoft, fontSize = 12.sp)
+        Text("沿用安卓四字段 Markdown；代理者保留「手机操作」，在此由 Windows 同名工具执行。节点按名称跳转，重命名后请同步修改跳转目标。「添加工作流」生成子流程节点，运行时进入子流程执行完再返回本节点。", color = InkSoft, fontSize = 12.sp)
         LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             item {
                 NativeImeTextField(editor.name, { onEdit(editor.copy(name = it)) }, ownerWindow = owner, placeholder = "工作流名称")
@@ -232,6 +282,8 @@ private fun WorkflowEditor(editor: WorkflowController.Editor, busy: Boolean, own
             }
             items(editor.nodes.size, key = { editor.nodes[it].id }) { index ->
                 val node = editor.nodes[index]
+                val sub = remember(node.markdown) { WorkflowMarkdown.parse(node.markdown).subWorkflow }
+                val child = sub?.let { WorkflowReferences.resolve(it, workflows) }
                 WorkflowCard {
                     Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
                         Text("节点 ${index + 1}", color = Ink, fontWeight = FontWeight.SemiBold)
@@ -244,6 +296,15 @@ private fun WorkflowEditor(editor: WorkflowController.Editor, busy: Boolean, own
                         TextButton(enabled = !busy && editor.nodes.size > 1, onClick = { onEdit(editor.copy(nodes = editor.nodes.filterIndexed { i, _ -> i != index })) }) { Text("移除节点") }
                         TextButton(enabled = !busy, onClick = { onImage(index, false) }) { Text("插入图示") }
                         TextButton(enabled = !busy, onClick = { onImage(index, true) }) { Text("粘贴图示") }
+                    }
+                    if (sub != null) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                if (child != null) "子工作流：${child.name}" else "子工作流：${sub.name.ifBlank { sub.workflowId }}（本机未找到，运行会失败）",
+                                color = if (child != null) Accent else MaterialTheme.colorScheme.error, fontSize = 12.sp
+                            )
+                            if (child != null) TextButton(enabled = !busy, onClick = { onOpenWorkflow(child) }) { Text("查看/编辑") }
+                        }
                     }
                     NativeImeTextField(node.name, { nodeEdit(index, node.copy(name = it)) }, ownerWindow = owner, placeholder = "节点名称")
                     NativeImeTextField(node.markdown, { nodeEdit(index, node.copy(markdown = it)) }, ownerWindow = owner,
@@ -264,7 +325,7 @@ private fun WorkflowPreview(controller: WorkflowController, id: String, markdown
         val resolved = withContext(Dispatchers.IO) { parsed.images.map { if (WorkflowMarkdown.isAssetRef(it)) controller.assets.read(id, it) else it } }
         images = resolved.filterNotNull(); missing = resolved.count { it == null }
     }
-    MarkdownView(parsed.plainMarkdown.replace(Regex("(?m)^#(描述|代理者|操作与结束条件|下个节点名称)"), "### $1"), scrollable = false)
+    MarkdownView(parsed.plainMarkdown.replace(Regex("(?m)^#(描述|代理者|操作与结束条件|下个节点名称|子工作流)"), "### $1"), scrollable = false)
     images.forEach { ChatImage(it) }
     if (missing > 0) Text("$missing 张图示尚未下载或已缺失，请检查工作流同步。", fontSize = 12.sp, color = InkSoft)
 }

@@ -13,6 +13,7 @@ import com.lingji.app.data.agent.AndroidToolProvider
 import com.lingji.app.data.agent.AndroidWorkflowCompletionSink
 import com.lingji.app.data.agent.RoomWorkflowRunStore
 import com.lingji.app.data.agent.RoomWorkflowStore
+import com.lingji.app.data.agent.WorkflowReportNotifier
 import com.lingji.app.data.db.dao.HomeChatDao
 import com.lingji.app.data.db.dao.WorkflowDao
 import com.lingji.app.data.db.dao.WorkflowRunDao
@@ -49,6 +50,7 @@ class WorkflowRunner @Inject constructor(
     imageStore: ConversationImageStore,
     workflowAssets: com.lingji.app.data.workflow.WorkflowAssets,
     screenCaptureManager: ScreenCaptureManager,
+    reportNotifier: WorkflowReportNotifier,
     @ApplicationContext context: Context
 ) {
     private val shared = com.lingji.agent.workflow.WorkflowRunner(
@@ -69,7 +71,7 @@ class WorkflowRunner @Inject constructor(
         status = AndroidRunStatusSink(agentRunStatusStore),
         images = imageStore,
         assets = workflowAssets,
-        completions = AndroidWorkflowCompletionSink(homeChatDao),
+        completions = AndroidWorkflowCompletionSink(homeChatDao, reportNotifier::reportReady),
         device = AndroidPhoneProfile {
             // 信息岛：系统强停清空无障碍开关后，工作流启动前自动写回
             AccessibilitySelfHealer.ensureEnabled(context)

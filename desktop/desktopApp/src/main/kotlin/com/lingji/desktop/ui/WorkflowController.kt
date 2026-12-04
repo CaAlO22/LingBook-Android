@@ -13,6 +13,7 @@ import com.lingji.agent.tool.Tool
 import com.lingji.agent.workflow.WorkflowCompletionReport
 import com.lingji.agent.workflow.WorkflowCompletionSink
 import com.lingji.agent.workflow.WorkflowMarkdown
+import com.lingji.agent.workflow.WorkflowReferences
 import com.lingji.agent.workflow.WorkflowRunOrigin
 import com.lingji.agent.workflow.WorkflowRunner
 import com.lingji.core.agent.desktop.DesktopAgentLlm
@@ -29,6 +30,7 @@ import com.lingji.desktop.data.workflow.DesktopWorkflowAssets
 import com.lingji.desktop.data.workflow.WorkflowPackageContent
 import com.lingji.desktop.data.workflow.WorkflowPackageFiles
 import com.lingji.desktop.data.workflow.WorkflowPackageNode
+import com.lingji.desktop.data.workflow.WorkflowPackageWorkflow
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -59,6 +61,8 @@ class WorkflowController(
     data class NodeDraft(val id: String = UUID.randomUUID().toString(), val name: String = "", val markdown: String = WorkflowMarkdown.TEMPLATE)
     data class Editor(val id: String = UUID.randomUUID().toString(), val existing: Boolean = false,
         val name: String = "", val description: String = "", val nodes: List<NodeDraft> = listOf(NodeDraft()))
+    /** 删除被其他工作流引用的子流程前，必须先向用户说明影响。 */
+    data class DeletePrompt(val workflow: Workflow, val referencedBy: List<String>)
     data class State(
         val open: Boolean = false, val workflows: List<Workflow> = emptyList(), val selectedId: String? = null,
         val nodes: List<WorkflowNode> = emptyList(), val editor: Editor? = null,
@@ -66,6 +70,7 @@ class WorkflowController(
         val messages: List<WorkflowRunMessage> = emptyList(), val input: String = "", val images: List<String> = emptyList(),
         val answer: String = "", val busy: Boolean = false, val error: String? = null, val notice: String? = null,
         val streams: Map<String, Pair<String, String>> = emptyMap(),
+        val deletePrompt: DeletePrompt? = null,
     )
     private val mutableState = MutableStateFlow(State())
     val state = mutableState.asStateFlow()
@@ -130,6 +135,12 @@ class WorkflowController(
             require(editor.name.isNotBlank()) { "请输入工作流名称" }
             val errors = WorkflowMarkdown.validate(editor.nodes.map { it.name to it.markdown })
             require(errors.isEmpty()) { errors.joinToString("；") }
+            val draftPairs = editor.nodes.map { it.name to it.markdown }
+            if (draftPairs.any { WorkflowMarkdown.parse(it.second).subWorkflow != null }) {
+                val (workflows, nodesByWorkflow) = snapshot()
+                val cycleErrors = WorkflowReferences.validateForSave(editor.id, draftPairs, nodesByWorkflow, workflows)
+                require(cycleErrors.isEmpty()) { cycleErrors.joinToString("；") }
+            }
             val existing = repository.byId(editor.id)
             check(!editor.existing || existing != null) { "工作流已被删除，请重新打开" }
             val now = System.currentTimeMillis()
@@ -140,46 +151,127 @@ class WorkflowController(
             reload()
         }
     }
-    fun delete(id: String) = action {
+    /** 删除前先读一遍引用关系：被引用时弹窗说明，不静默断开其他工作流。 */
+    fun requestDelete(id: String) {
+        val workflow = mutableState.value.workflows.find { it.id == id } ?: return
+        action {
+            val (workflows, nodesByWorkflow) = snapshot()
+            val referencedBy = WorkflowReferences.referencingWorkflowIds(nodesByWorkflow, id, workflow.name)
+                .mapNotNull { refId -> workflows.find { it.id == refId }?.name }
+                .sorted()
+            if (referencedBy.isEmpty()) deleteFlow(id)
+            else mutableState.update { it.copy(deletePrompt = DeletePrompt(workflow, referencedBy)) }
+        }
+    }
+    fun dismissDeletePrompt() { mutableState.update { it.copy(deletePrompt = null) } }
+    fun confirmDeletePrompt() {
+        val prompt = mutableState.value.deletePrompt ?: return
+        mutableState.update { it.copy(deletePrompt = null) }
+        action { deleteFlow(prompt.workflow.id) }
+    }
+    private suspend fun deleteFlow(id: String) {
         repository.delete(id)
         assets.deleteWorkflow(id)
         mutableState.update { if (it.selectedId == id) it.copy(selectedId = null, selectedRun = null, nodes = emptyList(), messages = emptyList()) else it }
         reload()
     }
+    /** 脚本化/验证入口：调用方已确认影响，不再弹引用提示。 */
+    fun delete(id: String) = action { deleteFlow(id) }
     fun importZip(file: File) = action {
         require(file.length() <= 72L * 1024 * 1024) { "压缩包不能超过 72 MiB" }
         val id = UUID.randomUUID().toString()
-        var saved = false
+        val savedIds = mutableListOf<String>()
         try {
             val content = withContext(Dispatchers.IO) { packages.import(file.inputStream(), id) }
-            var name = content.name
-            var suffix = 2
-            while (repository.byName(name) != null) name = "${content.name} (${suffix++})"
             val now = System.currentTimeMillis()
-            val nodes = content.nodes.sortedBy { it.order }.mapIndexed { index, node ->
-                WorkflowNode(UUID.randomUUID().toString(), id, index, node.name, assets.migrateInlineImages(id, node.markdown), now, now)
+            suspend fun uniqueName(base: String): String {
+                if (repository.byName(base) == null) return base
+                for (suffix in 2..999) {
+                    val candidate = "$base ($suffix)"
+                    if (repository.byName(candidate) == null) return candidate
+                }
+                return "$base ${UUID.randomUUID().toString().take(4)}"
             }
-            repository.save(Workflow(id, name, content.description, now, now), nodes)
-            saved = true
+            suspend fun importedNodes(workflowId: String, nodes: List<WorkflowPackageNode>) = nodes.sortedBy { it.order }
+                .mapIndexed { index, node ->
+                    WorkflowNode(UUID.randomUUID().toString(), workflowId, index, node.name,
+                        assets.migrateInlineImages(workflowId, node.markdown), now, now)
+                }
+
+            val name = uniqueName(content.name.ifBlank { "导入的工作流" })
+            repository.save(Workflow(id, name, content.description, now, now), importedNodes(id, content.nodes))
+            savedIds += id
+            val subNames = mutableListOf<String>()
+            content.subWorkflows.forEach { sub ->
+                val subName = uniqueName(sub.name.ifBlank { "导入的子工作流" })
+                repository.save(Workflow(sub.id, subName, sub.description, now, now), importedNodes(sub.id, sub.nodes))
+                savedIds += sub.id
+                subNames += subName
+            }
+            val warnings = buildList {
+                if (content.subWorkflows.isNotEmpty()) add("随包导入 ${content.subWorkflows.size} 个子工作流")
+                if (content.missingAssets.isNotEmpty()) add("缺失图示：${content.missingAssets.joinToString()}")
+                if (content.missingSubWorkflows.isNotEmpty()) {
+                    add("包内未携带子工作流：${content.missingSubWorkflows.joinToString()}，请手动补齐")
+                }
+            }
             mutableState.update { it.copy(selectedId = id, selectedRun = null,
-                notice = if (content.missingAssets.isEmpty()) "已导入为新工作流「$name」" else "已导入；缺失图示：${content.missingAssets.joinToString()}") }
+                notice = "已导入为新工作流「$name」" + warnings.takeIf { it.isNotEmpty() }?.joinToString("；", prefix = "；") .orEmpty()) }
             reload()
-        } finally {
-            if (!saved) withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) { assets.deleteWorkflow(id) }
+        } catch (e: Exception) {
+            // 失败只回滚本次写入的工作流（含子流程），不触碰已有数据
+            withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+                savedIds.asReversed().forEach { saved ->
+                    try { repository.delete(saved) } catch (_: Exception) { }
+                    assets.deleteWorkflow(saved)
+                }
+            }
+            throw e
         }
     }
     fun exportZip(file: File) {
         val id = mutableState.value.selectedId ?: return
         action {
             val workflow = requireNotNull(repository.byId(id)) { "工作流不存在" }
-            val nodes = repository.nodes(id)
-            withContext(Dispatchers.IO) {
-                val bytes = packages.export(id, WorkflowPackageContent(workflow.name, workflow.description,
-                    nodes.map { WorkflowPackageNode(it.name, it.orderIndex, it.markdown) }))
-                file.outputStream().use { it.write(bytes) }
+            val (workflows, nodesByWorkflow) = snapshot()
+            fun resolveName(name: String) = workflows.firstOrNull { it.name.equals(name, ignoreCase = true) }?.id
+            val reachable = WorkflowReferences.reachableFrom(
+                id, nodesByWorkflow, resolveByName = ::resolveName,
+                resolveRef = { ref -> WorkflowReferences.resolve(ref, workflows)?.id }
+            )
+            val entities = workflows.associateBy { it.id }
+            val missing = reachable.drop(1).filter { it !in entities }
+                .map { missingId ->
+                    nodesByWorkflow.values.flatten().asSequence()
+                        .mapNotNull { WorkflowMarkdown.parse(it.markdown).subWorkflow }
+                        .firstOrNull { it.workflowId == missingId }
+                        ?.let { it.name.ifBlank { it.workflowId } } ?: missingId
+                }.distinct()
+            val subs = reachable.drop(1).mapNotNull { subId ->
+                entities[subId]?.let { sub ->
+                    WorkflowPackageWorkflow(sub.id, sub.name, sub.description,
+                        nodesByWorkflow[sub.id].orEmpty().sortedBy { it.orderIndex }
+                            .map { WorkflowPackageNode(it.name, it.orderIndex, it.markdown) })
+                }
             }
-            mutableState.update { it.copy(notice = "已导出 ${file.name}") }
+            val bytes = withContext(Dispatchers.IO) {
+                packages.export(id, WorkflowPackageContent(workflow.name, workflow.description,
+                    nodesByWorkflow[id].orEmpty().sortedBy { it.orderIndex }
+                        .map { WorkflowPackageNode(it.name, it.orderIndex, it.markdown) },
+                    id = id, subWorkflows = subs))
+            }
+            withContext(Dispatchers.IO) { file.outputStream().use { it.write(bytes) } }
+            val warning = if (missing.isEmpty()) "" else "；引用的子工作流未找到，未打包：${missing.joinToString()}"
+            mutableState.update { it.copy(notice = "已导出 ${file.name}$warning") }
         }
+    }
+
+    /** 读取全部工作流与节点，供引用关系/循环检测使用。 */
+    private suspend fun snapshot(): Pair<List<Workflow>, Map<String, List<WorkflowNode>>> {
+        val workflows = repository.all()
+        val nodesByWorkflow = mutableMapOf<String, List<WorkflowNode>>()
+        workflows.forEach { workflow -> nodesByWorkflow[workflow.id] = repository.nodes(workflow.id) }
+        return workflows to nodesByWorkflow
     }
     fun start() {
         val current = mutableState.value

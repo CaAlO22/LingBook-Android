@@ -2,6 +2,7 @@ package com.lingji.desktop.data.repository
 
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import com.lingji.agent.workflow.WorkflowCompletionReport
 import com.lingji.desktop.data.db.LingjiDesktopDb
 import java.sql.Connection
 import java.util.UUID
@@ -336,15 +337,35 @@ class ConversationRepository(private val db: LingjiDesktopDb) {
             return current.id
         }
 
-        /** user 返回自身；其它角色上溯到 user 后的首行（包括 tool / note / system）。 */
+        private fun isContextOnly(message: DesktopMessage): Boolean =
+            WorkflowCompletionReport.isContextMessage(message.role, message.content)
+
+        /** 折叠上下文节点后的父 id；回执不参与版本导航。 */
+        private fun uiParentId(
+            message: DesktopMessage,
+            byId: Map<String, DesktopMessage>
+        ): String? {
+            var parentId = message.parentId
+            val seen = mutableSetOf<String>()
+            while (parentId != null && seen.add(parentId)) {
+                val parent = byId[parentId] ?: return parentId
+                if (!isContextOnly(parent)) return parentId
+                parentId = parent.parentId
+            }
+            return parentId
+        }
+
+        /** user 返回自身；其它角色上溯到 user 后的首行（包括 tool / note / system，跳过回执）。 */
         fun turnStart(messages: List<DesktopMessage>, messageId: String): DesktopMessage? {
             var current = messages.singleOrNull { it.id == messageId } ?: return null
             if (current.role == "user") return current
             val byId = messages.filter { it.conversationId == current.conversationId }.associateBy { it.id }
+            var start = current
             val seen = mutableSetOf<String>()
             while (seen.add(current.id)) {
-                val parent = byId[current.parentId] ?: return current
-                if (parent.role == "user") return current
+                val parent = byId[current.parentId] ?: return start
+                if (parent.role == "user") return start
+                if (!isContextOnly(parent)) start = parent
                 current = parent
             }
             return null
@@ -353,11 +374,13 @@ class ConversationRepository(private val db: LingjiDesktopDb) {
         fun siblings(messages: List<DesktopMessage>, messageId: String): List<DesktopMessage> {
             val start = turnStart(messages, messageId) ?: return emptyList()
             val scoped = messages.filter { it.conversationId == start.conversationId }
+            val byId = scoped.associateBy { it.id }
+            val parentId = uiParentId(start, byId)
             return scoped.filter {
-                it.parentId == start.parentId && if (start.role == "user") {
+                uiParentId(it, byId) == parentId && if (start.role == "user") {
                     it.role == "user"
                 } else {
-                    it.role != "user" && turnStart(scoped, it.id)?.id == it.id
+                    it.role != "user" && !isContextOnly(it) && turnStart(scoped, it.id)?.id == it.id
                 }
             }.sortedWith(messageOrder)
         }

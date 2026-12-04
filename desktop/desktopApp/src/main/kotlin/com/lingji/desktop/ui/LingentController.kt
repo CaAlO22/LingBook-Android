@@ -97,7 +97,7 @@ class LingentController(
     fun reportError(message: String?) { mutableState.update { it.copy(error = message) } }
 
     /**
-     * agent 发起的工作流结束回执：作为 system 消息写回发起会话。
+     * agent 发起的工作流结束回执：写回发起会话，但只作为 agent 上下文，不在界面展示。
      * 回执只在共享层去重后送来一次；写入失败不打断其他会话操作。
      */
     suspend fun appendWorkflowReport(report: WorkflowCompletionReport) {
@@ -107,7 +107,8 @@ class LingentController(
         try {
             val appended = withContext(Dispatchers.IO) {
                 val conversation = repository.conversation(conversationId) ?: return@withContext false
-                repository.append(conversationId, "system", report.toAgentMessage(), conversation.activeLeafId)
+                repository.append(conversationId, WorkflowCompletionReport.CONTEXT_ONLY_ROLE,
+                    report.toAgentMessage(), conversation.activeLeafId)
                 true
             }
             if (!appended) return
@@ -176,7 +177,8 @@ class LingentController(
                     else it.copy(conversations = loaded.first,
                         conversationId = loaded.second?.id,
                         allMessages = loaded.third,
-                        messages = ConversationRepository.path(loaded.third, loaded.second?.activeLeafId))
+                        messages = ConversationRepository.path(loaded.third, loaded.second?.activeLeafId)
+                            .filter { msg -> WorkflowCompletionReport.isVisibleMessage(msg.role, msg.content) })
                 }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { reportError("读取会话失败：${e.message}") }
@@ -273,7 +275,8 @@ class LingentController(
         }
         mutableState.update {
             if (it.conversationId != id) it else it.copy(conversations = loaded.first, allMessages = loaded.third,
-                messages = ConversationRepository.path(loaded.third, leaf ?: loaded.second?.activeLeafId))
+                messages = ConversationRepository.path(loaded.third, leaf ?: loaded.second?.activeLeafId)
+                    .filter { msg -> WorkflowCompletionReport.isVisibleMessage(msg.role, msg.content) })
         }
     }
 
@@ -282,11 +285,11 @@ class LingentController(
         val prior = ConversationRepository.path(all, user.id).dropLast(1)
             .filter {
                 it.role == "user" || it.role == "assistant" ||
-                    // 工作流回执以 system 展示，但下一轮必须作为用户输入让 agent 看到
-                    (it.role == "system" && it.content.startsWith(WorkflowCompletionReport.HEADER))
+                    // 工作流回执界面不展示，但下一轮必须作为用户输入让 agent 看到
+                    WorkflowCompletionReport.isContextMessage(it.role, it.content)
             }
             .map {
-                val role = if (it.role == "system") "user" else it.role
+                val role = WorkflowCompletionReport.contextRole(it.role, it.content) ?: it.role
                 ChatMessage(role, historyContent(it))
             }
         val visible = mutableListOf<Pair<String, String>>()

@@ -232,6 +232,67 @@ class WorkflowCompletionReportTest {
         assertTrue(message.contains("助手") && message.contains("用户") && message.contains("系统"))
     }
 
+    @Test
+    fun workflowReceiptIsContextOnlyButStillInjectedAsUserInput() {
+        val receipt = WorkflowCompletionReport(
+            runId = "r1",
+            workflowId = "w1",
+            workflowName = "签到",
+            origin = WorkflowRunOrigin.AGENT,
+            originRef = "conv-1",
+            status = "done",
+            summary = "正常结束",
+            currentNodeIndex = 1,
+            currentNodeName = "结束",
+            steps = emptyList(),
+            finishedAt = 1L
+        ).toAgentMessage()
+
+        assertTrue(WorkflowCompletionReport.isContextMessage(WorkflowCompletionReport.CONTEXT_ONLY_ROLE, receipt))
+        assertEquals("user", WorkflowCompletionReport.contextRole(WorkflowCompletionReport.CONTEXT_ONLY_ROLE, receipt))
+        // 旧版本以 system + HEADER 落库的历史回执同样隐藏，并继续进入上下文。
+        assertTrue(WorkflowCompletionReport.isContextMessage("system", receipt))
+        assertEquals("user", WorkflowCompletionReport.contextRole("system", receipt))
+    }
+
+    @Test
+    fun receiptStaysInContextButIsFilteredFromVisibleTimeline() {
+        val receipt = WorkflowCompletionReport(
+            runId = "r1",
+            workflowId = "w1",
+            workflowName = "签到",
+            origin = WorkflowRunOrigin.AGENT,
+            originRef = "conv-1",
+            status = "done",
+            summary = "正常结束",
+            currentNodeIndex = 1,
+            currentNodeName = "结束",
+            steps = emptyList(),
+            finishedAt = 1L
+        ).toAgentMessage()
+        val timeline = listOf(
+            Triple("user", "帮我签到", "u1"),
+            Triple(WorkflowCompletionReport.CONTEXT_ONLY_ROLE, receipt, "r1"),
+            Triple("assistant", "签到完成", "a1")
+        )
+
+        val visible = timeline.filter { WorkflowCompletionReport.isVisibleMessage(it.first, it.second) }
+        assertEquals(listOf("u1", "a1"), visible.map { it.third })
+
+        val context = timeline.map { (role, content, id) ->
+            id to (WorkflowCompletionReport.contextRole(role, content) ?: role)
+        }
+        assertEquals(listOf("u1" to "user", "r1" to "user", "a1" to "assistant"), context)
+    }
+
+    @Test
+    fun ordinaryMessagesAreNotTreatedAsContextOnly() {
+        assertTrue(!WorkflowCompletionReport.isContextMessage("user", "今天做了什么"))
+        assertTrue(!WorkflowCompletionReport.isContextMessage("assistant", "整理好了"))
+        assertTrue(!WorkflowCompletionReport.isContextMessage("system", "设置已更新"))
+        assertNull(WorkflowCompletionReport.contextRole("assistant", "整理好了"))
+    }
+
     // ---------- fakes ----------
 
     private fun runner(

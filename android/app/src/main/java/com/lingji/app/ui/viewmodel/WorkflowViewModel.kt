@@ -3,6 +3,10 @@ package com.lingji.app.ui.viewmodel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import android.net.Uri
+import com.lingji.agent.model.Workflow
+import com.lingji.agent.model.WorkflowNode
+import com.lingji.agent.workflow.WorkflowMarkdown
+import com.lingji.agent.workflow.WorkflowReferences
 import com.lingji.app.data.db.dao.WorkflowDao
 import com.lingji.app.data.db.dao.WorkflowRunDao
 import com.lingji.app.data.db.entities.AgentWorkflowEntity
@@ -55,8 +59,17 @@ class WorkflowViewModel @Inject constructor(
         val workflowName: String
     )
 
+    /** 删除确认：被其他工作流引用时列出引用方，避免误删导致引用悬空。 */
+    data class DeletePrompt(
+        val workflow: AgentWorkflowEntity,
+        val referencedBy: List<String>
+    )
+
     private val _workflows = MutableStateFlow<List<AgentWorkflowEntity>>(emptyList())
     val workflows: StateFlow<List<AgentWorkflowEntity>> = _workflows
+
+    private val _deletePrompt = MutableStateFlow<DeletePrompt?>(null)
+    val deletePrompt: StateFlow<DeletePrompt?> = _deletePrompt
 
     private val _activeRuns = MutableStateFlow<List<WorkflowRunEntity>>(emptyList())
     val activeRuns: StateFlow<List<WorkflowRunEntity>> = _activeRuns
@@ -141,7 +154,7 @@ class WorkflowViewModel @Inject constructor(
             _message.value = "至少需要一个节点"
             return
         }
-        val errors = com.lingji.agent.workflow.WorkflowMarkdown.validate(nodes.map { it.name to it.markdown })
+        val errors = WorkflowMarkdown.validate(nodes.map { it.name to it.markdown })
         if (errors.isNotEmpty()) {
             _message.value = errors.first()
             return
@@ -149,6 +162,20 @@ class WorkflowViewModel @Inject constructor(
         viewModelScope.launch {
             val now = System.currentTimeMillis()
             val workflowId = state.workflowId ?: UUID.randomUUID().toString()
+            // 子流程引用：保存前检查环（A→B→A）；目标缺失允许保存，运行时给出可读原因
+            if (nodes.any { WorkflowMarkdown.parse(it.markdown).isSubWorkflow }) {
+                val (models, graph) = modelSnapshot()
+                val refErrors = WorkflowReferences.validateForSave(
+                    workflowId,
+                    nodes.map { it.name.trim() to it.markdown },
+                    graph,
+                    models
+                )
+                if (refErrors.isNotEmpty()) {
+                    _message.value = refErrors.first()
+                    return@launch
+                }
+            }
             if (state.workflowId == null) {
                 if (workflowDao.getByNameOnce(state.name.trim()) != null) {
                     _message.value = "已存在同名工作流"
@@ -181,6 +208,33 @@ class WorkflowViewModel @Inject constructor(
         }
     }
 
+    /** 提交删除；被引用时先弹确认，用户在对话框里确认后再带 force=true 删除。 */
+    fun requestDelete(workflow: AgentWorkflowEntity) {
+        viewModelScope.launch {
+            val (_, graph) = modelSnapshot()
+            val referencing = WorkflowReferences.referencingWorkflowIds(graph, workflow.id, workflow.name)
+            if (referencing.isEmpty()) {
+                deleteWorkflow(workflow.id)
+            } else {
+                val names = workflowDao.getAllOnce()
+                    .filter { it.id in referencing }
+                    .map { it.name }
+                    .sorted()
+                _deletePrompt.value = DeletePrompt(workflow, names)
+            }
+        }
+    }
+
+    fun dismissDeletePrompt() {
+        _deletePrompt.value = null
+    }
+
+    fun confirmDeletePrompt() {
+        val prompt = _deletePrompt.value ?: return
+        _deletePrompt.value = null
+        deleteWorkflow(prompt.workflow.id)
+    }
+
     fun deleteWorkflow(id: String) {
         viewModelScope.launch {
             if (runDao.getActiveOnce().any { it.workflowId == id }) {
@@ -192,6 +246,27 @@ class WorkflowViewModel @Inject constructor(
             assets.deleteWorkflow(id)
             loadWorkflows()
         }
+    }
+
+    /**
+     * 当前全部工作流模型与「工作流 id → 节点」映射。
+     * 纯展示校验用，数量很小；避免在多个入口重复拼装。
+     */
+    private suspend fun modelSnapshot(): Pair<List<Workflow>, Map<String, List<WorkflowNode>>> {
+        val entities = workflowDao.getAllOnce()
+        val models = entities.map {
+            Workflow(it.id, it.name, it.description, it.createdAt, it.updatedAt)
+        }
+        val graph = mutableMapOf<String, List<WorkflowNode>>()
+        entities.forEach { entity ->
+            graph[entity.id] = workflowDao.getNodesOnce(entity.id).map {
+                WorkflowNode(
+                    it.id, it.workflowId, it.orderIndex, it.name, it.markdown,
+                    it.createdAt, it.updatedAt
+                )
+            }
+        }
+        return models to graph
     }
 
     fun startRun(workflowId: String, onStarted: (String) -> Unit) {
@@ -264,12 +339,19 @@ class WorkflowViewModel @Inject constructor(
         viewModelScope.launch {
             when (val result = archiveManager.importFrom(uri)) {
                 is WorkflowImportResult.Success -> {
-                    _message.value = if (result.missingAssets.isEmpty()) {
-                        "已导入工作流「${result.name}」（${result.nodeCount} 个节点）"
+                    val subNote = if (result.subWorkflowCount > 0) {
+                        "，含 ${result.subWorkflowCount} 个子工作流"
                     } else {
-                        "已导入「${result.name}」，${result.missingAssets.size} 张图示缺失，" +
-                            "将随同步补齐或降级显示"
+                        ""
                     }
+                    val assetNote = if (result.missingAssets.isEmpty()) "" else {
+                        "；${result.missingAssets.size} 张图示缺失，将随同步补齐或降级显示"
+                    }
+                    val missingSubNote = if (result.missingSubWorkflows.isEmpty()) "" else {
+                        "；以下子工作流未随包携带，需手动补齐：${result.missingSubWorkflows.joinToString("、")}"
+                    }
+                    _message.value =
+                        "已导入工作流「${result.name}」（${result.nodeCount} 个节点$subNote）$assetNote$missingSubNote"
                     loadWorkflows()
                 }
                 is WorkflowImportResult.Failure -> _message.value = result.message
@@ -277,12 +359,17 @@ class WorkflowViewModel @Inject constructor(
         }
     }
 
-    /** 导出到用户选定的 Uri；完成后通过 message 提示。 */
+    /** 导出到用户选定的 Uri；完成后通过 message 提示，缺子流程时明确警告。 */
     fun exportWorkflow(workflowId: String, uri: Uri) {
         viewModelScope.launch {
             try {
-                val name = archiveManager.exportTo(workflowId, uri)
-                _message.value = if (name != null) "已导出工作流「$name」" else "工作流不存在"
+                val result = archiveManager.exportTo(workflowId, uri)
+                _message.value = when {
+                    result == null -> "工作流不存在"
+                    result.missingSubWorkflows.isEmpty() -> "已导出工作流「${result.name}」"
+                    else -> "已导出「${result.name}」，但以下被引用的子工作流缺失，未包含在包内：" +
+                        result.missingSubWorkflows.joinToString("、")
+                }
             } catch (t: Throwable) {
                 _message.value = t.message ?: "导出失败"
             }

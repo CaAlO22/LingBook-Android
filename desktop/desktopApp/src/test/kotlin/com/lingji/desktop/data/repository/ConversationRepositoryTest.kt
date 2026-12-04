@@ -2,6 +2,7 @@ package com.lingji.desktop.data.repository
 
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import com.lingji.agent.workflow.WorkflowCompletionReport
 import com.lingji.core.sync.SyncRow
 import com.lingji.core.sync.SyncTombstone
 import com.lingji.desktop.data.db.LingjiDesktopDb
@@ -91,6 +92,34 @@ class ConversationRepositoryTest {
         restart()
         assertEquals(editedAnswer.id, repo.conversation(conv.id)!!.activeLeafId)
         assertEquals(10, repo.messages(conv.id).size)
+    }
+
+    @Test
+    fun `context only workflow receipt stays out of visible timeline and version siblings`() {
+        val conv = repo.create("回执")
+        val user = repo.append(conv.id, "user", "帮我签到", null)
+        // 回执可能在回答生成期间先落库，因此位于用户与回答之间。
+        val receipt = repo.append(
+            conv.id,
+            WorkflowCompletionReport.CONTEXT_ONLY_ROLE,
+            WorkflowCompletionReport.HEADER + "\n运行：r1\n结束状态：已完成",
+            user.id
+        )
+        val answer = repo.append(conv.id, "assistant", "签到完成", receipt.id)
+        val alternate = repo.append(conv.id, "assistant", "备选回答", user.id)
+        val all = repo.messages(conv.id)
+
+        assertEquals(answer.id, ConversationRepository.turnStart(all, answer.id)?.id)
+        assertEquals(listOf(answer, alternate), ConversationRepository.siblings(all, answer.id))
+        assertTrue(WorkflowCompletionReport.isContextMessage(receipt.role, receipt.content))
+
+        val visible = ConversationRepository.path(all, answer.id)
+            .filter { WorkflowCompletionReport.isVisibleMessage(it.role, it.content) }
+        assertEquals(listOf(user.id, answer.id), visible.map { it.id })
+        assertTrue(ConversationRepository.path(all, answer.id).any { it.id == receipt.id })
+
+        repo.switchVersion(conv.id, answer.id, 1)
+        assertEquals(alternate.id, repo.conversation(conv.id)!!.activeLeafId)
     }
 
     @Test

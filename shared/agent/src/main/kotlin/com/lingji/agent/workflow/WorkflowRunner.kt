@@ -52,6 +52,20 @@ fun resolveWorkflowCurrentNodeName(
     nodes.firstOrNull { it.orderIndex == savedIndex }?.name ?: nodes.first().name
 }
 
+/** 工作流执行限制；平台可按需注入更严格或更宽松的上限。 */
+data class WorkflowExecutionLimits(
+    /** 子工作流最大嵌套层数（顶层不算）。默认 10。 */
+    val maxSubWorkflowDepth: Int = DEFAULT_MAX_SUB_WORKFLOW_DEPTH
+) {
+    init {
+        require(maxSubWorkflowDepth in 1..50) { "子工作流嵌套层数必须在 1..50 之间" }
+    }
+
+    companion object {
+        const val DEFAULT_MAX_SUB_WORKFLOW_DEPTH = 10
+    }
+}
+
 /**
  * 工作流图编排器（跨端单一真源）。
  *
@@ -59,6 +73,10 @@ fun resolveWorkflowCurrentNodeName(
  * 所有节点的描述组装成任务总览，连同完整工作流内容注入每个节点的上下文；
  * 工具集按节点的代理者字段分配。go_next(node, handoff) 显式命名跳转，
  * 支持分支与循环；「结束」为终止目标，访问次数上限防死循环。
+ *
+ * 代理者为「子工作流」时，节点不调用模型，而是按顺序执行被引用工作流的节点，
+ * 完成后回到父流程。嵌套运行共用同一条运行记录，日志用缩进体现父子层级；
+ * 只有最顶层运行结束才回传一次结果。
  *
  * 平台差异全部经端口注入：LLM 网关、工具注册表、工作流存储、通知、运行岛、设备准备。
  */
@@ -76,7 +94,9 @@ class WorkflowRunner(
     private val assets: WorkflowAssetStore? = null,
     /** agent 发起运行结束后的回执出口；UI 发起的运行不会调用。 */
     private val completions: WorkflowCompletionSink = WorkflowCompletionSink.None,
-    private val gson: Gson = Gson()
+    private val gson: Gson = Gson(),
+    /** 子工作流嵌套深度等执行限制。 */
+    private val limits: WorkflowExecutionLimits = WorkflowExecutionLimits()
 ) {
     companion object {
         private const val NODE_MAX_ITERATIONS = 30
@@ -352,6 +372,20 @@ class WorkflowRunner(
     /** 恢复进入节点的语义：回答提问，还是用户明确要求继续执行。 */
     private enum class ResumeKind { ANSWER, RESUME }
 
+    /** 单次流程推进的结果；子流程只向上传播，不自行落终态或回执。 */
+    private sealed interface FlowOutcome {
+        data class Done(val summary: String, val handoff: String) : FlowOutcome
+        data class Paused(
+            val question: String,
+            val image: String?,
+            /** 从顶层节点到实际暂停节点的路径，用于恢复时逐层进入。 */
+            val path: List<String>,
+            val handoff: String
+        ) : FlowOutcome
+        data class Aborted(val reason: String) : FlowOutcome
+        data class Failed(val reason: String) : FlowOutcome
+    }
+
     private suspend fun executeRun(
         runId: String,
         resumeAnswer: String?,
@@ -373,59 +407,55 @@ class WorkflowRunner(
             val inputImages = runCatching {
                 gson.fromJson(run.inputImagesJson, Array<String>::class.java)?.toList().orEmpty()
             }.getOrDefault(emptyList())
-            var currentName = resolveWorkflowCurrentNodeName(nodes, run.currentNodeName, run.currentNodeIndex)
-            var handoff = run.handoff
-            var answer = resumeAnswer
-            var visits = run.visitCount
-            val visitCap = (nodes.size * 5).coerceAtLeast(30)
-            while (true) {
-                val node = nodes.find { it.name == currentName }
-                val parsed = parsedByName[currentName]
-                if (node == null || parsed == null) {
-                    finish(runId, "failed", "节点「$currentName」不存在")
-                    return
+            // 保存的名称可能是嵌套路径（父节点::子流程Id::子节点），据此恢复子流程内部位置
+            val savedPath = WorkflowReferences.parseNodePath(
+                resolveWorkflowCurrentNodeName(nodes, run.currentNodeName, run.currentNodeIndex)
+            )
+            val parsedTop = savedPath.firstOrNull().orEmpty()
+            val startName = nodes.firstOrNull { it.name == parsedTop }?.name
+                ?: resolveWorkflowCurrentNodeName(nodes, run.currentNodeName, run.currentNodeIndex)
+            val resumePath = savedPath.takeIf { it.firstOrNull() == startName }
+            val subResults = mutableListOf<String>()
+            val outcome = executeFlow(
+                runId = runId,
+                workflow = workflow,
+                nodes = nodes,
+                parsedByName = parsedByName,
+                startName = startName,
+                input = run.input,
+                inputImages = inputImages,
+                initialHandoff = run.handoff,
+                resumeAnswer = resumeAnswer,
+                resumeKind = resumeKind,
+                callStack = listOf(workflow),
+                depth = 0,
+                resumePath = resumePath,
+                visitsStart = run.visitCount,
+                subResults = subResults
+            )
+            when (outcome) {
+                is FlowOutcome.Done -> {
+                    val extra = subResults.distinct().takeIf { it.isNotEmpty() }
+                        ?.joinToString("；", prefix = "；子流程：")
+                        .orEmpty()
+                    finish(runId, "done", outcome.summary + extra)
                 }
-                visits++
-                // 累计次数持久化，暂停恢复后继续累计，避免反复 ask_user 绕过上限
-                runs.updateVisitCount(runId, visits, System.currentTimeMillis())
-                if (visits > visitCap) {
-                    finish(runId, "failed", "节点跳转超过 $visitCap 次，疑似死循环，已停止")
-                    return
+                is FlowOutcome.Paused -> {
+                    val topNode = nodes.firstOrNull { it.name == outcome.path.firstOrNull() }
+                    val displayName = if (outcome.path.size > 1) {
+                        WorkflowReferences.buildNodePath(outcome.path)
+                    } else {
+                        topNode?.name ?: outcome.path.firstOrNull().orEmpty()
+                    }
+                    runs.updateProgress(
+                        runId, topNode?.orderIndex ?: run.currentNodeIndex, displayName,
+                        outcome.handoff, "running", System.currentTimeMillis()
+                    )
+                    runs.setPaused(runId, outcome.question, outcome.image, System.currentTimeMillis())
+                    status.syncWorkflow(runId, false, "", "")
                 }
-                runs.updateProgress(runId, node.orderIndex, currentName, handoff, "running", System.currentTimeMillis())
-                log(runId, node.orderIndex, "system", "▶ 节点「$currentName」（第 $visits 次进入）")
-                status.syncWorkflow(runId, true, workflow.name, currentName)
-                when (val outcome = runNode(
-                    runId, workflow, nodes, parsedByName, node, parsed,
-                    input = run.input,
-                    inputImages = inputImages,
-                    handoff = handoff,
-                    resumeAnswer = answer,
-                    resumeKind = resumeKind
-                )) {
-                    is NodeSignal.Next -> {
-                        handoff = outcome.handoff
-                        answer = null
-                        if (outcome.target == WorkflowMarkdown.END) {
-                            finish(runId, "done", "工作流在节点「$currentName」后正常结束")
-                            return
-                        }
-                        currentName = outcome.target
-                    }
-                    is NodeSignal.Paused -> {
-                        runs.setPaused(runId, outcome.question, outcome.image, System.currentTimeMillis())
-                        status.syncWorkflow(runId, false, "", "")
-                        return
-                    }
-                    is NodeSignal.Aborted -> {
-                        finish(runId, "aborted", outcome.reason)
-                        return
-                    }
-                    null -> {
-                        finish(runId, "failed", "节点「$currentName」超过 $NODE_MAX_ITERATIONS 步仍未跳转")
-                        return
-                    }
-                }
+                is FlowOutcome.Aborted -> finish(runId, "aborted", outcome.reason)
+                is FlowOutcome.Failed -> finish(runId, "failed", outcome.reason)
             }
         } catch (e: CancellationException) {
             withContext(NonCancellable) { finish(runId, "aborted", "用户终止执行") }
@@ -433,6 +463,223 @@ class WorkflowRunner(
             finish(runId, "failed", t.message ?: "未知错误")
         } finally {
             activeRuns.remove(runId)
+        }
+    }
+
+    private fun indent(depth: Int): String = if (depth <= 0) "" else "    ".repeat(depth - 1) + "↳ "
+
+    /**
+     * 推进一个流程（顶层或子流程）。
+     *
+     * 顶层按节点的「下个节点名称」跳转；子流程按 orderIndex 顺序执行，
+     * 只有「结束」会提前结束子流程，其他跳转目标被忽略并记录。暂停/失败/终止
+     * 全部向上返回，由 [executeRun] 统一落库，避免子流程单独回执。
+     */
+    private suspend fun executeFlow(
+        runId: String,
+        workflow: Workflow,
+        nodes: List<WorkflowNode>,
+        parsedByName: Map<String, WorkflowMarkdown.Parsed>,
+        startName: String,
+        input: String,
+        inputImages: List<String>,
+        initialHandoff: String,
+        resumeAnswer: String?,
+        resumeKind: ResumeKind,
+        callStack: List<Workflow>,
+        depth: Int,
+        resumePath: List<String>?,
+        visitsStart: Int,
+        subResults: MutableList<String>
+    ): FlowOutcome {
+        var currentName = startName
+        var handoff = initialHandoff
+        var answer = resumeAnswer
+        var visits = visitsStart
+        var activeResume = resumePath?.takeIf { it.firstOrNull() == startName }
+        val visitCap = (nodes.size * 5).coerceAtLeast(30)
+        while (true) {
+            val node = nodes.find { it.name == currentName }
+            val parsed = parsedByName[currentName]
+            if (node == null || parsed == null) {
+                return FlowOutcome.Failed(
+                    "节点「$currentName」不存在" + if (depth > 0) "（子工作流「${workflow.name}」）" else ""
+                )
+            }
+            visits++
+            if (depth == 0) {
+                // 累计次数持久化，暂停恢复后继续累计，避免反复 ask_user 绕过上限
+                runs.updateVisitCount(runId, visits, System.currentTimeMillis())
+            }
+            if (visits > visitCap) {
+                return FlowOutcome.Failed(
+                    if (depth == 0) "节点跳转超过 $visitCap 次，疑似死循环，已停止"
+                    else "子工作流「${workflow.name}」节点跳转超过 $visitCap 次，疑似死循环，已停止"
+                )
+            }
+            if (depth == 0) {
+                runs.updateProgress(runId, node.orderIndex, currentName, handoff, "running", System.currentTimeMillis())
+            }
+            status.syncWorkflow(
+                runId, true, workflow.name, WorkflowReferences.displayNodeName(currentName),
+                detail = if (depth > 0) "子工作流 ${depth} 级" else ""
+            )
+            log(
+                runId, node.orderIndex, "system",
+                "▶ 节点「$currentName」（第 $visits 次进入）" + if (depth > 0) " · 子工作流「${workflow.name}」" else "",
+                depth = depth
+            )
+
+            if (parsed.isSubWorkflow) {
+                val ref = parsed.subWorkflow
+                    ?: return FlowOutcome.Failed("子工作流节点「$currentName」缺少引用")
+                val child = WorkflowReferences.resolve(ref, store.all())
+                    ?: return FlowOutcome.Failed(
+                        "子工作流「${ref.name.ifBlank { ref.workflowId }}」（ID: ${ref.workflowId}）不存在，" +
+                            "可能已被删除；请编辑引用或重新导入"
+                    )
+                if (callStack.any { it.id == child.id }) {
+                    val chain = (callStack + child).joinToString(" → ") { it.name }
+                    log(runId, node.orderIndex, "system", "✗ 检测到循环引用：$chain", depth = depth + 1)
+                    return FlowOutcome.Failed("检测到循环引用：$chain")
+                }
+                if (depth + 1 > limits.maxSubWorkflowDepth) {
+                    val chain = (callStack + child).joinToString(" → ") { it.name }
+                    log(
+                        runId, node.orderIndex, "system",
+                        "✗ 子工作流嵌套超过 ${limits.maxSubWorkflowDepth} 层：$chain", depth = depth + 1
+                    )
+                    return FlowOutcome.Failed(
+                        "子工作流嵌套超过 ${limits.maxSubWorkflowDepth} 层：$chain"
+                    )
+                }
+                val childNodes = store.nodes(child.id)
+                if (childNodes.isEmpty()) {
+                    return FlowOutcome.Failed("子工作流「${child.name}」没有节点")
+                }
+                val childParsed = childNodes.associate { it.name to WorkflowMarkdown.parse(it.markdown) }
+                val childResume = activeResume?.takeIf {
+                    it.size >= 3 && it[1] == child.id
+                }?.drop(2)
+                log(
+                    runId, node.orderIndex, "system",
+                    "▶ 子工作流「${child.name}」开始（${childNodes.size} 个节点，嵌套 ${depth + 1} 级）",
+                    depth = depth + 1
+                )
+                val outcome = executeFlow(
+                    runId = runId,
+                    workflow = child,
+                    nodes = childNodes,
+                    parsedByName = childParsed,
+                    startName = childResume?.firstOrNull()
+                        ?.takeIf { name -> childNodes.any { it.name == name } }
+                        ?: childNodes.first().name,
+                    input = input,
+                    inputImages = inputImages,
+                    initialHandoff = handoff,
+                    resumeAnswer = answer,
+                    resumeKind = resumeKind,
+                    callStack = callStack + child,
+                    depth = depth + 1,
+                    resumePath = childResume,
+                    visitsStart = 0,
+                    subResults = subResults
+                )
+                activeResume = null
+                when (outcome) {
+                    is FlowOutcome.Done -> {
+                        handoff = outcome.handoff
+                        subResults += "「${child.name}」${outcome.summary}"
+                        log(
+                            runId, node.orderIndex, "system",
+                            "■ 子工作流「${child.name}」完成：${outcome.summary}", depth = depth + 1
+                        )
+                        if (depth == 0) {
+                            val target = parsed.nextTargets.firstOrNull()
+                                ?: return FlowOutcome.Failed("子工作流节点「$currentName」未配置 #下个节点名称")
+                            if (target == WorkflowMarkdown.END) {
+                                return FlowOutcome.Done("工作流在节点「$currentName」后正常结束", handoff)
+                            }
+                            if (parsed.nextTargets.size > 1) {
+                                log(
+                                    runId, node.orderIndex, "system",
+                                    "⚠ 子工作流节点有多个下个节点，按第一个「$target」继续", depth = depth
+                                )
+                            }
+                            currentName = target
+                            answer = null
+                        } else {
+                            val index = nodes.indexOf(node)
+                            if (index >= nodes.lastIndex) {
+                                return FlowOutcome.Done(
+                                    "完成全部 ${nodes.size} 个节点", handoff
+                                )
+                            }
+                            currentName = nodes[index + 1].name
+                            answer = null
+                        }
+                    }
+                    is FlowOutcome.Paused -> return FlowOutcome.Paused(
+                        outcome.question, outcome.image,
+                        // 路径固定为「父节点::子流程Id::子节点…」，恢复时据此逐层进入
+                        listOf(currentName, child.id) + outcome.path,
+                        handoff
+                    )
+                    is FlowOutcome.Aborted -> return outcome
+                    is FlowOutcome.Failed -> return outcome
+                }
+                continue
+            }
+
+            activeResume = null
+            when (val signal = runNode(
+                runId, workflow, nodes, parsedByName, node, parsed,
+                input = input,
+                inputImages = inputImages,
+                handoff = handoff,
+                resumeAnswer = answer,
+                resumeKind = resumeKind,
+                logPrefix = indent(depth)
+            )) {
+                is NodeSignal.Next -> {
+                    handoff = signal.handoff
+                    answer = null
+                    if (signal.target == WorkflowMarkdown.END) {
+                        return FlowOutcome.Done(
+                            if (depth == 0) "工作流在节点「$currentName」后正常结束"
+                            else "在节点「$currentName」后完成（共 ${nodes.size} 个节点）",
+                            handoff
+                        )
+                    }
+                    if (depth == 0) {
+                        currentName = signal.target
+                    } else {
+                        // 子流程严格按顺序执行，显式跳转目标只用于结束判断
+                        val index = nodes.indexOf(node)
+                        if (index >= nodes.lastIndex) {
+                            return FlowOutcome.Done(
+                                "在节点「$currentName」后完成（共 ${nodes.size} 个节点）", handoff
+                            )
+                        }
+                        log(
+                            runId, node.orderIndex, "system",
+                            "（子工作流按顺序执行，忽略跳转目标「${signal.target}」）", depth = depth
+                        )
+                        currentName = nodes[index + 1].name
+                    }
+                }
+                is NodeSignal.Paused -> return FlowOutcome.Paused(
+                    signal.question, signal.image, listOf(currentName), handoff
+                )
+                is NodeSignal.Aborted -> return FlowOutcome.Aborted(
+                    if (depth == 0) signal.reason
+                    else "子工作流「${workflow.name}」在节点「$currentName」终止：${signal.reason}"
+                )
+                null -> return FlowOutcome.Failed(
+                    if (depth == 0) "节点「$currentName」超过 $NODE_MAX_ITERATIONS 步仍未跳转"
+                    else "子工作流「${workflow.name}」节点「$currentName」超过 $NODE_MAX_ITERATIONS 步仍未跳转"
+                )
+            }
         }
     }
 
@@ -448,11 +695,14 @@ class WorkflowRunner(
         inputImages: List<String>,
         handoff: String,
         resumeAnswer: String?,
-        resumeKind: ResumeKind
+        resumeKind: ResumeKind,
+        logPrefix: String = ""
     ): NodeSignal? {
         // 截图工具写入的是全局 ImageStore，这里必须复用同一实例，
         // 否则 ask_user 附图与图片注入查不到工作流执行期间的截图
-        val control = NodeControlTools(runId, node.orderIndex, logs, images, parsed.nextTargets)
+        val control = NodeControlTools(
+            runId, node.orderIndex, logs, images, parsed.nextTargets, logPrefix
+        )
         val controlTools = control.tools()
 
         val agentTools = WorkflowAgents.toolsFor(parsed.agent) ?: WorkflowAgents.known.getValue(WorkflowAgents.PHONE)
@@ -528,7 +778,7 @@ class WorkflowRunner(
                 val content = Sanitize.output(message?.content?.let { if (it is String) it else "" } ?: "")
                 if (content.isNotBlank()) {
                     messages.add(ChatMessage("assistant", content))
-                    log(runId, node.orderIndex, "agent", content)
+                    log(runId, node.orderIndex, "agent", logPrefix + content)
                 }
                 messages.add(ChatMessage("user", "请用工具继续操作；达成结束条件调 go_next 指明目标节点，无法推进调 abort，需要用户输入调 ask_user。"))
                 continue
@@ -565,7 +815,7 @@ class WorkflowRunner(
                     }
                     parseImageNumber(result)?.let { n ->
                         val suffix = latency?.let { "（延时 $it）" }.orEmpty()
-                        images.getImage(n)?.let { log(runId, node.orderIndex, "agent", "屏幕截图 #$n$suffix", it) }
+                        images.getImage(n)?.let { log(runId, node.orderIndex, "agent", logPrefix + "屏幕截图 #$n$suffix", it) }
                     }
                 }
                 if (control.signal != null) break
@@ -725,21 +975,28 @@ class WorkflowRunner(
             status = status,
             summary = summary,
             currentNodeIndex = run.currentNodeIndex,
-            currentNodeName = run.currentNodeName,
+            currentNodeName = WorkflowReferences.displayNodeName(run.currentNodeName),
             steps = steps,
             finishedAt = System.currentTimeMillis()
         )
         runCatching { completions.onWorkflowCompleted(report) }
     }
 
-    private suspend fun log(runId: String, nodeIndex: Int, role: String, content: String, image: String? = null) {
+    private suspend fun log(
+        runId: String,
+        nodeIndex: Int,
+        role: String,
+        content: String,
+        image: String? = null,
+        depth: Int = 0
+    ) {
         logs.log(
             WorkflowRunMessage(
                 id = UUID.randomUUID().toString(),
                 runId = runId,
                 nodeIndex = nodeIndex,
                 role = role,
-                content = content,
+                content = if (depth > 0) indent(depth) + content else content,
                 imageUri = image,
                 timestamp = System.currentTimeMillis()
             )
