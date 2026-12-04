@@ -315,8 +315,10 @@ fun LingentPage(
             val latestGrew = latestHeight > autoFollowLatestHeight
             // 刚发出的用户消息必须可见：末条是用户消息时无视上滑位置直接贴底
             val sentByUser = appended && messages.lastOrNull()?.role == "user"
-            // 用户正在拖拽/惯性滑动时不要抢滚动，否则上滑阅读会被自动贴底打断
-            val canFollow = autoFollowTotal == 0 || !listState.isScrollInProgress
+            // 用户正在拖拽/惯性滑动时不要抢滚动，否则上滑阅读会被自动贴底打断。
+            // 旧条件里的 autoFollowTotal == 0 会绕过这个判断，切会话后的第一帧若正好在拖拽，
+            // stickToBottom 会直接把末条顶到视口顶部，表现为滑动中突然跳变。
+            val canFollow = !listState.isScrollInProgress
             if (total > 0 && (appended || latestGrew) && canFollow &&
                 (autoFollowTotal == 0 || bottomGap <= 24 || sentByUser)
             ) {

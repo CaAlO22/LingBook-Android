@@ -51,10 +51,11 @@ private val Accent = Color(0xFF9333EA)
 
 /** Markdown 预览：块级 Compose 渲染 + 复杂 HTML 块 JavaFX WebView 兜底。 */
 @Composable
-fun MarkdownView(markdown: String, modifier: Modifier = Modifier) {
+fun MarkdownView(markdown: String, modifier: Modifier = Modifier, scrollable: Boolean = true) {
     val blocks = remember(markdown) { MarkdownParser.parse(markdown) }
+    val scrolling = if (scrollable) Modifier.verticalScroll(rememberScrollState()) else Modifier
     Column(
-        modifier = modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+        modifier = modifier.fillMaxWidth().then(scrolling),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         blocks.forEach { block -> MdBlockView(block) }

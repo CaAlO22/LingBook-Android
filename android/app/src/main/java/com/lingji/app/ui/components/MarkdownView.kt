@@ -27,6 +27,7 @@ import io.noties.markwon.image.ImagesPlugin
 import io.noties.markwon.image.data.DataUriSchemeHandler
 import io.noties.markwon.inlineparser.MarkwonInlineParser
 import io.noties.markwon.inlineparser.MarkwonInlineParserPlugin
+import java.util.WeakHashMap
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
@@ -65,10 +66,7 @@ fun MarkdownView(
             .usePlugin(JLatexMathPlugin.create(48f) { it.inlinesEnabled(true) })
             .usePlugin(StrikethroughPlugin.create())
             .usePlugin(MarkdownHtmlSupport.createPlugin())
-
-        if (maxImageHeightPx != null && maxImageHeightPx > 0) {
-            builder.usePlugin(MaxImageHeightPlugin(maxImageHeightPx, limitImageHeight))
-        }
+            .usePlugin(StableImageSizePlugin(maxImageHeightPx, limitImageHeight))
         builder.build()
     }
     AndroidView(
@@ -122,54 +120,73 @@ fun MarkdownView(
             }
         },
         update = { textView ->
-            markwon.setMarkdown(textView, safeMarkdown)
+            // AndroidView 的 update 每次重组都会执行；setMarkdown 会重建全部 AsyncDrawable，
+            // 加载完成前图片尺寸为空，气泡高度先塌陷再撑开，在 LazyColumn 里表现为滑动跳变。
+            if (appliedMarkdown.put(textView, safeMarkdown) != safeMarkdown) {
+                markwon.setMarkdown(textView, safeMarkdown)
+            }
             if (textColor != null) textView.setTextColor(textColor.toArgb())
             if (textSizeSp != null) textView.textSize = textSizeSp
             textView.gravity = if (alignEnd) Gravity.END else Gravity.START
             // 放在 setMarkdown 之后：选择模式会接管 movement method
-            textView.setTextIsSelectable(selectable)
+            if (textView.isTextSelectable != selectable) textView.setTextIsSelectable(selectable)
             onTextViewReady?.invoke(textView)
         },
         modifier = modifier
     )
 }
 
-private class MaxImageHeightResolver(
+/** 每个 TextView 最近一次 setMarkdown 用过的文本，避免重复重建 span。 */
+private val appliedMarkdown = WeakHashMap<TextView, String>()
+
+/**
+ * 图片最终尺寸缓存。Markwon 每次 setMarkdown 都会新建 AsyncDrawable，加载完成前
+ * 尺寸解析结果为空，行高会先塌陷再撑开；气泡高度变化会把 LazyColumn 里它下面的
+ * 所有内容整体顶走，表现为滑动时跳变。命中缓存时直接给出最终尺寸。
+ */
+private val knownImageSizes = object : LinkedHashMap<String, Rect>(64, 0.75f, true) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Rect>): Boolean = size > 512
+}
+
+private fun imageSizeKey(destination: String): String =
+    "${destination.length}:${destination.hashCode()}"
+
+private class StableImageSizeResolver(
     private val maxHeightPx: Int,
     private val shouldLimit: ((Int, Int) -> Boolean)?
 ) : ImageSizeResolverDef() {
     override fun resolveImageSize(drawable: AsyncDrawable): Rect {
-        if (!drawable.hasResult()) return Rect(0, 0, 1, 1)
+        val key = imageSizeKey(drawable.destination)
+        if (!drawable.hasResult()) {
+            val cached = knownImageSizes[key]
+            return cached ?: super.resolveImageSize(drawable)
+        }
         val base = super.resolveImageSize(drawable)
         val width = base.width()
         val height = base.height()
         val result = drawable.result
         val limit = shouldLimit?.invoke(result.intrinsicWidth, result.intrinsicHeight) ?: true
-        if (!limit || maxHeightPx <= 0 || width <= 0 || height <= 0 || height <= maxHeightPx) {
-            return base
+        val resolved = if (!limit || maxHeightPx <= 0 || width <= 0 || height <= 0 || height <= maxHeightPx) {
+            base
+        } else {
+            val ratio = maxHeightPx.toFloat() / height.toFloat()
+            Rect(0, 0, (width * ratio).roundToInt().coerceAtLeast(1), maxHeightPx)
         }
-
-        val ratio = maxHeightPx.toFloat() / height.toFloat()
-        return Rect(
-            0,
-            0,
-            (width * ratio).roundToInt().coerceAtLeast(1),
-            maxHeightPx
-        )
+        knownImageSizes[key] = resolved
+        return resolved
     }
 }
 
-private class MaxImageHeightPlugin(
-    maxHeightPx: Int,
+private class StableImageSizePlugin(
+    maxHeightPx: Int?,
     shouldLimit: ((Int, Int) -> Boolean)?
 ) : AbstractMarkwonPlugin() {
-    private val resolver = MaxImageHeightResolver(maxHeightPx, shouldLimit)
+    private val resolver = StableImageSizeResolver(maxHeightPx ?: 0, shouldLimit)
 
     override fun configureConfiguration(builder: MarkwonConfiguration.Builder) {
         builder.imageSizeResolver(resolver)
     }
 }
-
 /** Markwon 的 drawable.bounds 是局部坐标，这里使用 span 起点和 baseline 换算到 Layout 坐标。 */
 private fun asyncDrawableAt(textView: TextView, x: Float, y: Float): AsyncDrawableSpan? {
     val spanned = textView.text as? Spanned ?: return null
