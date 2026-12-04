@@ -132,6 +132,58 @@ class LingjiDesktopDb(val dbFile: File) {
             st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_pages_subject ON notebook_pages(subjectId, orderIndex)")
             st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_todo_subject ON todo_items(subjectId, sortOrder)")
             st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_subjects_folder ON subjects(folderId, orderIndex)")
+            // 模型配置与工作流一样保存整行 JSON，保留其它端新增的未知字段。
+            st.executeUpdate(
+                """
+                CREATE TABLE IF NOT EXISTS model_configs (
+                    id TEXT PRIMARY KEY,
+                    updatedAt INTEGER NOT NULL DEFAULT 0,
+                    data TEXT NOT NULL
+                )
+                """.trimIndent()
+            )
+            // v5/v6 同步新增的对话与工作流表：桌面端当前没有对应 UI，
+            // 但同步落库时保留整行 JSON，保证与 Android 往返不丢字段。
+            st.executeUpdate(
+                """
+                CREATE TABLE IF NOT EXISTS home_conversations (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    updatedAt INTEGER NOT NULL DEFAULT 0,
+                    data TEXT NOT NULL
+                )
+                """.trimIndent()
+            )
+            st.executeUpdate(
+                """
+                CREATE TABLE IF NOT EXISTS home_messages (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    conversation_id TEXT NOT NULL DEFAULT '',
+                    updatedAt INTEGER NOT NULL DEFAULT 0,
+                    data TEXT NOT NULL
+                )
+                """.trimIndent()
+            )
+            st.executeUpdate(
+                """
+                CREATE TABLE IF NOT EXISTS agent_workflows (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    updatedAt INTEGER NOT NULL DEFAULT 0,
+                    data TEXT NOT NULL
+                )
+                """.trimIndent()
+            )
+            st.executeUpdate(
+                """
+                CREATE TABLE IF NOT EXISTS workflow_nodes (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    workflowId TEXT NOT NULL DEFAULT '',
+                    updatedAt INTEGER NOT NULL DEFAULT 0,
+                    data TEXT NOT NULL
+                )
+                """.trimIndent()
+            )
+            st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_messages_conversation ON home_messages(conversation_id)")
+            st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_nodes_workflow ON workflow_nodes(workflowId)")
             st.executeUpdate("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)")
             st.executeUpdate("INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', '1')")
             // M4 云同步：本地删除待传播的墓碑（与 Android 端语义一致，按 tbl+id 唯一）

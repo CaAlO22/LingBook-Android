@@ -5,6 +5,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -97,44 +99,59 @@ fun GlassInputCapsule(
         focus = focus,
         sweep = sweep,
     ) {
-        Row(
-            Modifier.fillMaxSize().padding(start = 22.dp, end = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            SparkleGlyph(
-                active = focused || value.isNotEmpty(),
-                modifier = Modifier.size(20.dp),
-            )
-            Spacer(Modifier.width(6.dp))
-            NativeImeTextField(
-                value = value,
-                onValueChange = onValueChange,
-                ownerWindow = ownerWindow,
-                singleLine = true,
-                placeholder = placeholder,
-                height = 44.dp,
-                modifier = Modifier.weight(1f),
-                openSignal = openSignal,
-                chrome = false,
-                textStyle = TextStyle(color = Ink, fontSize = 15.sp, fontWeight = FontWeight.Medium),
-                placeholderColor = InkSoft.copy(alpha = 0.80f),
-                openOffsetYDp = -82f,
-                onOpenChanged = { open ->
-                    focused = open
-                    onOpenChanged(open)
-                },
-                onEvent = onEvent,
-                onSubmit = { text ->
-                    val trimmed = text.trim()
+        Box(Modifier.fillMaxSize()) {
+            Row(
+                Modifier.fillMaxSize().padding(start = 22.dp, end = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                SparkleGlyph(
+                    active = focused || value.isNotEmpty(),
+                    modifier = Modifier.size(20.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                NativeImeTextField(
+                    value = value,
+                    onValueChange = onValueChange,
+                    ownerWindow = ownerWindow,
+                    singleLine = true,
+                    placeholder = placeholder,
+                    height = 44.dp,
+                    modifier = Modifier.weight(1f),
+                    openSignal = openSignal,
+                    chrome = false,
+                    ghostWindow = true,
+                    mirrorCaret = true,
+                    textStyle = TextStyle(color = Ink, fontSize = 15.sp, fontWeight = FontWeight.Medium),
+                    placeholderColor = InkSoft.copy(alpha = 0.80f),
+                    openOffsetYDp = -82f,
+                    onOpenChanged = { open ->
+                        focused = open
+                        onOpenChanged(open)
+                    },
+                    onEvent = onEvent,
+                    onSubmit = { text ->
+                        val trimmed = text.trim()
+                        if (trimmed.isNotEmpty()) onSubmit(trimmed)
+                    },
+                )
+                Spacer(Modifier.width(4.dp))
+                SendButton(onClick = {
+                    val trimmed = value.trim()
                     if (trimmed.isNotEmpty()) onSubmit(trimmed)
-                },
+                })
+            }
+            // 轻量聚焦反馈：极细内高光描边，随 focus 渐入，不遮挡玻璃折射。
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .padding(1.dp)
+                    .border(
+                        1.dp,
+                        Color.White.copy(alpha = 0.10f + 0.30f * focus),
+                        RoundedCornerShape(percent = 50),
+                    )
             )
-            Spacer(Modifier.width(4.dp))
-            SendButton(onClick = {
-                val trimmed = value.trim()
-                if (trimmed.isNotEmpty()) onSubmit(trimmed)
-            })
         }
     }
 }

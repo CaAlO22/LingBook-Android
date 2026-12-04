@@ -27,6 +27,8 @@ import com.lingji.core.model.ModelConfig
 import com.lingji.core.model.ThinkingLevel
 import com.lingji.core.model.toAISettings
 import com.lingji.core.provider.ProviderRegistry
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 /**
  * Windows 设备档案：提示词骨架直接来自共享 SystemPromptBuilder，
@@ -48,7 +50,8 @@ class WindowsDeviceProfile : DeviceProfile {
 
     companion object {
         private const val WINDOWS_RULES = """【电脑操控】
-- 先 get_screen 读前台窗口的 UIA 控件树，再 tap(编号) / type_text 操作；UIA 读不到的界面（Compose 画布、游戏、部分自绘界面）改用 screenshot。
+- 先 get_screen 读前台窗口的 UIA 控件树，再 click(编号) / type_text 操作；UIA 读不到的界面（Compose 画布、游戏、部分自绘界面）改用 screenshot。
+- 默认直接 click 点击；怀疑坐标没点中，或点击后页面明显不是预期页面时，先用 pre_click 确认或微调坐标，再 click。
 - 点击、滑动、返回都可能触发界面切换或加载：需要确认跳转结果时，截图必须带 wait_ms=1000~2000 延时，等界面稳定后再看。
 - 若截图仍是旧画面，加大 wait_ms 重拍，直到确认画面确实变化或稳定；确认画面未变化之前不要补点同一位置。
 - 打开网页优先用 open_app 传 URL；浏览器页面文本进入 UIA 树可能需要一点加载时间，读不到就先截图确认。
@@ -157,6 +160,47 @@ class DesktopAgentRunner(
 
     fun tools(): ToolProvider =
         SimpleToolRegistry(WindowsTools.create(executor, imageStore, settings) + DesktopNoteTools.create(notes))
+
+    suspend fun runConversation(
+        question: String,
+        history: List<ChatMessage>,
+        inputImages: List<String>,
+        callbacks: AgentCallbacks,
+        prompts: PromptContext = DesktopPromptContext(WindowsDeviceProfile()),
+        extraTools: List<Tool> = emptyList(),
+        authorize: suspend (Tool, JsonObject) -> Boolean = { _, _ -> true },
+        includeWorkflows: Boolean = false,
+    ) {
+        val registered = WindowsTools.create(executor, imageStore, settings) +
+            DesktopNoteTools.create(notes) + extraTools
+        val guarded = registered.map { tool ->
+            object : Tool by tool {
+                override suspend fun execute(params: JsonObject): String {
+                    currentCoroutineContext().ensureActive()
+                    return if (authorize(tool, params)) {
+                        currentCoroutineContext().ensureActive()
+                        tool.execute(params)
+                    } else "Error: 用户未授权本次工具调用，请停止该操作。"
+                }
+            }
+        }
+        AgentLoop(DesktopAgentLlm(llmService, settings), prompts, imageStore).run(
+            question = question,
+            priorMessages = history,
+            inputImages = inputImages,
+            tools = SimpleToolRegistry(guarded),
+            config = AgentRunConfig(
+                scope = SystemPromptBuilder.Scope.GLOBAL,
+                maxIterations = 30,
+                maxTotalIterations = 80,
+                includeWorkflowPrompt = includeWorkflows,
+                emitInterimText = true,
+                imageInput = true,
+                injectWorkflowRequestContext = includeWorkflows,
+            ),
+            callbacks = callbacks,
+        )
+    }
 
     suspend fun run(
         question: String,

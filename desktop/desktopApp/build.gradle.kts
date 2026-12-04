@@ -12,6 +12,8 @@ kotlin { jvmToolchain(21) }
 
 dependencies {
     implementation(project(":core"))
+    // 进程内 v6 同步服务端（Ktor CIO），随桌面应用一起启动 / 关闭
+    implementation(project(":syncServer"))
     implementation(compose.desktop.currentOs)
     implementation("org.jetbrains.compose.material3:material3:1.13.0")
     implementation(libs.kotlinx.coroutines.swing)
@@ -25,6 +27,21 @@ dependencies {
     implementation(libs.commonmark.ext.gfm.tables)
     implementation(libs.commonmark.ext.gfm.strikethrough)
     implementation(libs.jsoup)
+
+    testImplementation(kotlin("test"))
+    testImplementation(libs.junit.jupiter)
+    testRuntimeOnly(libs.junit.platform.launcher)
+}
+
+tasks.processResources {
+    from("../../android/app/src/main/res/raw/changelog.json") {
+        rename { "android-changelog.json" }
+    }
+}
+
+tasks.test {
+    useJUnitPlatform()
+    testLogging { events("passed", "skipped", "failed") }
 }
 
 javafx {
@@ -40,7 +57,7 @@ compose.desktop {
             packageName = "Lingji"
             packageVersion = "0.1.0"
             // JavaFX 模块随包携带，供复杂 HTML 块 WebView 兜底
-            modules("java.sql", "jdk.unsupported")
+            modules("java.sql", "java.net.http", "jdk.unsupported")
         }
     }
 }

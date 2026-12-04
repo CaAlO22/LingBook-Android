@@ -4,8 +4,16 @@ import com.lingji.core.llm.LLMService
 import com.lingji.core.model.APIProvider
 import com.lingji.core.model.AISettings
 import com.lingji.core.model.ThinkingLevel
+import com.lingji.core.model.ModelConfig
+import com.lingji.core.model.toAISettings
+import com.lingji.core.llm.ApiKeyEnv
+import com.lingji.desktop.data.remote.ProviderBalanceService
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.net.URI
 import com.lingji.core.provider.ProviderRegistry
-import com.lingji.core.provider.thinkingLevelsFor
 import com.lingji.desktop.data.repository.SettingsRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -35,6 +43,11 @@ class AiController(
     data class UiState(
         val settings: AISettings = AISettings(),
         val settingsOpen: Boolean = false,
+        val models: List<ModelConfig> = emptyList(),
+        val modelDraft: ModelConfig? = null,
+        val editingExisting: Boolean = false,
+        val balanceLoadingId: String? = null,
+        val balanceTexts: Map<String, String> = emptyMap(),
         val savedAt: Long = 0,
         val testing: Boolean = false,
         val testResult: String? = null,
@@ -46,66 +59,148 @@ class AiController(
         val error: String? = null,
     )
 
-    private val _state = MutableStateFlow(UiState(settings = settingsRepo.load()))
+    private val _state = MutableStateFlow(runCatching {
+        UiState(settings = settingsRepo.load(), models = settingsRepo.modelConfigs())
+    }.getOrElse { UiState(testResult = "读取设置失败：${it.message}") })
     val state: StateFlow<UiState> = _state.asStateFlow()
 
     val settings: AISettings get() = _state.value.settings
 
     // ───────────────────────── 设置 ─────────────────────────
 
-    fun openSettings() = _state.update { it.copy(settingsOpen = true, testResult = null) }
+    fun openSettings() {
+        _state.update { it.copy(settingsOpen = true, testResult = null) }
+        refreshModels()
+    }
 
-    fun closeSettings() = _state.update { it.copy(settingsOpen = false) }
+    fun closeSettings() {
+        cancelSettingsRequest()
+        _state.update { it.copy(settingsOpen = false, modelDraft = null) }
+    }
 
     fun applySettings(settings: AISettings) = _state.update { it.copy(settings = settings) }
-
-    fun setProvider(provider: APIProvider) {
-        val config = ProviderRegistry.config(provider)
-        _state.update {
-            it.copy(
-                settings = it.settings.copy(
-                    provider = provider,
-                    baseUrl = config.defaultBaseUrl,
-                    modelName = config.defaultModelId,
-                    thinkingLevel = config.defaultThinkingLevel,
-                ),
-            )
-        }
-    }
-
-    fun setBaseUrl(value: String) = _state.update { it.copy(settings = it.settings.copy(baseUrl = value)) }
-
-    fun setApiKey(value: String) = _state.update { it.copy(settings = it.settings.copy(apiKey = value)) }
-
-    fun setModelName(value: String) = _state.update { it.copy(settings = it.settings.copy(modelName = value)) }
-
-    fun setThinkingLevel(level: ThinkingLevel) =
-        _state.update { it.copy(settings = it.settings.copy(thinkingLevel = level)) }
-
-    fun thinkingLevels(): List<ThinkingLevel> {
-        val current = _state.value.settings
-        return ProviderRegistry.config(current.provider).thinkingLevelsFor(current.modelName)
-    }
 
     fun saveSettings() {
         val settings = _state.value.settings
         runCatching { settingsRepo.save(settings) }
-            .onSuccess { _state.update { it.copy(savedAt = System.currentTimeMillis(), testResult = "设置已保存到本地 SQLite") } }
+            .onSuccess {
+                refreshModels()
+                _state.update { it.copy(savedAt = System.currentTimeMillis(), testResult = "设置已保存到本地 SQLite") }
+            }
             .onFailure { error -> _state.update { it.copy(testResult = "保存失败：${error.message}") } }
     }
 
-    /** 重新从 SQLite 读取设置（用于重启持久化校验）。 */
     fun reloadSettings(): AISettings = settingsRepo.load()
 
-    fun testConnection() {
-        if (_state.value.testing) return
-        _state.update { it.copy(testing = true, testResult = "正在请求 …") }
-        scope.launch {
-            val (ok, message) = llm.testConnection(_state.value.settings)
-            _state.update {
-                it.copy(testing = false, testResult = "${if (ok) "成功" else "失败"}：$message")
+    fun refreshModels() {
+        runCatching { settingsRepo.load() to settingsRepo.modelConfigs() }
+            .onSuccess { (settings, models) ->
+                val previous = _state.value
+                if (previous.models != models) cancelSettingsRequest()
+                val unchanged = models.filter { model -> previous.models.any { it == model } }.map { it.id }.toSet()
+                _state.update { it.copy(settings = settings, models = models,
+                    balanceTexts = it.balanceTexts.filterKeys { id -> id in unchanged }) }
+            }
+            .onFailure { error -> _state.update { it.copy(testResult = "读取设置失败：${error.message}") } }
+    }
+
+    fun editModel(config: ModelConfig? = null) {
+        cancelSettingsRequest()
+        val defaults = ProviderRegistry.config(APIProvider.OPENAI)
+        _state.update { it.copy(modelDraft = config ?: ModelConfig(baseUrl = defaults.defaultBaseUrl,
+            modelName = defaults.defaultModelId, thinkingLevel = defaults.defaultThinkingLevel),
+            editingExisting = config != null, testResult = null) }
+    }
+
+    fun updateModelDraft(config: ModelConfig) = _state.update { it.copy(modelDraft = config) }
+
+    fun cancelModelEdit() {
+        cancelSettingsRequest()
+        _state.update { it.copy(modelDraft = null, testResult = null) }
+    }
+
+    fun saveModelDraft() {
+        val draft = _state.value.modelDraft ?: return
+        cancelSettingsRequest()
+        runCatching {
+            require(draft.modelName.isNotBlank()) { "请填写模型名" }
+            val uri = URI(draft.baseUrl.trim())
+            require(uri.scheme in listOf("https", "http") && !uri.host.isNullOrBlank() &&
+                uri.userInfo == null && uri.query == null && uri.fragment == null) { "Base URL 需为不含凭据、查询参数的 HTTP(S) 地址" }
+            if (_state.value.editingExisting) {
+                require(settingsRepo.modelConfigs().any { it.id == draft.id }) { "模型已被删除，请取消编辑并重新添加" }
+            }
+            settingsRepo.saveModelConfig(draft.copy(alias = draft.alias.trim(), baseUrl = draft.baseUrl.trim().trimEnd('/'),
+                modelName = draft.modelName.trim(), apiKey = draft.apiKey.trim()))
+        }.onSuccess {
+            refreshModels()
+            _state.update { it.copy(modelDraft = null, savedAt = System.currentTimeMillis(), testResult = "模型配置已保存") }
+        }.onFailure { error -> _state.update { it.copy(testResult = "保存失败：${error.message}") } }
+    }
+
+    fun deleteModel(id: String) = settingsAction("模型已删除，相关主／辅助选择已清除") { settingsRepo.deleteModelConfig(id) }
+    fun selectPrimary(id: String) = settingsAction("主模型已更新") { settingsRepo.selectPrimary(id) }
+    fun selectAssistant(id: String) = settingsAction("辅助模型已更新") { settingsRepo.selectAssistant(id) }
+
+    private fun settingsAction(message: String, block: () -> Unit) {
+        cancelSettingsRequest()
+        runCatching(block).onSuccess {
+            refreshModels()
+            _state.update { it.copy(testResult = message) }
+        }.onFailure { error -> _state.update { it.copy(testResult = "操作失败：${error.message}") } }
+    }
+
+    private var settingsRequest: Job? = null
+    private var settingsGeneration = 0L
+    private val balances = ProviderBalanceService()
+
+    fun cancelSettingsRequest() {
+        settingsGeneration++
+        settingsRequest?.cancel()
+        settingsRequest = null
+        _state.update { it.copy(testing = false, balanceLoadingId = null) }
+    }
+
+    fun testConnection(assistant: Boolean = false, draft: Boolean = false) {
+        val snapshot = _state.value
+        val config = when {
+            draft -> snapshot.modelDraft?.toAISettings() ?: return
+            assistant -> snapshot.settings.assistantModel?.toAISettings() ?: run {
+                _state.update { it.copy(testResult = "未配置辅助模型") }; return
+            }
+            else -> snapshot.settings
+        }
+        cancelSettingsRequest()
+        val generation = settingsGeneration
+        _state.update { it.copy(testing = true, testResult = "正在测试${if (assistant) "辅助" else ""}模型连接…") }
+        settingsRequest = scope.launch {
+            try {
+                val (ok, message) = withContext(Dispatchers.IO) { llm.testConnection(config) }
+                if (generation == settingsGeneration) _state.update {
+                    it.copy(testing = false, testResult = "${if (ok) "成功" else "失败"}：${redact(message, config.apiKey)}")
+                }
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (error: Exception) {
+                if (generation == settingsGeneration) _state.update { it.copy(testing = false,
+                    testResult = "测试失败：${redact(error.message.orEmpty(), config.apiKey)}") }
             }
         }
+    }
+
+    fun queryBalance(config: ModelConfig) {
+        cancelSettingsRequest()
+        val generation = settingsGeneration
+        _state.update { it.copy(balanceLoadingId = config.id) }
+        settingsRequest = scope.launch {
+            val result = balances.query(config.provider, config.baseUrl, config.apiKey)
+            if (generation == settingsGeneration) _state.update { it.copy(balanceLoadingId = null,
+                balanceTexts = it.balanceTexts + (config.id to result.getOrElse { e -> "查询失败：${e.message}" })) }
+        }
+    }
+
+    private fun redact(text: String, rawKey: String): String {
+        val keys = listOf(rawKey, runCatching { ApiKeyEnv.resolve(rawKey) }.getOrDefault("")).filter { it.isNotEmpty() }
+        return keys.fold(text) { message, key -> message.replace(key, "***") }.take(4000)
     }
 
     // ───────────────────────── 对话 / 整理 ─────────────────────────

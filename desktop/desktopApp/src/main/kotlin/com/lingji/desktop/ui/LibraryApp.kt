@@ -33,6 +33,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -73,6 +75,9 @@ fun LibraryApp(
     store: LibraryStore,
     ai: AiController,
     sync: SyncController,
+    lingent: LingentController,
+    workflows: WorkflowController,
+    extras: com.lingji.desktop.data.agent.DesktopAgentExtras,
     ownerWindow: Window,
     automationUiDir: File?,
     automationCheckDir: File?,
@@ -86,14 +91,39 @@ fun LibraryApp(
     automationApiKeyEnvPhase: Int = 1,
     automationMimoVerifyDir: File? = null,
     automationMimoCheckDir: File? = null,
+    automationLingentDir: File? = null,
+    automationLingentCheck: Boolean = false,
+    automationWorkflowDir: File? = null,
+    automationWorkflowCheck: Boolean = false,
+    automationSettingsDir: File? = null,
+    automationSettingsCheck: Boolean = false,
     onExit: () -> Unit,
 ) {
     val state by store.state.collectAsState()
     val aiState by ai.state.collectAsState()
     val syncState by sync.state.collectAsState()
+    val lingentState by lingent.state.collectAsState()
+    val workflowState by workflows.state.collectAsState()
+    val scope = rememberCoroutineScope()
+    var extrasTab by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) {
         when {
+            automationSettingsDir != null -> {
+                try { runSettingsVerification(ai, sync, ownerWindow, automationSettingsDir, automationSettingsCheck) }
+                finally { onExit() }
+            }
+            automationWorkflowDir != null -> {
+                try {
+                    runWorkflowVerification(workflows, ai, ownerWindow, automationWorkflowDir, automationWorkflowCheck)
+                } finally { onExit() }
+            }
+            automationLingentDir != null -> {
+                try {
+                    runLingentVerification(lingent, ai, ownerWindow, automationLingentDir, automationLingentCheck)
+                } finally { onExit() }
+            }
+
             automationUiDir != null -> {
                 runM2UiAutomation(store, ownerWindow, automationUiDir)
                 onExit()
@@ -154,10 +184,27 @@ fun LibraryApp(
     Box(Modifier.fillMaxSize().background(Paper)) {
         val editor = state.editor
         when {
-            aiState.settingsOpen -> SettingsScreen(ai, aiState, ownerWindow) { ai.closeSettings() }
             syncState.open -> SyncScreen(sync, syncState, ownerWindow) { sync.closeSettings() }
-            editor == null -> LibraryScreen(store, ai, sync, state, ownerWindow)
+            extrasTab != null -> AgentExtrasScreen(extras, ownerWindow, extrasTab!!) { extrasTab = null }
+            aiState.settingsOpen -> SettingsScreen(ai, aiState, syncState, ownerWindow,
+                onSync = sync::openSettings, onMemory = { extrasTab = "memory" },
+                onMcp = { extrasTab = "mcp" }, onClose = ai::closeSettings)
+            lingentState.open -> LingentScreen(lingent, ownerWindow,
+                onMemory = { extrasTab = "memory" }, onMcp = { extrasTab = "mcp" },
+                onSettings = ai::openSettings, onBack = { lingent.close(); scope.launch { store.reload() } })
+            workflowState.open -> WorkflowScreen(workflows, ownerWindow, onBack = workflows::close, onSettings = ai::openSettings)
+            editor == null -> LibraryScreen(store, ai, sync, state, ownerWindow, lingent::open, workflows::open)
             else -> EditorScreen(store, ai, aiState, state, editor, ownerWindow)
+        }
+        lingentState.permission?.let { permission ->
+            AlertDialog(onDismissRequest = { lingent.approve(false) }, title = { Text("Lingent 请求工具授权") },
+                text = { Column {
+                    Text("${permission.name}\n${permission.arguments}")
+                    Spacer(Modifier.height(12.dp))
+                    Text("屏幕内容和工具结果可能发送给当前模型；请确认没有隐私信息，且理解本次操作的影响。")
+                } },
+                confirmButton = { TextButton(onClick = { lingent.approve(true) }) { Text("允许这一次") } },
+                dismissButton = { TextButton(onClick = { lingent.approve(false) }) { Text("拒绝") } })
         }
         state.toast?.let { message ->
             Box(
@@ -181,6 +228,8 @@ private fun LibraryScreen(
     sync: SyncController,
     state: LibraryStore.UiState,
     ownerWindow: Window,
+    onLingent: () -> Unit,
+    onWorkflows: () -> Unit,
 ) {
     var showFolderDialog by remember { mutableStateOf(false) }
     var folderName by remember { mutableStateOf("") }
@@ -234,7 +283,7 @@ private fun LibraryScreen(
                             chooseDirectory(ownerWindow)?.let(store::exportMarkdown)
                         }
                         ToolButton("同步") { sync.openSettings() }
-                        ToolButton("模型设置") { ai.openSettings() }
+                        ToolButton("设置") { ai.openSettings() }
                     }
                 }
 
@@ -244,6 +293,8 @@ private fun LibraryScreen(
                     Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    ToolButton("Lingent", primary = true, onClick = onLingent)
+                    ToolButton("工作流", onClick = onWorkflows)
                     Chip("全部", selected = state.folderId == null) { store.selectFolder(null) }
                     state.snapshot.folders.forEach { folder ->
                         Chip(folder.name, selected = state.folderId == folder.id) { store.selectFolder(folder.id) }

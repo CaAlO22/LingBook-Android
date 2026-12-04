@@ -1,6 +1,7 @@
 package com.lingji.desktop
 
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
@@ -16,6 +17,8 @@ import com.lingji.desktop.data.sync.DesktopSyncConfigStore
 import com.lingji.desktop.data.sync.DesktopSyncLocalStore
 import com.lingji.core.sync.SyncApi
 import com.lingji.core.sync.SyncRepository
+import com.lingji.core.sync.WorkflowAssetFiles
+import com.lingji.syncserver.EmbeddedSyncServer
 import com.lingji.desktop.ui.AiController
 import com.lingji.desktop.ui.LibraryApp
 import com.lingji.desktop.ui.LibraryStore
@@ -24,6 +27,7 @@ import com.lingji.desktop.ui.runAgentTaskAutomation
 import com.lingji.desktop.ui.runAgentToolsSmoke
 import com.lingji.desktop.ui.SyncController
 import java.io.File
+import kotlinx.coroutines.launch
 
 /**
  * 入口：
@@ -54,6 +58,12 @@ fun main(args: Array<String>) {
         return
     }
 
+    val settingsVerifyDir = arg("--settings-verify")?.let(::File)
+    val settingsCheckDir = arg("--settings-check")?.let(::File)
+    val workflowVerifyDir = arg("--workflow-verify")?.let(::File)
+    val workflowCheckDir = arg("--workflow-check")?.let(::File)
+    val lingentVerifyDir = arg("--lingent-verify")?.let(::File)
+    val lingentCheckDir = arg("--lingent-check")?.let(::File)
     val uiDir = arg("--ui")?.let(::File)
     val checkDir = arg("--check")?.let(::File)
     val aiDir = arg("--ai")?.let(::File)
@@ -81,6 +91,8 @@ fun main(args: Array<String>) {
         configStore = syncConfigStore,
         api = SyncApi(),
         store = DesktopSyncLocalStore(db),
+        // 工作流图片与 Android 端目录约定一致：<root>/<workflowId>/assets/<name>
+        assetFiles = WorkflowAssetFiles(File(dataDir, "workflow_assets")),
     )
 
     if (agentTaskDir != null) {
@@ -95,16 +107,84 @@ fun main(args: Array<String>) {
         return
     }
 
+    // 进程内 v6 同步服务：只绑回环地址，数据落在桌面应用数据目录。
+    // 端口被占用 / 启动失败时只提示并回退为连接外部服务，绝不影响客户端启动。
+    // `--sync-port` 仅用于 8765 被系统占用时的调试 / 取证场景，默认仍是 8765。
+    val syncPort = arg("--sync-port")?.toIntOrNull() ?: 8765
+    val embeddedSync = EmbeddedSyncServer(dataDir = dataDir, port = syncPort)
+    val embeddedResult = embeddedSync.start()
+    if (embeddedResult is EmbeddedSyncServer.StartResult.Started &&
+        !syncConfigStore.hasConfiguredServer()
+    ) {
+        // 首次启动默认连接内嵌服务；用户改过地址后不再覆盖
+        syncConfigStore.saveConfig(
+            syncConfigStore.loadConfig().copy(host = embeddedSync.host, port = embeddedSync.port)
+        )
+    }
+    val embeddedStatus = when (embeddedResult) {
+        is EmbeddedSyncServer.StartResult.Started ->
+            "内嵌同步服务已启动：${embeddedResult.baseUrl}（协议 v${embeddedResult.schemaVersion}，" +
+                "数据 ${dataDir.absolutePath}）"
+
+        is EmbeddedSyncServer.StartResult.Failed ->
+            "内嵌同步服务启动失败（${embeddedResult.message}），已回退为连接外部服务"
+    }
+
     application {
         val scope = rememberCoroutineScope()
         val store = remember { LibraryStore(repo, scope, dbFile.absolutePath) }
         val ai = remember { AiController(settingsRepo, scope = scope) }
-        val sync = remember { SyncController(syncConfigStore, syncRepository, store, scope) }
-        Window(
-            onCloseRequest = {
+        val extras = remember {
+            com.lingji.desktop.data.agent.DesktopAgentExtras(
+                com.lingji.desktop.data.repository.AgentExtrasRepository(db)
+            )
+        }
+        val workflows = remember {
+            val root = File(dataDir, "workflow_assets")
+            com.lingji.desktop.ui.WorkflowController(
+                com.lingji.desktop.data.repository.WorkflowRepository(db),
+                com.lingji.desktop.data.repository.DesktopWorkflowRunStore(db),
+                com.lingji.desktop.data.workflow.DesktopWorkflowAssets(root),
+                com.lingji.desktop.data.workflow.WorkflowPackageFiles(root),
+                settings = { ai.settings }, scope = scope,
+            )
+        }
+        val lingent = remember {
+            com.lingji.desktop.ui.LingentController(
+                com.lingji.desktop.data.repository.ConversationRepository(db),
+                com.lingji.desktop.data.repository.LibraryNoteStore(repo),
+                settings = { ai.settings }, scope = scope, profile = extras::profile,
+                extraTools = { images ->
+                    extras.refreshEnabled()
+                    extras.memoryTools() + extras.tools(images)
+                },
+                workflowSupport = com.lingji.desktop.ui.LingentWorkflowSupport(
+                    workflows.repository, workflows.runs, workflows.assets,
+                    start = { workflowId, input, images, conversationId ->
+                        workflows.startFromAgent(workflowId, input, images, conversationId)
+                    },
+                ),
+            )
+        }
+        val sync = remember { SyncController(syncConfigStore, syncRepository, store, scope, embeddedStatus, ai::refreshModels) }
+        // agent 发起的工作流结束后，把回执写回 Lingent 会话（共享层已按 origin 过滤与去重）。
+        LaunchedEffect(workflows, lingent) {
+            workflows.onAgentRunFinished = { report -> lingent.appendWorkflowReport(report) }
+        }
+        val exitStarted = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
+        val closeApp: () -> Unit = {
+            if (exitStarted.compareAndSet(false, true)) scope.launch {
+                ai.cancelSettingsRequest()
+                lingent.stop()
+                workflows.shutdown()
+                extras.close()
+                runCatching { embeddedSync.stop() }
                 runCatching { db.close() }
                 exitApplication()
-            },
+            }
+        }
+        Window(
+            onCloseRequest = closeApp,
             title = "灵记 Desktop",
             state = rememberWindowState(
                 position = WindowPosition(0.dp, 0.dp),
@@ -117,7 +197,16 @@ fun main(args: Array<String>) {
                     store = store,
                     ai = ai,
                     sync = sync,
+                    lingent = lingent,
+                    workflows = workflows,
+                    extras = extras,
                     ownerWindow = window,
+                    automationLingentDir = lingentVerifyDir ?: lingentCheckDir,
+                    automationLingentCheck = lingentCheckDir != null,
+                    automationWorkflowDir = workflowVerifyDir ?: workflowCheckDir,
+                    automationWorkflowCheck = workflowCheckDir != null,
+                    automationSettingsDir = settingsVerifyDir ?: settingsCheckDir,
+                    automationSettingsCheck = settingsCheckDir != null,
                     automationUiDir = uiDir,
                     automationCheckDir = checkDir,
                     automationAiDir = aiDir,
@@ -130,7 +219,7 @@ fun main(args: Array<String>) {
                     automationApiKeyEnvPhase = apiKeyEnvPhase,
                     automationMimoVerifyDir = mimoVerifyDir,
                     automationMimoCheckDir = mimoCheckDir,
-                    onExit = { exitApplication() },
+                    onExit = closeApp,
                 )
             }
         }

@@ -1,0 +1,461 @@
+package com.lingji.desktop.data.repository
+
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
+import com.lingji.core.sync.SyncRow
+import com.lingji.core.sync.SyncTombstone
+import com.lingji.desktop.data.db.LingjiDesktopDb
+import com.lingji.desktop.data.sync.DesktopSyncConfigStore
+import com.lingji.desktop.data.sync.DesktopSyncLocalStore
+import kotlinx.coroutines.runBlocking
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.io.File
+import java.sql.SQLException
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class ConversationRepositoryTest {
+    @TempDir
+    lateinit var directory: File
+    private lateinit var db: LingjiDesktopDb
+    private lateinit var repo: ConversationRepository
+    private val file: File get() = File(directory, "conversations.db")
+
+    @BeforeEach
+    fun setUp() {
+        db = LingjiDesktopDb(file)
+        repo = ConversationRepository(db)
+    }
+
+    @AfterEach
+    fun tearDown() {
+        db.close()
+    }
+
+    @Test
+    fun `conversation and messages persist across database restart`() {
+        val first = repo.create("第一段对话")
+        val second = repo.create("第二段对话")
+        assertTrue(second.updatedAt > first.updatedAt)
+        assertEquals(listOf(second.id, first.id), repo.conversations().map { it.id })
+        val user = repo.append(first.id, "user", "问题", null)
+        val toolCalls = """[{"id":"call-1","type":"function","function":{"name":"list_subjects","arguments":"{}"}}]"""
+        val assistant = repo.append(first.id, "assistant", "回答", user.id, toolCalls)
+        repo.rename(first.id, "改名")
+        val expected = repo.conversation(first.id)!!
+        assertEquals(assistant.id, expected.activeLeafId)
+        assertEquals(first.createdAt, expected.createdAt)
+        assertEquals(first.id, repo.conversations().first().id)
+        assertTrue(expected.updatedAt > assistant.timestamp)
+        restart()
+        assertEquals(expected, repo.conversation(first.id))
+        assertEquals(listOf(user, assistant), repo.messages(first.id))
+        assertEquals(listOf(user, assistant), ConversationRepository.path(repo.messages(first.id), expected.activeLeafId))
+        val json = raw("home_messages", assistant.id)!!.second
+        assertEquals(toolCalls, JsonParser.parseString(json).asJsonObject["tool_calls_json"].asString)
+        assertNull(repo.conversation("missing"))
+        assertEquals(emptyList(), repo.messages("missing"))
+    }
+
+    @Test
+    fun `edit branches users and retry branches entire tool note assistant turns`() {
+        val conv = repo.create("分支")
+        val user = repo.append(conv.id, "user", "原问题", null)
+        val original = repo.appendTurn(conv.id, user.id, listOf("tool" to "查询", "note" to "笔记", "assistant" to "原答案"))
+        val followUp = repo.append(conv.id, "user", "追问", original.last().id)
+        val followAnswer = repo.append(conv.id, "assistant", "追问回答", followUp.id)
+        val retry = repo.appendTurn(conv.id, user.id, listOf("note" to "新笔记", "assistant" to "新答案"))
+        assertEquals(user.id, retry.first().parentId)
+        assertEquals(original[0].id, ConversationRepository.turnStart(repo.messages(conv.id), original.last().id)?.id)
+        assertEquals(listOf(original.first(), retry.first()), ConversationRepository.siblings(repo.messages(conv.id), retry.last().id))
+        assertEquals(listOf(user) + retry, ConversationRepository.path(repo.messages(conv.id), retry.last().id))
+        repo.switchVersion(conv.id, retry.last().id, -1)
+        assertEquals(followAnswer.id, repo.conversation(conv.id)!!.activeLeafId)
+        repo.switchVersion(conv.id, original[1].id, 1)
+        assertEquals(retry.last().id, repo.conversation(conv.id)!!.activeLeafId)
+
+        val edited = repo.append(conv.id, "user", "修改问题", user.parentId)
+        val editedAnswer = repo.append(conv.id, "assistant", "修改回答", edited.id)
+        assertEquals(listOf(user, edited), ConversationRepository.siblings(repo.messages(conv.id), edited.id))
+        repo.switchVersion(conv.id, edited.id, -1)
+        assertEquals(retry.last().id, repo.conversation(conv.id)!!.activeLeafId)
+        repo.switchVersion(conv.id, user.id, 1)
+        assertEquals(editedAnswer.id, repo.conversation(conv.id)!!.activeLeafId)
+        assertEquals(10, repo.messages(conv.id).size)
+        restart()
+        assertEquals(editedAnswer.id, repo.conversation(conv.id)!!.activeLeafId)
+        assertEquals(10, repo.messages(conv.id).size)
+    }
+
+    @Test
+    fun `version boundaries zero and stale messages are no ops`() {
+        val conv = repo.create("边界")
+        val user = repo.append(conv.id, "user", "问题", null)
+        val before = raw("home_conversations", conv.id)
+        repo.switchVersion(conv.id, user.id, -1)
+        repo.switchVersion(conv.id, user.id, 1)
+        repo.switchVersion(conv.id, user.id, Int.MAX_VALUE)
+        repo.switchVersion(conv.id, user.id, Int.MIN_VALUE)
+        repo.switchVersion(conv.id, user.id, 0)
+        repo.switchVersion(conv.id, "missing", 1)
+        repo.switchVersion("missing", user.id, 1)
+        assertEquals(before, raw("home_conversations", conv.id))
+        assertEquals(emptyList(), repo.appendTurn(conv.id, user.id, emptyList()))
+        assertEquals(before, raw("home_conversations", conv.id))
+    }
+
+    @Test
+    fun `subtree deletion tombstones every descendant and falls back to surviving branch`() {
+        val conv = repo.create("删除分支")
+        val user = repo.append(conv.id, "user", "问题", null)
+        val old = repo.appendTurn(conv.id, user.id, listOf("tool" to "旧工具", "assistant" to "旧答案"))
+        val branch = repo.appendTurn(conv.id, user.id, listOf("tool" to "新工具", "note" to "新笔记", "assistant" to "新答案"))
+        val child = repo.append(conv.id, "user", "后续", branch.last().id)
+        val childA = repo.append(conv.id, "assistant", "分支 A", child.id)
+        val childB = repo.append(conv.id, "assistant", "分支 B", child.id)
+        sql("INSERT INTO notebook_pages(id, subjectId, title, content, createdAt, updatedAt) VALUES('note', 'subject', '笔记', '不得回滚工具副作用', 1, 1)")
+        val beforeTime = repo.conversation(conv.id)!!.updatedAt
+        repo.deleteSubtree(conv.id, branch.first().id)
+        val deleted = (branch + listOf(child, childA, childB)).map { it.id }.toSet()
+        assertEquals(deleted, tombstones().filter { it.table == "home_messages" }.map { it.id }.toSet())
+        assertTrue(tombstones().all { it.deletedAt > beforeTime })
+        assertEquals(listOf(user) + old, repo.messages(conv.id))
+        assertEquals(old.last().id, repo.conversation(conv.id)!!.activeLeafId)
+        assertEquals(1L, scalar("SELECT COUNT(*) FROM notebook_pages WHERE id = 'note' AND content = '不得回滚工具副作用'"))
+        restart()
+        assertEquals(old.last().id, repo.conversation(conv.id)!!.activeLeafId)
+        assertEquals(deleted.size, tombstones().size)
+        repo.deleteSubtree(conv.id, old.first().id)
+        assertEquals(user.id, repo.conversation(conv.id)!!.activeLeafId)
+        repo.deleteSubtree(conv.id, user.id)
+        assertNull(repo.conversation(conv.id)!!.activeLeafId)
+        assertTrue(repo.messages(conv.id).isEmpty())
+    }
+
+    @Test
+    fun `deleting inactive branch preserves leaf and deleting conversation tombstones all versions`() {
+        val conv = repo.create("全部版本")
+        val other = repo.create("其它会话")
+        val root = repo.append(conv.id, "user", "旧问题", null)
+        val old = repo.append(conv.id, "assistant", "旧答案", root.id)
+        val edited = repo.append(conv.id, "user", "新问题", null)
+        val active = repo.append(conv.id, "assistant", "新答案", edited.id)
+        val foreign = repo.append(other.id, "user", "不删除", null)
+        repo.deleteSubtree(conv.id, root.id)
+        assertEquals(active.id, repo.conversation(conv.id)!!.activeLeafId)
+        repo.deleteConversation(conv.id)
+        assertNull(repo.conversation(conv.id))
+        assertTrue(repo.messages(conv.id).isEmpty())
+        assertEquals(listOf(foreign), repo.messages(other.id))
+        assertEquals(setOf(root.id, old.id, edited.id, active.id), tombstones().filter { it.table == "home_messages" }.map { it.id }.toSet())
+        assertEquals(listOf(conv.id), tombstones().filter { it.table == "home_conversations" }.map { it.id })
+        val before = tombstones()
+        repo.deleteConversation(conv.id)
+        repo.deleteSubtree(conv.id, root.id)
+        assertEquals(before, tombstones())
+        restart()
+        assertNull(repo.conversation(conv.id))
+        assertEquals(before, tombstones())
+    }
+
+    @Test
+    fun `Android snake case JSON is read and message ordering has stable id tie break`() {
+        seedConversation("android", 90, """, "active_leaf_id":"b"""")
+        seedMessage("b", "android", "assistant", "a", 100, """, "tool_calls_json":"[]", "proactive_type":"NOTICE", "read_at":47""")
+        seedMessage("a", "android", "user", null, 100)
+        seedMessage("legacy", "android", "system", null, 50)
+        val conv = repo.conversation("android")!!
+        assertEquals(DesktopConversation("android", "安卓对话", 12, 90, "b"), conv)
+        val all = repo.messages("android")
+        assertEquals(listOf("legacy", "a", "b"), all.map { it.id })
+        assertEquals("[]", all.last().toolCallsJson)
+        assertNull(all.first().toolCallsJson)
+        assertEquals(listOf("a", "b"), ConversationRepository.path(all, conv.activeLeafId).map { it.id })
+        assertEquals("b", ConversationRepository.latestLeaf(all, "a"))
+        assertEquals("b", ConversationRepository.latestLeaf(all, null))
+        assertEquals("b", ConversationRepository.path(all, null).last().id)
+        assertEquals("b", ConversationRepository.path(all, "stale").last().id)
+        assertNull(ConversationRepository.latestLeaf(all, "stale"))
+    }
+
+    @Test
+    fun `mutations preserve unknown conversation and message JSON fields`() {
+        seedConversation("android", 100, """, "active_leaf_id":"user", "future":{"nested":[1,null,{"key":"值"}]}, "flag":true""")
+        seedMessage("user", "android", "user", null, 101, """, "future_message":{"keep":true}, "read_at":42""")
+        val original = raw("home_messages", "user")
+        val unknown = json("home_conversations", "android")["future"].deepCopy()
+        fun checkPreserved() {
+            val row = raw("home_conversations", "android")!!
+            val value = JsonParser.parseString(row.second).asJsonObject
+            assertEquals(unknown, value["future"])
+            assertTrue(value["flag"].asBoolean)
+            assertEquals(12L, value["created_at"].asLong)
+            assertEquals(row.first, value["updated_at"].asLong)
+            assertEquals(original, raw("home_messages", "user"))
+        }
+        repo.rename("android", "桌面改名")
+        checkPreserved()
+        repo.setLeaf("android", null)
+        assertTrue(json("home_conversations", "android")["active_leaf_id"].isJsonNull)
+        checkPreserved()
+        val first = repo.append("android", "assistant", "原答案", "user")
+        checkPreserved()
+        val turn = repo.appendTurn("android", "user", listOf("tool" to "查询", "assistant" to "重试"))
+        checkPreserved()
+        repo.switchVersion("android", turn.last().id, -1)
+        assertEquals(first.id, repo.conversation("android")!!.activeLeafId)
+        checkPreserved()
+        repo.deleteSubtree("android", turn.first().id)
+        checkPreserved()
+        restart()
+        checkPreserved()
+    }
+
+    @Test
+    fun `missing or sync deleted conversations never receive writes or resurrect`() {
+        val conv = repo.create("将被同步删除")
+        repo.append(conv.id, "user", "问题", null)
+        runBlocking {
+            DesktopSyncLocalStore(db).applyTombstone("home_conversations", SyncTombstone("home_conversations", conv.id, Long.MAX_VALUE), false)
+        }
+        for (id in listOf(conv.id, "never-existed")) {
+            assertFailsWith<IllegalArgumentException> { repo.append(id, "assistant", "迟到回复", null) }
+            assertFailsWith<IllegalArgumentException> { repo.appendTurn(id, null, listOf("tool" to "迟到工具", "assistant" to "迟到回复")) }
+            assertFailsWith<IllegalArgumentException> { repo.appendTurn(id, null, emptyList()) }
+            assertFailsWith<IllegalArgumentException> { repo.rename(id, "不得复活") }
+            assertFailsWith<IllegalArgumentException> { repo.setLeaf(id, null) }
+            repo.switchVersion(id, "missing", 1)
+            repo.deleteSubtree(id, "missing")
+            repo.deleteConversation(id)
+            assertNull(repo.conversation(id))
+            assertTrue(repo.messages(id).isEmpty())
+        }
+        assertTrue(repo.conversations().isEmpty())
+        assertTrue(tombstones().isEmpty())
+    }
+
+    @Test
+    fun `cross conversation and invalid ancestry writes fail without partial changes`() {
+        val conv = repo.create("本会话")
+        val other = repo.create("其它")
+        val foreign = repo.append(other.id, "user", "其它根", null)
+        val before = raw("home_conversations", conv.id)
+        for (parent in listOf(foreign.id, "missing")) {
+            assertFailsWith<IllegalArgumentException> { repo.append(conv.id, "user", "非法", parent) }
+            assertFailsWith<IllegalArgumentException> { repo.appendTurn(conv.id, parent, listOf("tool" to "非法")) }
+            assertFailsWith<IllegalArgumentException> { repo.setLeaf(conv.id, parent) }
+        }
+        repo.deleteSubtree(conv.id, foreign.id)
+        repo.switchVersion(conv.id, foreign.id, 1)
+        assertEquals(before, raw("home_conversations", conv.id))
+        assertTrue(repo.messages(conv.id).isEmpty())
+        assertEquals(listOf(foreign), repo.messages(other.id))
+        seedMessage("dangling", conv.id, "assistant", foreign.id, 10)
+        assertFailsWith<IllegalArgumentException> { repo.append(conv.id, "user", "非法祖先", "dangling") }
+        assertFailsWith<IllegalArgumentException> { repo.setLeaf(conv.id, "dangling") }
+        seedMessage("cycle-a", conv.id, "tool", "cycle-b", 11)
+        seedMessage("cycle-b", conv.id, "assistant", "cycle-a", 12)
+        assertFailsWith<IllegalArgumentException> { repo.appendTurn(conv.id, "cycle-a", listOf("assistant" to "非法环")) }
+        assertFailsWith<IllegalArgumentException> { repo.setLeaf(conv.id, "cycle-b") }
+        assertEquals(before, raw("home_conversations", conv.id))
+        assertTrue(tombstones().isEmpty())
+    }
+
+    @Test
+    fun `pure tree helpers terminate on cycles and do not cross conversation boundaries`() {
+        fun message(id: String, parent: String?, role: String = "assistant", conv: String = "c", time: Long = 1) =
+            DesktopMessage(id, conv, role, id, time, parent)
+        val user = message("user", null, "user")
+        val tool = message("tool", user.id, "tool", time = 2)
+        val answer = message("answer", tool.id, time = 3)
+        val foreignChild = message("foreign", answer.id, conv = "other", time = 100)
+        val foreignSibling = message("foreign-sibling", user.id, conv = "other", time = 101)
+        val all = listOf(foreignChild, answer, user, foreignSibling, tool)
+        assertEquals(listOf(user, tool, answer), ConversationRepository.path(all, answer.id))
+        assertEquals(answer.id, ConversationRepository.latestLeaf(all, user.id))
+        assertEquals(tool, ConversationRepository.turnStart(all, answer.id))
+        assertEquals(listOf(tool), ConversationRepository.siblings(all, answer.id))
+        assertEquals(listOf(foreignChild), ConversationRepository.path(all, foreignChild.id))
+        assertTrue(ConversationRepository.path(all, null).isEmpty())
+        assertTrue(ConversationRepository.path(all, "missing").isEmpty())
+        assertNull(ConversationRepository.latestLeaf(all, null))
+        val cycle = listOf(message("a", "b"), message("b", "a"))
+        assertEquals(2, ConversationRepository.path(cycle, "a").size)
+        assertEquals("b", ConversationRepository.latestLeaf(cycle, "a"))
+        assertNull(ConversationRepository.turnStart(cycle, "a"))
+        assertTrue(ConversationRepository.siblings(cycle, "a").isEmpty())
+        assertTrue(ConversationRepository.path(emptyList(), null).isEmpty())
+        assertNull(ConversationRepository.turnStart(all, "missing"))
+        assertTrue(ConversationRepository.siblings(all, "missing").isEmpty())
+    }
+
+    @Test
+    fun `deletion handles null stale and cyclic active paths safely`() {
+        val conv = repo.create("回退")
+        val first = repo.append(conv.id, "user", "保留", null)
+        val second = repo.append(conv.id, "user", "删除", null)
+        repo.setLeaf(conv.id, null)
+        repo.deleteSubtree(conv.id, second.id)
+        assertEquals(first.id, repo.conversation(conv.id)!!.activeLeafId)
+        seedConversation(conv.id, repo.conversation(conv.id)!!.updatedAt, """, "active_leaf_id":"missing"""")
+        val extra = repo.append(conv.id, "assistant", "将删除", first.id)
+        seedConversation(conv.id, repo.conversation(conv.id)!!.updatedAt, """, "active_leaf_id":"missing"""")
+        repo.deleteSubtree(conv.id, extra.id)
+        assertEquals(first.id, repo.conversation(conv.id)!!.activeLeafId)
+        seedMessage("cycle-a", conv.id, "tool", "cycle-b", 100)
+        seedMessage("cycle-b", conv.id, "assistant", "cycle-a", 101)
+        seedConversation(conv.id, repo.conversation(conv.id)!!.updatedAt, """, "active_leaf_id":"cycle-b"""")
+        repo.deleteSubtree(conv.id, "cycle-a")
+        assertEquals(listOf(first), repo.messages(conv.id))
+        assertEquals(first.id, repo.conversation(conv.id)!!.activeLeafId)
+        assertTrue(tombstones().map { it.id }.containsAll(listOf("cycle-a", "cycle-b")))
+    }
+
+    @Test
+    fun `appendTurn advances leaf once and failed message insert rolls back entire turn`() {
+        val conv = repo.create("事务")
+        val user = repo.append(conv.id, "user", "问题", null)
+        sql("CREATE TEMP TABLE leaf_updates(n INTEGER)")
+        sql("INSERT INTO leaf_updates VALUES(0)")
+        sql("CREATE TEMP TRIGGER count_leaf AFTER UPDATE ON home_conversations BEGIN UPDATE leaf_updates SET n = n + 1; END")
+        val turn = repo.appendTurn(conv.id, user.id, listOf("tool" to "调用", "note" to "记录", "assistant" to "回答"))
+        assertEquals(1L, scalar("SELECT n FROM leaf_updates"))
+        assertEquals(listOf(user.id, turn[0].id, turn[1].id), turn.map { it.parentId })
+        assertTrue(turn.zipWithNext().all { (a, b) -> b.timestamp > a.timestamp })
+        assertEquals(turn.last().id, repo.conversation(conv.id)!!.activeLeafId)
+        val before = raw("home_conversations", conv.id)
+        sql("CREATE TEMP TRIGGER fail_insert BEFORE INSERT ON home_messages WHEN instr(NEW.data, 'ROLLBACK_ME') > 0 BEGIN SELECT RAISE(ABORT, 'test failure'); END")
+        assertFailsWith<SQLException> {
+            repo.appendTurn(conv.id, user.id, listOf("tool" to "先写入", "assistant" to "ROLLBACK_ME"))
+        }
+        assertEquals(listOf(user) + turn, repo.messages(conv.id))
+        assertEquals(before, raw("home_conversations", conv.id))
+        assertEquals(1L, scalar("SELECT n FROM leaf_updates"))
+        assertFailsWith<SQLException> { repo.append(conv.id, "assistant", "ROLLBACK_ME", user.id) }
+        assertEquals(before, raw("home_conversations", conv.id))
+    }
+
+    @Test
+    fun `failed leaf update or delete rolls back messages and tombstones`() {
+        val conv = repo.create("事务回滚")
+        val user = repo.append(conv.id, "user", "问题", null)
+        val answer = repo.append(conv.id, "assistant", "回答", user.id)
+        val before = raw("home_conversations", conv.id)
+        sql("CREATE TEMP TRIGGER fail_update BEFORE UPDATE ON home_conversations BEGIN SELECT RAISE(ABORT, 'test failure'); END")
+        assertFailsWith<SQLException> { repo.append(conv.id, "assistant", "不得残留", user.id) }
+        assertFailsWith<SQLException> { repo.appendTurn(conv.id, user.id, listOf("tool" to "不得残留", "assistant" to "不得残留")) }
+        assertFailsWith<SQLException> { repo.deleteSubtree(conv.id, answer.id) }
+        assertEquals(listOf(user, answer), repo.messages(conv.id))
+        assertEquals(before, raw("home_conversations", conv.id))
+        assertTrue(tombstones().isEmpty())
+        sql("CREATE TEMP TRIGGER fail_delete BEFORE DELETE ON home_conversations BEGIN SELECT RAISE(ABORT, 'test failure'); END")
+        assertFailsWith<SQLException> { repo.deleteConversation(conv.id) }
+        assertEquals(listOf(user, answer), repo.messages(conv.id))
+        assertEquals(before, raw("home_conversations", conv.id))
+        assertTrue(tombstones().isEmpty())
+    }
+
+    @Test
+    fun `timestamps exceed sync watermark future rows and tombstones even after restart`() {
+        val future = System.currentTimeMillis() + 60_000
+        DesktopSyncConfigStore(db).watermarkChat = future
+        val conv = repo.create("时钟")
+        assertTrue(conv.updatedAt > future)
+        var previous = conv.updatedAt
+        repeat(30) {
+            repo.rename(conv.id, "同毫秒写入 $it")
+            val current = repo.conversation(conv.id)!!.updatedAt
+            assertTrue(current > previous)
+            previous = current
+        }
+        restart()
+        val user = repo.append(conv.id, "user", "重启继续递增", null)
+        assertTrue(user.timestamp > previous)
+        val rows = runBlocking { DesktopSyncLocalStore(db).rowsUpdatedSince("home_messages", previous) }
+        assertEquals(listOf(user.id), rows.map { it.id })
+        assertEquals(user.timestamp, rows.single().updatedAt)
+        assertEquals(user.timestamp, json("home_messages", user.id)["updatedAt"].asLong)
+        previous = repo.conversation(conv.id)!!.updatedAt
+        repo.deleteConversation(conv.id)
+        assertTrue(tombstones().all { it.deletedAt > previous })
+        val deletedAt = tombstones().maxOf { it.deletedAt }
+        restart()
+        val afterDelete = repo.create("墓碑后写入")
+        assertTrue(afterDelete.updatedAt > deletedAt)
+        DesktopSyncConfigStore(db).watermarkChat = future + 1_000
+        repo.setLeaf(afterDelete.id, null)
+        assertTrue(repo.conversation(afterDelete.id)!!.updatedAt > future + 1_000)
+    }
+
+    @Test
+    fun `chat rows branches images and tombstones round trip through existing sync store`() = runBlocking {
+        val conversation = repo.create("同步对话")
+        val user = repo.append(conversation.id, "user", "![图](data:image/png;base64,dGVzdA==)", null)
+        val first = repo.appendTurn(conversation.id, user.id, listOf("tool" to "工具轨迹", "assistant" to "旧回答"))
+        val retry = repo.appendTurn(conversation.id, user.id, listOf("assistant" to "新回答"))
+        val local = DesktopSyncLocalStore(db)
+        val peerDb = LingjiDesktopDb(File(directory, "simulated-peer.db"))
+        try {
+            val peer = DesktopSyncLocalStore(peerDb)
+            val peerRepo = ConversationRepository(peerDb)
+            for (table in listOf("home_conversations", "home_messages")) {
+                local.allRows(table).forEach { assertTrue(peer.applyRow(table, it, true)) }
+            }
+            assertEquals(repo.conversation(conversation.id), peerRepo.conversation(conversation.id))
+            assertEquals(repo.messages(conversation.id), peerRepo.messages(conversation.id))
+            val watermark = repo.conversation(conversation.id)!!.updatedAt
+            repo.deleteSubtree(conversation.id, retry.first().id)
+            local.rowsUpdatedSince("home_conversations", watermark).forEach { peer.applyRow(it.table, it, true) }
+            local.tombstonesSince(watermark).forEach { peer.applyTombstone(it.table, it, true) }
+            assertEquals(first.last().id, peerRepo.conversation(conversation.id)!!.activeLeafId)
+            assertEquals(repo.messages(conversation.id), peerRepo.messages(conversation.id))
+            repo.deleteConversation(conversation.id)
+            local.tombstonesSince(watermark).forEach { peer.applyTombstone(it.table, it, true) }
+            assertNull(peerRepo.conversation(conversation.id))
+            assertTrue(peerRepo.messages(conversation.id).isEmpty())
+        } finally { peerDb.close() }
+    }
+
+    private fun restart() {
+        db.close()
+        db = LingjiDesktopDb(file)
+        repo = ConversationRepository(db)
+    }
+
+    private fun seedConversation(id: String, updated: Long, extra: String = "") {
+        val payload = """{"id":"$id","title":"安卓对话","created_at":12,"updated_at":$updated$extra}"""
+        runBlocking { DesktopSyncLocalStore(db).applyRow("home_conversations", SyncRow("home_conversations", id, updated, payload), false) }
+    }
+
+    private fun seedMessage(id: String, conv: String, role: String, parent: String?, time: Long, extra: String = "") {
+        val parentJson = if (parent == null) "null" else "\"$parent\""
+        val payload = """{"id":"$id","conversation_id":"$conv","role":"$role","content":"安卓内容","timestamp":$time,"updatedAt":$time,"parent_id":$parentJson$extra}"""
+        runBlocking { DesktopSyncLocalStore(db).applyRow("home_messages", SyncRow("home_messages", id, time, payload), false) }
+    }
+
+    private fun tombstones(): List<SyncTombstone> = runBlocking {
+        DesktopSyncLocalStore(db).tombstonesSince(-1).sortedWith(compareBy<SyncTombstone> { it.table }.thenBy { it.id })
+    }
+
+    private fun raw(table: String, id: String): Pair<Long, String>? = db.read { c ->
+        c.prepareStatement("SELECT updatedAt, data FROM $table WHERE id = ?").use { ps ->
+            ps.setString(1, id)
+            ps.executeQuery().use { rs -> if (rs.next()) rs.getLong(1) to rs.getString(2) else null }
+        }
+    }
+
+    private fun json(table: String, id: String): JsonObject =
+        JsonParser.parseString(assertNotNull(raw(table, id)).second).asJsonObject
+
+    private fun sql(statement: String) = db.write { c -> c.createStatement().use { it.execute(statement) }; Unit }
+
+    private fun scalar(statement: String): Long = db.read { c ->
+        c.createStatement().use { st -> st.executeQuery(statement).use { rs -> rs.next(); rs.getLong(1) } }
+    }
+}

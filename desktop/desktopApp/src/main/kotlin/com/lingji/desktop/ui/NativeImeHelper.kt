@@ -59,6 +59,7 @@ fun runNativeImeHelper() {
     var frame: JFrame? = null
     var input: JTextComponent? = null
     var singleLine = true
+    var ghostMode = false
     var suppress = false
     var gainedAt = 0L
 
@@ -70,7 +71,7 @@ fun runNativeImeHelper() {
         if (f.isVisible) f.isVisible = false
     }
 
-    fun build(single: Boolean): Pair<JFrame, JTextComponent> {
+    fun build(single: Boolean, ghost: Boolean): Pair<JFrame, JTextComponent> {
         val f = JFrame("Lingji Native IME")
         f.isUndecorated = true
         f.defaultCloseOperation = JFrame.HIDE_ON_CLOSE
@@ -78,8 +79,18 @@ fun runNativeImeHelper() {
         f.isAlwaysOnTop = true
 
         val panel = JPanel(BorderLayout())
-        panel.background = Color.WHITE
-        panel.border = BorderFactory.createLineBorder(Color(214, 211, 206))
+        if (ghost) {
+            // 玻璃胶囊模式：窗口只负责接收键盘/IME 与定位候选窗，不画任何像素。
+            runCatching {
+                f.background = Color(0, 0, 0, 0)
+                f.rootPane.isOpaque = false
+            }.onFailure { f.opacity = 0f }
+            panel.isOpaque = false
+            panel.border = BorderFactory.createEmptyBorder()
+        } else {
+            panel.background = Color.WHITE
+            panel.border = BorderFactory.createLineBorder(Color(214, 211, 206))
+        }
         val field: JTextComponent = if (single) JTextField() else JTextArea()
         field.font = Font("Microsoft YaHei UI", Font.PLAIN, 15)
         if (field is JTextField) {
@@ -90,6 +101,15 @@ fun runNativeImeHelper() {
                 wrapStyleWord = true
                 border = BorderFactory.createEmptyBorder(8, 10, 8, 10)
             }
+        }
+        if (ghost) {
+            field.isOpaque = false
+            field.background = Color(0, 0, 0, 0)
+            field.foreground = Color(0, 0, 0, 0)
+            field.caretColor = Color(0, 0, 0, 0)
+            field.selectionColor = Color(0, 0, 0, 0)
+            field.selectedTextColor = Color(0, 0, 0, 0)
+            if (field is JTextField) field.border = BorderFactory.createEmptyBorder()
         }
         panel.add(field, BorderLayout.CENTER)
         f.contentPane = panel
@@ -145,12 +165,24 @@ fun runNativeImeHelper() {
         val rect = Rectangle(cmd[1].toInt(), cmd[2].toInt(), cmd[3].toInt(), cmd[4].toInt())
         val single = cmd[5] == "1"
         val text = String(decoder.decode(cmd.getOrNull(6) ?: ""), StandardCharsets.UTF_8)
-        val pair = if (frame != null && singleLine == single) frame!! to input!! else build(single).also {
-            frame = it.first
-            input = it.second
-            singleLine = single
+        val ghost = cmd.getOrNull(7) == "1"
+        val pair = if (frame != null && singleLine == single && ghostMode == ghost) {
+            frame!! to input!!
+        } else {
+            frame?.dispose()
+            build(single, ghost).also {
+                frame = it.first
+                input = it.second
+                singleLine = single
+                ghostMode = ghost
+            }
         }
         val (f, field) = pair
+        if (!single) {
+            field.inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, 0),
+                if (cmd.getOrNull(8) == "0") "insert-break" else "helper-submit")
+            field.inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, KeyEvent.SHIFT_DOWN_MASK), "insert-break")
+        }
         suppress = true
         field.text = text
         field.caretPosition = text.length
@@ -174,6 +206,9 @@ fun runNativeImeHelper() {
             "OPEN" -> SwingUtilities.invokeAndWait { open(cmd) }
             "MOVE" -> SwingUtilities.invokeAndWait {
                 frame?.setBounds(cmd[1].toInt(), cmd[2].toInt(), cmd[3].toInt(), cmd[4].toInt())
+            }
+            "FOCUS" -> SwingUtilities.invokeAndWait {
+                if (frame?.isVisible == true) input?.requestFocusInWindow()
             }
             "CLOSE" -> SwingUtilities.invokeAndWait { hide() }
             "EXIT" -> {

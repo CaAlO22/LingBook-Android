@@ -4,16 +4,21 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -26,9 +31,12 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color as ComposeColor
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.toSize
 import kotlinx.coroutines.Dispatchers
@@ -84,6 +92,16 @@ fun NativeImeTextField(
     autoFocusOnOpen: Boolean = true,
     /** 是否绘制输入框自身的边框/底色；玻璃胶囊里传 false，只保留镜像文字。 */
     chrome: Boolean = true,
+    /**
+     * 是否让独立进程的 helper 窗口完全透明（不画白底/边框/文字/光标）。
+     * 玻璃胶囊用它只保留 Compose 镜像与系统候选窗；普通设置输入框保持 false。
+     */
+    ghostWindow: Boolean = false,
+    /**
+     * 是否在 Compose 镜像层自绘闪烁光标（玻璃胶囊开启）。
+     * ghost helper 不画光标，位置按 helper 回传的 caret 索引测宽。
+     */
+    mirrorCaret: Boolean = false,
     /** 覆盖镜像文字样式（玻璃胶囊用）。 */
     textStyle: TextStyle? = null,
     /** 覆盖占位文字颜色。 */
@@ -98,11 +116,15 @@ fun NativeImeTextField(
     onOpenRect: (Rectangle) -> Unit = {},
     onCaretChanged: (Int) -> Unit = {},
     onSubmit: (String) -> Unit = {},
+    submitOnEnter: Boolean = true,
 ) {
     val density = LocalDensity.current.density
     val host = remember { NativeImeHostProcess.shared() }
     var fieldBounds by remember { mutableStateOf<Rect?>(null) }
     var isOpen by remember { mutableStateOf(false) }
+    var caretIndex by remember { mutableIntStateOf(value.length) }
+    var caretOn by remember { mutableStateOf(false) }
+    val textMeasurer = rememberTextMeasurer()
 
     val latestValue by rememberUpdatedState(value)
     val latestOnChange by rememberUpdatedState(onValueChange)
@@ -122,7 +144,14 @@ fun NativeImeTextField(
         }
         host.onLog = { msg -> SwingUtilities.invokeLater { latestEvent(msg) } }
         host.onText = { text -> SwingUtilities.invokeLater { latestOnChange(text) } }
-        host.onCaret = { pos -> SwingUtilities.invokeLater { latestCaret(pos) } }
+        host.onCaret = { pos ->
+            SwingUtilities.invokeLater {
+                // 不能按 latestValue 夹取：粘贴/清空时 TEXT 与 CARET 可能先于重组到达，
+                // 旧文本长度会把合法位置压到 0。绘制时再按当前 value 夹取。
+                caretIndex = pos.coerceAtLeast(0)
+                latestCaret(pos)
+            }
+        }
         host.onSubmit = { text -> SwingUtilities.invokeLater { latestSubmit(text) } }
         host.onClosed = {
             SwingUtilities.invokeLater {
@@ -132,7 +161,7 @@ fun NativeImeTextField(
             }
         }
         val opened = runCatching {
-            host.open(rect, latestValue, singleLine)
+            host.open(rect, latestValue, singleLine, ghostWindow, submitOnEnter)
             host.activate() // 前台进程把 helper 窗口提到前台，避免按键落回 Compose
         }
         if (opened.isFailure) {
@@ -140,6 +169,7 @@ fun NativeImeTextField(
             return
         }
         isOpen = true
+        caretIndex = latestValue.length
         latestOpenChanged(true)
         latestOpenRect(rect)
         latestEvent("原生输入窗已打开：$rect（density=$density，独立进程）")
@@ -173,7 +203,17 @@ fun NativeImeTextField(
         }
     }
 
-    Box(
+    // 镜像光标闪烁；输入/退格/移动光标/打开时重置为可见
+    LaunchedEffect(isOpen, caretIndex, value) {
+        caretOn = isOpen
+        if (!isOpen) return@LaunchedEffect
+        while (true) {
+            delay(530)
+            caretOn = !caretOn
+        }
+    }
+
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth()
             .height(height)
@@ -193,19 +233,55 @@ fun NativeImeTextField(
             )
             .focusable()
             .onFocusChanged { if (it.isFocused) openNative() }
-            .clickable { openNative() }
+            // 不要默认 ripple/悬停高亮：它会在镜像文字下方铺一块方角灰底。
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) { openNative() }
             .padding(horizontal = 12.dp),
         contentAlignment = Alignment.CenterStart,
     ) {
+        val mirrorStyle = textStyle ?: MaterialTheme.typography.bodyLarge
         Text(
             text = if (value.isEmpty()) placeholder else value,
-            style = textStyle ?: MaterialTheme.typography.bodyLarge,
+            style = mirrorStyle,
             color = if (value.isEmpty()) placeholderColor ?: MaterialTheme.colorScheme.onSurfaceVariant
             else textStyle?.color ?: MaterialTheme.colorScheme.onSurface,
             maxLines = mirrorMaxLines,
             overflow = TextOverflow.Ellipsis,
         )
+        if (mirrorCaret && isOpen && caretOn) {
+            val safeCaret = codePointBoundary(value, caretIndex.coerceIn(0, value.length))
+            val prefixWidth = textMeasurer.measure(
+                text = AnnotatedString(value.substring(0, safeCaret)),
+                style = mirrorStyle,
+                maxLines = 1,
+                softWrap = false,
+            ).size.width.toFloat()
+            val caretWidthPx = 1.5f * density
+            val caretX = prefixWidth.coerceIn(0f, (constraints.maxWidth - caretWidthPx).coerceAtLeast(0f))
+            val caretColor = textStyle?.color?.takeIf { it != ComposeColor.Unspecified }
+                ?: MaterialTheme.colorScheme.onSurface
+            Box(
+                Modifier
+                    .offset { IntOffset(caretX.roundToInt(), 0) }
+                    .width(1.5.dp)
+                    .height(20.dp)
+                    .background(caretColor, RoundedCornerShape(1.dp))
+            )
+        }
     }
+}
+
+/** 不把镜像光标切进 surrogate pair 中间（emoji）；普通中英文索引原样返回。 */
+private fun codePointBoundary(text: String, index: Int): Int {
+    var i = index.coerceIn(0, text.length)
+    if (i > 0 && i < text.length &&
+        Character.isLowSurrogate(text[i]) && Character.isHighSurrogate(text[i - 1])
+    ) {
+        i--
+    }
+    return i
 }
 
 /**

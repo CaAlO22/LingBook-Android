@@ -109,13 +109,14 @@ class NativeImeHostProcess private constructor() {
         }
     }
 
-    fun open(rect: Rectangle, text: String, singleLine: Boolean = true) {
+    fun open(rect: Rectangle, text: String, singleLine: Boolean = true, ghost: Boolean = false, submitOnEnter: Boolean = true) {
         ensureStarted()
         lastText = text
         isVisible = true
         send(
             "OPEN ${rect.x} ${rect.y} ${rect.width} ${rect.height} ${if (singleLine) 1 else 0} " +
-                encoder.encodeToString(text.toByteArray(StandardCharsets.UTF_8))
+                encoder.encodeToString(text.toByteArray(StandardCharsets.UTF_8)) +
+                " ${if (ghost) 1 else 0} ${if (submitOnEnter) 1 else 0}"
         )
     }
 
@@ -140,6 +141,7 @@ class NativeImeHostProcess private constructor() {
                     "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
                     "-File", script.absolutePath, "-TargetPid", pid.toString(),
                 ).redirectErrorStream(true).start().waitFor()
+                if (isVisible) send("FOCUS")
             }
         }, "native-ime-activate").apply { isDaemon = true }.start()
     }
