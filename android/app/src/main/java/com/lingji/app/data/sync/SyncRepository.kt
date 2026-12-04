@@ -1,5 +1,6 @@
 package com.lingji.app.data.sync
 
+import android.content.Context
 import android.util.Log
 import com.google.gson.Gson
 import com.google.gson.JsonArray
@@ -15,6 +16,8 @@ import com.lingji.app.data.db.dao.SubjectDao
 import com.lingji.app.data.db.dao.SubjectSummaryDao
 import com.lingji.app.data.db.dao.SyncTombstoneDao
 import com.lingji.app.data.db.dao.TodoItemDao
+import com.lingji.app.data.db.dao.WorkflowDao
+import com.lingji.app.data.db.entities.AgentWorkflowEntity
 import com.lingji.app.data.db.entities.FolderEntity
 import com.lingji.app.data.db.entities.FragmentEntity
 import com.lingji.app.data.db.entities.HomeConversationEntity
@@ -23,12 +26,20 @@ import com.lingji.app.data.db.entities.ModelConfigEntity
 import com.lingji.app.data.db.entities.NotebookPageEntity
 import com.lingji.app.data.db.entities.SubjectEntity
 import com.lingji.app.data.db.entities.SubjectSummaryEntity
+import com.lingji.app.data.db.entities.SyncTombstoneEntity
 import com.lingji.app.data.db.entities.TodoItemEntity
+import com.lingji.app.data.db.entities.WorkflowNodeEntity
 import com.lingji.app.data.remote.UpdateChecker
+import com.lingji.app.data.remote.sync.AssetIntegrityException
 import com.lingji.app.data.remote.sync.SyncApi
 import com.lingji.app.data.remote.sync.SyncApiException
+import com.lingji.app.data.workflow.WorkflowAssetFiles
+import com.lingji.app.data.workflow.WorkflowAssetSync
+import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.io.File
+import java.util.Base64
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -83,11 +94,35 @@ class SyncRepository @Inject constructor(
     private val todoItemDao: TodoItemDao,
     private val modelConfigDao: ModelConfigDao,
     private val settingsDao: SettingsDao,
+    private val workflowDao: WorkflowDao,
+    @ApplicationContext private val context: Context,
     private val updateChecker: UpdateChecker,
     private val reminderScheduler: com.lingji.app.data.reminder.TodoReminderScheduler
 ) {
     private val gson = Gson()
     private val syncMutex = Mutex()
+
+    /** 工作流图片资产的文件访问（与 WorkflowAssets 共用同一目录约定）。 */
+    private val workflowAssetFiles = WorkflowAssetSync(
+        File(context.filesDir, WorkflowAssetFiles.ROOT_FOLDER)
+    )
+
+    /** 本轮需要上行的资产：文件 + 已计算的 sha256（元数据与分片共用同一个哈希）。 */
+    private data class AssetPush(
+        val asset: WorkflowAssetSync.AssetFile,
+        val sha256: String
+    )
+
+    /** 远端登记但本地缺失 / 过旧的资产，等 JSON 同步结束后再分片下载。 */
+    private data class AssetDownload(
+        val workflowId: String,
+        val name: String,
+        val sha256: String,
+        val updatedAt: Long,
+        val size: Long
+    ) {
+        val key: String get() = "$workflowId/$name"
+    }
 
     suspend fun syncNow(): SyncResult = syncMutex.withLock { syncLocked() }
 
@@ -116,6 +151,8 @@ class SyncRepository @Inject constructor(
             )
             // 云端已清空：把水位线压到 -1，下一轮会把所有本机记录（含 updatedAt=0 的旧数据）重新推上去
             if (config.syncNotes) configStore.watermarkNotes = -1
+            if (config.syncWorkflows) configStore.watermarkWorkflows = -1
+            if (config.syncChat) configStore.watermarkChat = -1
             if (config.syncModels) configStore.watermarkModels = -1
             if (config.syncTokens) configStore.watermarkTokens = -1
             configStore.lastRev = resetRev
@@ -165,16 +202,27 @@ class SyncRepository @Inject constructor(
             // ── 3. 应用快照：合并模式只让「更新」的远端记录覆盖本地 ──
             var pulled = 0
             var deleted = 0
+            // 资产二进制在快照 JSON 全部落库、墓碑应用完后再下载；失败则不推进游标
+            val assetDownloads = mutableListOf<AssetDownload>()
             if (config.syncNotes) {
                 pulled += applyFolders(changes, onlyIfNewer = mergeLocal)
                 pulled += applySubjects(changes, onlyIfNewer = mergeLocal)
-                pulled += applyConversations(changes, onlyIfNewer = mergeLocal)
-                pulled += applyMessages(changes, onlyIfNewer = mergeLocal)
                 pulled += applyDiaries(changes, onlyIfNewer = mergeLocal)
                 pulled += applyFragments(changes, onlyIfNewer = mergeLocal)
                 pulled += applyPages(changes, onlyIfNewer = mergeLocal)
                 pulled += applySummaries(changes, onlyIfNewer = mergeLocal)
                 pulled += applyTodoItems(changes, onlyIfNewer = mergeLocal)
+            }
+            if (config.syncChat) {
+                pulled += applyConversations(changes, onlyIfNewer = mergeLocal)
+                pulled += applyMessages(changes, onlyIfNewer = mergeLocal)
+            }
+            if (config.syncWorkflows) {
+                pulled += applyWorkflows(changes, onlyIfNewer = mergeLocal)
+                pulled += applyWorkflowNodes(changes, onlyIfNewer = mergeLocal)
+                pulled += applyWorkflowAssets(
+                    changes, onlyIfNewer = mergeLocal, downloads = assetDownloads
+                )
             }
             if (config.syncModels) {
                 pulled += applyModelConfigs(changes, onlyIfNewer = mergeLocal)
@@ -188,8 +236,7 @@ class SyncRepository @Inject constructor(
                 val tbl = ts.get("tbl")?.takeIf { it.isJsonPrimitive }?.asString ?: continue
                 val id = ts.get("id")?.takeIf { it.isJsonPrimitive }?.asString ?: continue
                 val deletedAt = ts.get("deletedAt")?.takeIf { it.isJsonPrimitive }?.asLong ?: continue
-                val categoryOn = if (tbl == TBL_MODEL_CONFIGS) config.syncModels else config.syncNotes
-                if (!categoryOn) continue
+                if (!isCategoryOn(tbl, config)) continue
                 if (applyTombstone(tbl, id, deletedAt, onlyIfNewer = mergeLocal)) deleted++
             }
 
@@ -211,13 +258,22 @@ class SyncRepository @Inject constructor(
                     if (config.syncNotes) {
                         pulled += applyFolders(pushedChanges, onlyIfNewer = true)
                         pulled += applySubjects(pushedChanges, onlyIfNewer = true)
-                        pulled += applyConversations(pushedChanges, onlyIfNewer = true)
-                        pulled += applyMessages(pushedChanges, onlyIfNewer = true)
                         pulled += applyDiaries(pushedChanges, onlyIfNewer = true)
                         pulled += applyFragments(pushedChanges, onlyIfNewer = true)
                         pulled += applyPages(pushedChanges, onlyIfNewer = true)
                         pulled += applySummaries(pushedChanges, onlyIfNewer = true)
                         pulled += applyTodoItems(pushedChanges, onlyIfNewer = true)
+                    }
+                    if (config.syncChat) {
+                        pulled += applyConversations(pushedChanges, onlyIfNewer = true)
+                        pulled += applyMessages(pushedChanges, onlyIfNewer = true)
+                    }
+                    if (config.syncWorkflows) {
+                        pulled += applyWorkflows(pushedChanges, onlyIfNewer = true)
+                        pulled += applyWorkflowNodes(pushedChanges, onlyIfNewer = true)
+                        pulled += applyWorkflowAssets(
+                            pushedChanges, onlyIfNewer = true, downloads = assetDownloads
+                        )
                     }
                     if (config.syncModels) {
                         pulled += applyModelConfigs(pushedChanges, onlyIfNewer = true)
@@ -227,7 +283,20 @@ class SyncRepository @Inject constructor(
                 }
                 pendingTombstones.forEach { pushed++ }
                 pushed += pending.entrySet().sumOf { it.value.asJsonArray.size() }
+
+                // 合并模式下本机较新的资产同样要传二进制：元数据已随 pending 推送，
+                // 这里按云端版本过滤后分片上传；失败会阻止游标推进，下一轮续传。
+                if (config.syncWorkflows) {
+                    val cloudAssetVersions = remoteVersionMap(changes, TBL_WORKFLOW_ASSETS)
+                    val localAssetPushes = buildAssetPushes(
+                        workflowAssetFiles.listAll(workflowDao.getAllOnce().map { it.id })
+                    ).filter { it.asset.updatedAt > (cloudAssetVersions[it.asset.key] ?: 0L) }
+                    uploadWorkflowAssets(config, localAssetPushes)
+                }
             }
+
+            // 快照与墓碑都应用完，再补拉缺失 / 过旧的资产
+            if (config.syncWorkflows) downloadWorkflowAssets(config, assetDownloads)
 
             // ── 5. 游标与水位线：恢复到什么程度就记到什么程度，避免下一轮回声重推 ──
             configStore.lastRev = finalRev
@@ -238,6 +307,24 @@ class SyncRepository @Inject constructor(
                     localRows.filter { it.tbl in NOTES_TABLES }.maxOfOrNull { it.updatedAt } ?: 0L,
                     pendingTombstones.maxTimestamp(NOTES_TABLES)
                 )
+            }
+            if (config.syncChat) {
+                configStore.watermarkChat = maxOf(
+                    configStore.watermarkChat,
+                    snapshotMaxTimestamp(changes, snapshotTombstones, CHAT_TABLES),
+                    localRows.filter { it.tbl in CHAT_TABLES }.maxOfOrNull { it.updatedAt } ?: 0L,
+                    pendingTombstones.maxTimestamp(CHAT_TABLES)
+                )
+            }
+            if (config.syncWorkflows) {
+                configStore.watermarkWorkflows = maxOf(
+                    configStore.watermarkWorkflows,
+                    snapshotMaxTimestamp(changes, snapshotTombstones, WORKFLOW_TABLES),
+                    localRows.filter { it.tbl in WORKFLOW_TABLES }.maxOfOrNull { it.updatedAt } ?: 0L,
+                    pendingTombstones.maxTimestamp(WORKFLOW_TABLES)
+                )
+                // 恢复后重建删除推导快照，避免下一轮把「刚恢复的数据」误判为本机删除
+                rememberWorkflowState()
             }
             if (config.syncModels) {
                 configStore.watermarkModels = maxOf(
@@ -296,30 +383,91 @@ class SyncRepository @Inject constructor(
             val wmNotes = configStore.watermarkNotes
             val wmModels = configStore.watermarkModels
             val wmTokens = configStore.watermarkTokens
+            val wmWorkflows = configStore.watermarkWorkflows
+            val wmChat = configStore.watermarkChat
+            var maxWorkflows = wmWorkflows
+            var maxChat = wmChat
             val notesOn = config.syncNotes
+            val workflowsOn = config.syncWorkflows
+            val chatOn = config.syncChat
+
+            // ── 0.5 工作流基线：v5 首次同步补一次「仅工作流」全量拉取 ──
+            // 旧客户端（v4 及以前）不认识工作流表，却会推进全局 lastRev；
+            // 不补基线的话，它们在线期间别处新建/修改的工作流在升级后会被永久跳过。
+            if (workflowsOn && !configStore.workflowBaselineDone) {
+                runCatching {
+                    val snapshot = api.sync(config.baseUrl, config.token, buildPullPayload())
+                    val snapChanges = snapshot.getAsJsonObject("changes") ?: JsonObject()
+                    val snapTombstones = snapshot.getAsJsonArray("tombstones") ?: JsonArray()
+                    applyWorkflows(snapChanges, onlyIfNewer = true)
+                    applyWorkflowNodes(snapChanges, onlyIfNewer = true)
+                    val baselineDownloads = mutableListOf<AssetDownload>()
+                    applyWorkflowAssets(snapChanges, onlyIfNewer = true, downloads = baselineDownloads)
+                    downloadWorkflowAssets(config, baselineDownloads)
+                    for (element in snapTombstones) {
+                        val ts = element.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                        val tbl = ts.get("tbl")?.takeIf { it.isJsonPrimitive }?.asString ?: continue
+                        if (tbl !in WORKFLOW_TABLES) continue
+                        val id = ts.get("id")?.takeIf { it.isJsonPrimitive }?.asString ?: continue
+                        val deletedAt = ts.get("deletedAt")?.takeIf { it.isJsonPrimitive }?.asLong ?: continue
+                        applyTombstone(tbl, id, deletedAt, onlyIfNewer = true)
+                    }
+                    maxWorkflows = maxOf(
+                        maxWorkflows,
+                        maxUpdatedAtFor(snapChanges, WORKFLOW_TABLES),
+                        snapTombstones.maxTimestamp(WORKFLOW_TABLES)
+                    )
+                    configStore.workflowBaselineDone = true
+                }.onFailure {
+                    // 基线失败不阻断本轮普通同步；下一轮会重试
+                    Log.w(TAG, "workflow baseline pull failed: ${it.message}")
+                }
+            }
 
             // ── 1. 收集本地变更（按开关过滤，各类用自己的水位线）──
+            // 工作流、对话记录各自独立开关、独立水位线，关闭时既不收集也不应用。
+            val allWorkflows = if (workflowsOn) workflowDao.getAllOnce() else emptyList()
+            val allWorkflowNodes =
+                if (workflowsOn) allWorkflows.flatMap { workflowDao.getNodesOnce(it.id) } else emptyList()
+            val allWorkflowAssets =
+                if (workflowsOn) workflowAssetFiles.listAll(allWorkflows.map { it.id }) else emptyList()
+            val workflows = allWorkflows.filter { it.updatedAt > wmWorkflows }
+            val workflowNodes = allWorkflowNodes.filter { it.updatedAt > wmWorkflows }
+            val workflowAssets = allWorkflowAssets.filter { it.updatedAt > wmWorkflows }
+            // 元数据行与分片共用同一份 sha256：先算一次，避免上传前再次扫盘
+            val workflowAssetPushes = buildAssetPushes(workflowAssets)
+
             val subjects = if (notesOn) subjectDao.getUpdatedSince(wmNotes) else emptyList()
             val fragments = if (notesOn) fragmentDao.getUpdatedSince(wmNotes) else emptyList()
             val pages = if (notesOn) pageDao.getUpdatedSince(wmNotes) else emptyList()
             val folders = if (notesOn) folderDao.getUpdatedSince(wmNotes) else emptyList()
             val conversations =
-                if (notesOn) homeChatDao.getConversationsUpdatedSince(wmNotes) else emptyList()
+                if (chatOn) homeChatDao.getConversationsUpdatedSince(wmChat) else emptyList()
             val messages =
-                if (notesOn) homeChatDao.getMessagesUpdatedSince(wmNotes) else emptyList()
+                if (chatOn) homeChatDao.getMessagesUpdatedSince(wmChat) else emptyList()
             val diaries = if (notesOn) diaryDao.getUpdatedSince(wmNotes) else emptyList()
             val summaries = if (notesOn) summaryDao.getUpdatedSince(wmNotes) else emptyList()
             val todoItems = if (notesOn) todoItemDao.getUpdatedSince(wmNotes) else emptyList()
             val modelConfigs =
                 if (config.syncModels) modelConfigDao.getUpdatedSince(wmModels) else emptyList()
 
-            // 墓碑按类别过滤：模型配置只随「模型配置」开关走，其余都算笔记类。
-            // 取两类水位中更早的一个作为查询下界，避免刚开启的那一类漏推墓碑。
-            val tombstones = tombstoneDao.getSince(minOf(wmNotes, wmModels)).filter { ts ->
-                if (ts.tbl == TBL_MODEL_CONFIGS) config.syncModels else notesOn
+            // 墓碑按类别过滤，各类只推送自己开关对应表的墓碑。
+            // 取各类水位中更早的一个作为查询下界，避免刚开启的那一类漏推墓碑。
+            val tombstones = tombstoneDao
+                .getSince(minOf(wmNotes, wmModels, wmWorkflows, wmChat))
+                .filter { isCategoryOn(it.tbl, config) }
+            val noteTombstones = tombstones.filter { it.tbl in NOTES_TABLES }
+            val chatTombstones = tombstones.filter { it.tbl in CHAT_TABLES }
+            val modelTombstones = tombstones.filter { it.tbl in MODEL_TABLES }
+
+            // 工作流删除入口分散在 UI 与 agent 工具中，统一用「与本机上次成功同步的快照做差集」推导墓碑
+            val existingTombstoneKeys = tombstones.map { it.tbl to it.id }.toSet()
+            val derivedWorkflowTombstones = if (workflowsOn) {
+                deriveWorkflowDeletions(allWorkflows, allWorkflowNodes, allWorkflowAssets)
+                    .filter { (it.tbl to it.id) !in existingTombstoneKeys }
+            } else {
+                emptyList()
             }
-            val noteTombstones = tombstones.filter { it.tbl != TBL_MODEL_CONFIGS }
-            val modelTombstones = tombstones.filter { it.tbl == TBL_MODEL_CONFIGS }
 
             // 更新源令牌：单行记录（id=singleton），按 updatedAt 做 LWW
             val tokens = updateChecker.getTokenSnapshot()
@@ -341,6 +489,9 @@ class SyncRepository @Inject constructor(
                     addEntityArray(TBL_SUMMARIES, summaries)
                     addEntityArray(TBL_TODOS, todoItems)
                     addEntityArray(TBL_MODEL_CONFIGS, modelConfigs)
+                    addEntityArray(TBL_WORKFLOWS, workflows)
+                    addEntityArray(TBL_WORKFLOW_NODES, workflowNodes)
+                    addWorkflowAssetArray(workflowAssetPushes)
                     if (pushTokens) {
                         add(TBL_APP_SETTINGS, JsonArray().apply {
                             add(JsonObject().apply {
@@ -360,11 +511,25 @@ class SyncRepository @Inject constructor(
                             addProperty("deletedAt", ts.deletedAt)
                         })
                     }
+                    derivedWorkflowTombstones.forEach { ts ->
+                        add(JsonObject().apply {
+                            addProperty("tbl", ts.tbl)
+                            addProperty("id", ts.id)
+                            addProperty("deletedAt", ts.deletedAt)
+                        })
+                    }
                 })
             }
 
             // ── 2. 推送并拉取 ──
             val response = api.sync(config.baseUrl, config.token, payload)
+
+            // ── 2.5 上传资产二进制 ──
+            // 元数据行已随上面的 JSON 落库；分片失败会抛出异常，本轮不推进任何水位线，
+            // 下一轮从 missing 分片处继续（内容哈希即 uploadId），不会把半张图标记为已同步。
+            if (workflowsOn && workflowAssetPushes.isNotEmpty()) {
+                uploadWorkflowAssets(config, workflowAssetPushes)
+            }
 
             // ── 3. 应用远端变更（按外键安全顺序，且只处理已开启的类别）──
             var pulled = 0
@@ -372,6 +537,8 @@ class SyncRepository @Inject constructor(
             var maxNotes = wmNotes
             var maxModels = wmModels
             var maxTokens = wmTokens
+            // 远端资产二进制等墓碑也应用完再拉取，避免为同一轮已被删除的工作流白下载
+            val assetDownloads = mutableListOf<AssetDownload>()
 
             // 本地本轮推送的记录时间戳计入各自水位线
             if (notesOn) {
@@ -382,12 +549,32 @@ class SyncRepository @Inject constructor(
                         fragments.maxOfOrNull { it.updatedAt },
                         pages.maxOfOrNull { it.updatedAt },
                         folders.maxOfOrNull { it.updatedAt },
-                        conversations.maxOfOrNull { it.updated_at },
-                        messages.maxOfOrNull { it.updatedAt },
                         diaries.maxOfOrNull { it.updatedAt },
                         summaries.maxOfOrNull { it.updatedAt },
                         todoItems.maxOfOrNull { it.updatedAt },
                         noteTombstones.maxOfOrNull { it.deletedAt }
+                    )
+                )
+            }
+            if (chatOn) {
+                maxChat = maxOf(
+                    maxChat,
+                    maxOfEntities(
+                        conversations.maxOfOrNull { it.updated_at },
+                        messages.maxOfOrNull { it.updatedAt },
+                        chatTombstones.maxOfOrNull { it.deletedAt }
+                    )
+                )
+            }
+            if (workflowsOn) {
+                maxWorkflows = maxOf(
+                    maxWorkflows,
+                    maxOfEntities(
+                        workflows.maxOfOrNull { it.updatedAt },
+                        workflowNodes.maxOfOrNull { it.updatedAt },
+                        workflowAssets.maxOfOrNull { it.updatedAt },
+                        tombstones.filter { it.tbl in WORKFLOW_TABLES }.maxOfOrNull { it.deletedAt },
+                        derivedWorkflowTombstones.maxOfOrNull { it.deletedAt }
                     )
                 )
             }
@@ -410,13 +597,23 @@ class SyncRepository @Inject constructor(
                 maxNotes = maxOf(maxNotes, maxUpdatedAtFor(changes, NOTES_TABLES))
                 pulled += applyFolders(changes)
                 pulled += applySubjects(changes)
-                pulled += applyConversations(changes)
-                pulled += applyMessages(changes)
                 pulled += applyDiaries(changes)
                 pulled += applyFragments(changes)
                 pulled += applyPages(changes)
                 pulled += applySummaries(changes)
                 pulled += applyTodoItems(changes)
+            }
+            if (chatOn) {
+                maxChat = maxOf(maxChat, maxUpdatedAtFor(changes, CHAT_TABLES))
+                pulled += applyConversations(changes)
+                pulled += applyMessages(changes)
+            }
+            if (workflowsOn) {
+                maxWorkflows = maxOf(maxWorkflows, maxUpdatedAtFor(changes, WORKFLOW_TABLES))
+                // 工作流先于节点/资产落库，避免节点指向不存在的工作流
+                pulled += applyWorkflows(changes)
+                pulled += applyWorkflowNodes(changes)
+                pulled += applyWorkflowAssets(changes, downloads = assetDownloads)
             }
             if (config.syncModels) {
                 maxModels = maxOf(maxModels, maxUpdatedAtFor(changes, MODEL_TABLES))
@@ -433,21 +630,27 @@ class SyncRepository @Inject constructor(
                 val tbl = ts.get("tbl")?.asString ?: continue
                 val id = ts.get("id")?.asString ?: continue
                 val deletedAt = ts.get("deletedAt")?.asLong ?: continue
-                val categoryOn = if (tbl == TBL_MODEL_CONFIGS) config.syncModels else notesOn
-                if (!categoryOn) continue
+                if (!isCategoryOn(tbl, config)) continue
                 if (applyTombstone(tbl, id, deletedAt)) deleted++
-                if (tbl == TBL_MODEL_CONFIGS) {
-                    maxModels = maxOf(maxModels, deletedAt)
-                } else {
-                    maxNotes = maxOf(maxNotes, deletedAt)
+                when (tbl) {
+                    in MODEL_TABLES -> maxModels = maxOf(maxModels, deletedAt)
+                    in WORKFLOW_TABLES -> maxWorkflows = maxOf(maxWorkflows, deletedAt)
+                    in CHAT_TABLES -> maxChat = maxOf(maxChat, deletedAt)
+                    else -> maxNotes = maxOf(maxNotes, deletedAt)
                 }
             }
+
+            // 墓碑应用完，再补拉本轮新增 / 更新的资产；失败会抛异常阻止水位线推进
+            if (workflowsOn) downloadWorkflowAssets(config, assetDownloads)
 
             // ── 4. 推进游标（仅在整轮成功后）──
             configStore.lastRev = response.get("rev")?.asLong ?: configStore.lastRev
             configStore.watermarkNotes = maxNotes
             configStore.watermarkModels = maxModels
             configStore.watermarkTokens = maxTokens
+            configStore.watermarkWorkflows = maxWorkflows
+            configStore.watermarkChat = maxChat
+            if (workflowsOn) rememberWorkflowState()
             configStore.lastSyncAt = System.currentTimeMillis()
             // 清理 30 天前的墓碑（此时所有在线设备早已收到）
             tombstoneDao.deleteOlderThan(System.currentTimeMillis() - TOMBSTONE_RETENTION_MS)
@@ -456,7 +659,8 @@ class SyncRepository @Inject constructor(
 
             val pushed = subjects.size + fragments.size + pages.size + folders.size +
                 conversations.size + messages.size + diaries.size + summaries.size + todoItems.size +
-                modelConfigs.size + tombstones.size + if (pushTokens) 1 else 0
+                modelConfigs.size + workflows.size + workflowNodes.size + workflowAssets.size +
+                tombstones.size + derivedWorkflowTombstones.size + if (pushTokens) 1 else 0
             return SyncResult.Success(
                 pushed = pushed,
                 pulled = pulled,
@@ -695,7 +899,101 @@ class SyncRepository @Inject constructor(
     /**
      * 应用远端「更新源令牌」（单行 app_settings#singleton）。
      * LWW 判定在 [UpdateChecker.applyRemoteTokens] 内完成，本机更新的修改不会被覆盖。
+     */    private suspend fun applyWorkflows(changes: JsonObject, onlyIfNewer: Boolean = false): Int {
+        var count = 0
+        for (json in entityRows(changes, TBL_WORKFLOWS)) {
+            runCatching {
+                val entity = gson.fromJson(json, AgentWorkflowEntity::class.java)
+                if (entity.id.isBlank()) return@runCatching
+                val local = workflowDao.getByIdOnce(entity.id)
+                if (onlyIfNewer && (local?.updatedAt ?: -1L) >= entity.updatedAt) return@runCatching
+                workflowDao.insert(normalizedWorkflow(entity))
+                count++
+            }
+        }
+        return count
+    }
+
+    /** Gson 不执行 Kotlin 默认值：旧/异常载荷缺失字符串字段时补空串，避免落库后崩溃。 */
+    @Suppress("USELESS_ELVIS")
+    private fun normalizedWorkflow(entity: AgentWorkflowEntity): AgentWorkflowEntity = entity.copy(
+        name = entity.name ?: "",
+        description = entity.description ?: "",
+        createdAt = if (entity.createdAt > 0) entity.createdAt else entity.updatedAt
+    )
+
+    private suspend fun applyWorkflowNodes(changes: JsonObject, onlyIfNewer: Boolean = false): Int {
+        var count = 0
+        for (json in entityRows(changes, TBL_WORKFLOW_NODES)) {
+            runCatching {
+                val entity = gson.fromJson(json, WorkflowNodeEntity::class.java)
+                if (entity.id.isBlank() || entity.workflowId.isBlank()) return@runCatching
+                // 工作流本体不存在：可能是删除墓碑先到，跳过避免孤儿节点
+                if (workflowDao.getByIdOnce(entity.workflowId) == null) return@runCatching
+                val local = workflowDao.getNodeByIdOnce(entity.id)
+                if (onlyIfNewer && (local?.updatedAt ?: -1L) >= entity.updatedAt) return@runCatching
+                workflowDao.insertNode(normalizedNode(entity))
+                count++
+            }
+        }
+        return count
+    }
+
+    @Suppress("USELESS_ELVIS")
+    private fun normalizedNode(entity: WorkflowNodeEntity): WorkflowNodeEntity = entity.copy(
+        name = entity.name ?: "",
+        markdown = entity.markdown ?: "",
+        createdAt = if (entity.createdAt > 0) entity.createdAt else entity.updatedAt
+    )
+
+    /**
+     * 应用远端资产元数据。
+     *
+     * - v6 行（带 sha256，无 base64）：登记到 [downloads]，等 JSON 全部落库后分片下载，
+     *   校验整张哈希一致才原子替换本地文件；分片下载失败会让整轮同步失败、水位线不推进。
+     * - v5 旧行（带 base64）：保留原路径，直接解码落盘，老数据与旧客户端仍可用。
+     * 本地 mtime 已经 >= 远端 updatedAt 时视为已有同版本，跳过（防回声）。
      */
+    private suspend fun applyWorkflowAssets(
+        changes: JsonObject,
+        onlyIfNewer: Boolean = false,
+        downloads: MutableList<AssetDownload>? = null
+    ): Int {
+        var count = 0
+        for (json in entityRows(changes, TBL_WORKFLOW_ASSETS)) {
+            runCatching {
+                val updatedAt = json.get("updatedAt")?.takeIf { it.isJsonPrimitive }?.asLong
+                    ?: return@runCatching
+                val key = json.get("id")?.takeIf { it.isJsonPrimitive }?.asString
+                    ?: return@runCatching
+                val (workflowId, name) = WorkflowAssetSync.splitKey(key) ?: return@runCatching
+                if (workflowDao.getByIdOnce(workflowId) == null) return@runCatching
+                val local = workflowAssetFiles.updatedAt(workflowId, name)
+                if (local != null && local >= updatedAt) return@runCatching
+
+                val sha = json.get("sha256")?.takeIf { it.isJsonPrimitive }?.asString
+                if (!sha.isNullOrBlank()) {
+                    // v6：二进制走分片通道。size 由元数据行给出；缺失时无法分段，按 0 跳过。
+                    val size = json.get("size")?.takeIf { it.isJsonPrimitive }?.asLong ?: 0L
+                    if (size > 0 && downloads != null) {
+                        downloads += AssetDownload(workflowId, name, sha, updatedAt, size)
+                        count++
+                    }
+                    return@runCatching
+                }
+
+                // v5 旧格式：base64 内嵌。旧客户端写入的资产不超过 16 MB，
+                // 新客户端仍能读取；超过服务端 JSON 体积上限的数据本来也无法存在。
+                val encoded = json.get("base64")?.takeIf { it.isJsonPrimitive }?.asString
+                    ?: return@runCatching
+                val bytes = runCatching { Base64.getDecoder().decode(encoded) }.getOrNull()
+                    ?: return@runCatching
+                if (workflowAssetFiles.put(workflowId, name, bytes, updatedAt)) count++
+            }
+        }
+        return count
+    }
+
     private fun applyAppSettings(changes: JsonObject, force: Boolean = false): Int {
         for (obj in entityRows(changes, TBL_APP_SETTINGS)) {
             val id = obj.get("id")?.takeIf { it.isJsonPrimitive }?.asString
@@ -741,6 +1039,17 @@ class SyncRepository @Inject constructor(
                 modelConfigDao.deleteById(id)
                 settingsDao.clearModelReference(id)
             }
+            TBL_WORKFLOWS -> {
+                // 工作流删除时节点与图片资产一并清理（本地与远端同规则）
+                workflowDao.deleteNodesByWorkflow(id)
+                workflowDao.deleteById(id)
+                workflowAssetFiles.deleteWorkflow(id)
+            }
+            TBL_WORKFLOW_NODES -> workflowDao.deleteNodeById(id)
+            TBL_WORKFLOW_ASSETS -> {
+                val (workflowId, name) = WorkflowAssetSync.splitKey(id) ?: return@runCatching false
+                workflowAssetFiles.delete(workflowId, name)
+            }
             else -> return false
         }
         true
@@ -749,6 +1058,146 @@ class SyncRepository @Inject constructor(
     private fun JsonObject.addEntityArray(name: String, entities: List<Any>) {
         if (entities.isEmpty()) return
         add(name, JsonArray().apply { entities.forEach { add(gson.toJsonTree(it)) } })
+    }
+
+    /**
+     * 工作流资产以独立实体行同步元数据（id / size / sha256 / storage=chunked），
+     * 二进制另走分片接口；不再把整张图 base64 塞进 JSON。
+     */
+    private fun JsonObject.addWorkflowAssetArray(pushes: List<AssetPush>) {
+        if (pushes.isEmpty()) return
+        val array = JsonArray()
+        pushes.forEach { array.add(assetJson(it)) }
+        if (array.size() > 0) add(TBL_WORKFLOW_ASSETS, array)
+    }
+
+    /** 计算待上行资产的 sha256；空文件 / 读失败直接跳过（没有上传价值）。 */
+    private fun buildAssetPushes(assets: List<WorkflowAssetSync.AssetFile>): List<AssetPush> =
+        assets.mapNotNull { asset ->
+            val file = workflowAssetFiles.file(asset.workflowId, asset.name)
+                ?: return@mapNotNull null
+            if (file.length() <= 0L) return@mapNotNull null
+            val sha = WorkflowAssetSync.sha256(file) ?: return@mapNotNull null
+            AssetPush(asset.copy(size = file.length()), sha)
+        }
+
+    private fun assetJson(push: AssetPush): JsonObject = JsonObject().apply {
+        addProperty("id", push.asset.key)
+        addProperty("workflowId", push.asset.workflowId)
+        addProperty("name", push.asset.name)
+        addProperty("updatedAt", push.asset.updatedAt)
+        addProperty("size", push.asset.size)
+        addProperty("sha256", push.sha256)
+        addProperty("storage", "chunked")
+    }
+
+    /**
+     * 分片上传一组资产。
+     *
+     * 顺序执行而非并发：单资产 4 MB 分片已经足够快，顺序上传让服务端 SQLite 与磁盘
+     * 保持单写者、避免多条 4 MB 请求同时占用内存；某一资产失败立即抛出，整轮不推进
+     * 水位线，下一轮按 uploadId（内容哈希）只补缺失分片。
+     */
+    private suspend fun uploadWorkflowAssets(config: SyncConfig, pushes: List<AssetPush>) {
+        for (push in pushes) {
+            val file = workflowAssetFiles.file(push.asset.workflowId, push.asset.name)
+                ?: continue
+            val size = file.length()
+            if (size <= 0L) continue
+            var sha = push.sha256
+            var attempt = 0
+            while (true) {
+                val plan = api.initAssetUpload(
+                    config.baseUrl, config.token, push.asset.key, sha, size
+                )
+                for (index in plan.missing) {
+                    val offset = index.toLong() * plan.chunkSize
+                    val length = minOf(plan.chunkSize.toLong(), size - offset).toInt()
+                    if (length <= 0) continue
+                    api.uploadAssetChunk(
+                        config.baseUrl, config.token, plan.uploadId, index, file, offset, length
+                    )
+                }
+                try {
+                    api.completeAssetUpload(config.baseUrl, config.token, plan.uploadId)
+                    break
+                } catch (e: AssetIntegrityException) {
+                    // 服务端整张哈希不符：本机文件可能在传输期间被改写。
+                    // 重算一次哈希后整张重传（暂存已被服务端清空）；仍不一致则放弃本轮。
+                    attempt++
+                    val fresh = WorkflowAssetSync.sha256(file)
+                    if (attempt >= 2 || fresh == null || fresh == sha) throw e
+                    Log.w(TAG, "asset ${push.asset.key} hash mismatch, retransmitting")
+                    sha = fresh
+                }
+            }
+        }
+    }
+
+    /**
+     * 分片下载缺失 / 过旧的资产：先写 cache 临时文件并校验整张 sha256，
+     * 通过后才替换 `<filesDir>/workflows/...` 下的正式文件。失败时不落正式文件。
+     */
+    private suspend fun downloadWorkflowAssets(
+        config: SyncConfig,
+        downloads: List<AssetDownload>
+    ) {
+        for (item in downloads.distinctBy { it.key }) {
+            if (workflowDao.getByIdOnce(item.workflowId) == null) continue
+            val local = workflowAssetFiles.updatedAt(item.workflowId, item.name)
+            if (local != null && local >= item.updatedAt) continue
+            val tmp = File.createTempFile("lingji-asset-", ".part", context.cacheDir)
+            try {
+                api.downloadAsset(
+                    config.baseUrl, config.token, item.key, item.sha256, item.size, tmp
+                )
+                if (!workflowAssetFiles.putFromFile(
+                        item.workflowId, item.name, tmp, item.updatedAt
+                    )
+                ) {
+                    throw IllegalStateException("写入资产失败：${item.key}")
+                }
+            } finally {
+                tmp.delete()
+            }
+        }
+    }
+
+    /**
+     * 与本机上次成功同步的快照做差集，得出被删除的工作流 / 节点 / 资产。
+     * 删除入口（UI、agent 工具、编辑保存）无需逐个埋点；首次同步时快照为空，不会误删。
+     */
+    private fun deriveWorkflowDeletions(
+        workflows: List<AgentWorkflowEntity>,
+        nodes: List<WorkflowNodeEntity>,
+        assets: List<WorkflowAssetSync.AssetFile>
+    ): List<SyncTombstoneEntity> {
+        val now = System.currentTimeMillis()
+        val workflowIds = workflows.map { it.id }.toSet()
+        val nodeIds = nodes.map { it.id }.toSet()
+        val assetKeys = assets.map { it.key }.toSet()
+        val removed = mutableListOf<SyncTombstoneEntity>()
+        configStore.knownWorkflowIds.filterNot { it in workflowIds }
+            .forEach { removed += SyncTombstoneEntity(TBL_WORKFLOWS, it, now) }
+        configStore.knownWorkflowNodeIds.filterNot { it in nodeIds }
+            .forEach { removed += SyncTombstoneEntity(TBL_WORKFLOW_NODES, it, now) }
+        configStore.knownWorkflowAssetKeys.filterNot { it in assetKeys }
+            .forEach { removed += SyncTombstoneEntity(TBL_WORKFLOW_ASSETS, it, now) }
+        return removed
+    }
+
+    /** 成功同步后记录当前工作流 / 节点 / 资产 id，作为下一轮删除推导的基线。 */
+    private suspend fun rememberWorkflowState() {
+        val workflows = workflowDao.getAllOnce()
+        configStore.knownWorkflowIds = workflows.map { it.id }.toSet()
+        configStore.knownWorkflowNodeIds = workflows
+            .flatMap { workflowDao.getNodesOnce(it.id) }
+            .map { it.id }
+            .toSet()
+        configStore.knownWorkflowAssetKeys = workflowAssetFiles
+            .listAll(workflows.map { it.id })
+            .map { it.key }
+            .toSet()
     }
 
     // ── 覆盖云端 / 从云端恢复的辅助逻辑 ──
@@ -764,8 +1213,19 @@ class SyncRepository @Inject constructor(
     /** 当前启用的类别对应的云端表；「覆盖云端」只清空这些表。 */
     private fun enabledCloudTables(config: SyncConfig): List<String> = buildList {
         if (config.syncNotes) addAll(NOTES_TABLES)
+        if (config.syncWorkflows) addAll(WORKFLOW_TABLES)
+        if (config.syncChat) addAll(CHAT_TABLES)
         if (config.syncModels) add(TBL_MODEL_CONFIGS)
         if (config.syncTokens) add(TBL_APP_SETTINGS)
+    }
+
+    /** 某张同步表当前是否随其所属开关启用。 */
+    private fun isCategoryOn(tbl: String, config: SyncConfig): Boolean = when (tbl) {
+        in MODEL_TABLES -> config.syncModels
+        in WORKFLOW_TABLES -> config.syncWorkflows
+        in CHAT_TABLES -> config.syncChat
+        TBL_APP_SETTINGS -> config.syncTokens
+        else -> config.syncNotes
     }
 
     private fun buildPullPayload(): JsonObject = JsonObject().apply {
@@ -794,9 +1254,6 @@ class SyncRepository @Inject constructor(
      */
     private suspend fun wipeLocalData(config: SyncConfig, cloudChanges: JsonObject) {
         if (config.syncNotes) {
-            // 先删消息再删会话，避免外键级联顺序依赖
-            homeChatDao.deleteAllMessages()
-            homeChatDao.deleteAllConversations()
             diaryDao.deleteAll()
             fragmentDao.deleteAll()
             pageDao.deleteAll()
@@ -805,6 +1262,22 @@ class SyncRepository @Inject constructor(
             subjectDao.deleteAll()
             folderDao.deleteAll()
             tombstoneDao.deleteByTables(NOTES_TABLES.toList())
+        }
+        if (config.syncChat) {
+            // 先删消息再删会话，避免外键级联顺序依赖
+            homeChatDao.deleteAllMessages()
+            homeChatDao.deleteAllConversations()
+            tombstoneDao.deleteByTables(CHAT_TABLES.toList())
+        }
+        if (config.syncWorkflows) {
+            // 工作流连同节点、图片资产一并清空
+            workflowDao.getAllOnce().forEach { workflow ->
+                workflowDao.deleteNodesByWorkflow(workflow.id)
+                workflowDao.deleteById(workflow.id)
+                workflowAssetFiles.deleteWorkflow(workflow.id)
+            }
+            tombstoneDao.deleteByTables(WORKFLOW_TABLES.toList())
+            configStore.clearKnownWorkflowState()
         }
         if (config.syncModels) {
             val cloudModelIds = entityRows(cloudChanges, TBL_MODEL_CONFIGS)
@@ -827,12 +1300,6 @@ class SyncRepository @Inject constructor(
             fragmentDao.getAllOnce().forEach { rows += SyncRow(TBL_FRAGMENTS, it.id, it.updatedAt, it) }
             pageDao.getAllOnce().forEach { rows += SyncRow(TBL_PAGES, it.id, it.updatedAt, it) }
             folderDao.getAllOnce().forEach { rows += SyncRow(TBL_FOLDERS, it.id, it.updatedAt, it) }
-            homeChatDao.getConversationsOnce().forEach {
-                rows += SyncRow(TBL_CONVERSATIONS, it.id, it.updated_at, it)
-            }
-            homeChatDao.getAllMessagesOnce().forEach {
-                rows += SyncRow(TBL_MESSAGES, it.id, it.updatedAt, it.copy(read_at = 0))
-            }
             diaryDao.getAllOnce().forEach {
                 rows += SyncRow(TBL_DIARY, it.id, it.updatedAt, it)
             }
@@ -840,6 +1307,27 @@ class SyncRepository @Inject constructor(
                 rows += SyncRow(TBL_SUMMARIES, it.subjectId, it.updatedAt, it)
             }
             todoItemDao.getAllOnce().forEach { rows += SyncRow(TBL_TODOS, it.id, it.updatedAt, it) }
+        }
+        if (config.syncChat) {
+            homeChatDao.getConversationsOnce().forEach {
+                rows += SyncRow(TBL_CONVERSATIONS, it.id, it.updated_at, it)
+            }
+            homeChatDao.getAllMessagesOnce().forEach {
+                rows += SyncRow(TBL_MESSAGES, it.id, it.updatedAt, it.copy(read_at = 0))
+            }
+        }
+        if (config.syncWorkflows) {
+            workflowDao.getAllOnce().forEach { workflow ->
+                rows += SyncRow(TBL_WORKFLOWS, workflow.id, workflow.updatedAt, workflow)
+                workflowDao.getNodesOnce(workflow.id).forEach { node ->
+                    rows += SyncRow(TBL_WORKFLOW_NODES, node.id, node.updatedAt, node)
+                }
+                workflowAssetFiles.list(workflow.id).forEach { asset ->
+                    buildAssetPushes(listOf(asset)).firstOrNull()?.let {
+                        rows += SyncRow(TBL_WORKFLOW_ASSETS, asset.key, asset.updatedAt, assetJson(it))
+                    }
+                }
+            }
         }
         if (config.syncModels) {
             modelConfigDao.getModelConfigsOnce().forEach {
@@ -880,8 +1368,7 @@ class SyncRepository @Inject constructor(
     private suspend fun buildLocalTombstones(config: SyncConfig): JsonArray {
         val out = JsonArray()
         for (ts in tombstoneDao.getSince(-1)) {
-            val categoryOn = if (ts.tbl == TBL_MODEL_CONFIGS) config.syncModels else config.syncNotes
-            if (!categoryOn) continue
+            if (!isCategoryOn(ts.tbl, config)) continue
             out.add(JsonObject().apply {
                 addProperty("tbl", ts.tbl)
                 addProperty("id", ts.id)
@@ -922,6 +1409,10 @@ class SyncRepository @Inject constructor(
         TBL_SUMMARIES -> summaryDao.getBySubjectId(id)?.updatedAt
         TBL_TODOS -> todoItemDao.getByIdOnce(id)?.updatedAt
         TBL_MODEL_CONFIGS -> modelConfigDao.getById(id)?.updatedAt
+        TBL_WORKFLOWS -> workflowDao.getByIdOnce(id)?.updatedAt
+        TBL_WORKFLOW_NODES -> workflowDao.getNodeByIdOnce(id)?.updatedAt
+        TBL_WORKFLOW_ASSETS -> WorkflowAssetSync.splitKey(id)
+            ?.let { (workflowId, name) -> workflowAssetFiles.updatedAt(workflowId, name) }
         else -> null
     }
 
@@ -939,17 +1430,27 @@ class SyncRepository @Inject constructor(
         const val TBL_SUMMARIES = "subject_summaries"
         const val TBL_TODOS = "todo_items"
         const val TBL_MODEL_CONFIGS = "model_configs"
+        const val TBL_WORKFLOWS = "agent_workflows"
+        const val TBL_WORKFLOW_NODES = "workflow_nodes"
+
+        /** 工作流图片资产：非 Room 表，按「工作流目录里的文件」生成实体行。 */
+        const val TBL_WORKFLOW_ASSETS = "workflow_assets"
 
         /** 更新源令牌：不落在 Room 里，只作为同步载荷中的一条单行记录。 */
         const val TBL_APP_SETTINGS = "app_settings"
         const val APP_SETTINGS_ID = "singleton"
 
-        /** 笔记类表集合：用于按类别汇总水位线与最大时间戳。 */
+        /** 笔记类表集合（不含 lingent 对话）：用于按类别汇总水位线与最大时间戳。 */
         private val NOTES_TABLES = setOf(
             TBL_SUBJECTS, TBL_FRAGMENTS, TBL_PAGES, TBL_FOLDERS,
-            TBL_CONVERSATIONS, TBL_MESSAGES, TBL_DIARY, TBL_SUMMARIES, TBL_TODOS
+            TBL_DIARY, TBL_SUMMARIES, TBL_TODOS
         )
+
+        /** lingent 对话记录：会话与消息，随「对话记录」开关独立同步。 */
+        private val CHAT_TABLES = setOf(TBL_CONVERSATIONS, TBL_MESSAGES)
+
         private val MODEL_TABLES = setOf(TBL_MODEL_CONFIGS)
         private val TOKEN_TABLES = setOf(TBL_APP_SETTINGS)
+        private val WORKFLOW_TABLES = setOf(TBL_WORKFLOWS, TBL_WORKFLOW_NODES, TBL_WORKFLOW_ASSETS)
     }
 }

@@ -10,13 +10,17 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.File
+import java.io.FileOutputStream
+import java.net.URLEncoder
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
 /**
  * 云同步服务器 HTTP 客户端（手写 OkHttp + Gson，与 LLMService 风格一致）。
  * 所有方法均为阻塞式，调用方需在 IO 线程使用；网络/协议错误一律抛异常，由上层兜底。
  */
-class SyncApi() : SyncTransport {
+class SyncApi() : SyncTransport, SyncAssetTransport {
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(6, TimeUnit.SECONDS)
@@ -25,6 +29,7 @@ class SyncApi() : SyncTransport {
         .build()
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+    private val octetMediaType = "application/octet-stream".toMediaType()
     private val gson = Gson()
 
     /**
@@ -149,6 +154,135 @@ class SyncApi() : SyncTransport {
         }
     }
 
+    // ── 资产分片传输（v6）──
+    // 图片不再 base64 塞进同步 JSON：init 拿缺失分片 → PUT 分片 → complete 由服务端
+    // 串流拼接并校验整张 sha256。下载按 4 MB 分段 GET，边写临时文件边算哈希。
+
+    override fun initAssetUpload(
+        baseUrl: String,
+        token: String,
+        assetId: String,
+        sha256: String,
+        size: Long
+    ): AssetUploadPlan {
+        val payload = JsonObject().apply {
+            addProperty("assetId", assetId)
+            addProperty("sha256", sha256)
+            addProperty("size", size)
+        }
+        val request = buildRequest("$baseUrl/api/asset/init", token)
+            .post(payload.toString().toRequestBody(jsonMediaType))
+            .build()
+        client.newCall(request).execute().use { response ->
+            val body = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                throw SyncApiException(response.code, errorDetail(body, response.code))
+            }
+            val json = JsonParser.parseString(body).asJsonObject
+            val uploadId = json.get("uploadId")?.takeIf { it.isJsonPrimitive }?.asString
+                ?: throw SyncApiException(response.code, "asset init: missing uploadId")
+            val chunkSize = json.get("chunkSize")?.takeIf { it.isJsonPrimitive }?.asInt
+                ?: ASSET_CHUNK_SIZE
+            val missing = json.getAsJsonArray("missing")
+                ?.mapNotNull { it.takeIf { e -> e.isJsonPrimitive }?.asInt }
+                ?: emptyList()
+            return AssetUploadPlan(uploadId, chunkSize, missing)
+        }
+    }
+
+    override fun uploadAssetChunk(
+        baseUrl: String,
+        token: String,
+        uploadId: String,
+        index: Int,
+        file: File,
+        offset: Long,
+        length: Int
+    ) {
+        val bytes = ByteArray(length)
+        java.io.RandomAccessFile(file, "r").use {
+            it.seek(offset)
+            it.readFully(bytes)
+        }
+        val url = "$baseUrl/api/asset/chunk?uploadId=${encode(uploadId)}&index=$index"
+        val request = buildRequest(url, token)
+            .put(bytes.toRequestBody(octetMediaType))
+            .build()
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) {
+                val body = response.body?.string().orEmpty()
+                throw SyncApiException(response.code, errorDetail(body, response.code))
+            }
+        }
+    }
+
+    override fun completeAssetUpload(baseUrl: String, token: String, uploadId: String) {
+        val payload = JsonObject().apply { addProperty("uploadId", uploadId) }
+        val request = buildRequest("$baseUrl/api/asset/complete", token)
+            .post(payload.toString().toRequestBody(jsonMediaType))
+            .build()
+        client.newCall(request).execute().use { response ->
+            val body = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                if (response.code == 422) {
+                    throw AssetIntegrityException(errorDetail(body, response.code))
+                }
+                throw SyncApiException(response.code, errorDetail(body, response.code))
+            }
+        }
+    }
+
+    override fun downloadAsset(
+        baseUrl: String,
+        token: String,
+        assetId: String,
+        expectedSha256: String,
+        size: Long,
+        dest: File
+    ): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        FileOutputStream(dest).use { out ->
+            var offset = 0L
+            while (offset < size) {
+                val length = minOf(ASSET_CHUNK_SIZE.toLong(), size - offset).toInt()
+                val url = "$baseUrl/api/asset?id=${encode(assetId)}&offset=$offset&length=$length"
+                val request = buildRequest(url, token).get().build()
+                client.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        throw SyncApiException(response.code, "asset download HTTP ${response.code}")
+                    }
+                    val input = response.body?.byteStream()
+                        ?: throw SyncApiException(response.code, "asset download: empty body")
+                    val buffer = ByteArray(256 * 1024)
+                    var remaining = length
+                    while (remaining > 0) {
+                        val read = input.read(buffer, 0, minOf(buffer.size, remaining))
+                        if (read <= 0) throw SyncApiException(response.code, "asset download: truncated")
+                        out.write(buffer, 0, read)
+                        digest.update(buffer, 0, read)
+                        remaining -= read
+                    }
+                }
+                offset += length
+            }
+        }
+        val actual = digest.digest().joinToString("") { "%02x".format(it) }
+        if (!actual.equals(expectedSha256, ignoreCase = true)) {
+            dest.delete()
+            throw AssetIntegrityException("资产校验失败：期望 $expectedSha256，实际 $actual")
+        }
+        return actual
+    }
+
+    private fun encode(value: String): String = URLEncoder.encode(value, "UTF-8")
+
+    private fun errorDetail(body: String, code: Int): String {
+        val json = runCatching { JsonParser.parseString(body).asJsonObject }.getOrNull()
+        val detail = json?.get("error")?.takeIf { it.isJsonPrimitive }?.asString
+        val message = json?.get("message")?.takeIf { it.isJsonPrimitive }?.asString
+        return listOfNotNull(detail, message).joinToString(": ").ifBlank { "HTTP $code" }
+    }
+
     /**
      * 拉取云端模型目录。
      *
@@ -178,6 +312,9 @@ class SyncApi() : SyncTransport {
     companion object {
         /** 局域网扫描的并发上限：一整段 /24 一次性发出去，1~2 秒即可扫完。 */
         private const val SCAN_MAX_REQUESTS = 128
+
+        /** 资产分片大小（与服务端一致）：4 MB，弱网单请求约 1~3 秒，30 MB 图仅 8 次请求。 */
+        const val ASSET_CHUNK_SIZE = 4 * 1024 * 1024
     }
 }
 

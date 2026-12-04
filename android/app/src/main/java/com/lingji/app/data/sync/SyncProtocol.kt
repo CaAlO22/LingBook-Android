@@ -15,8 +15,15 @@ package com.lingji.app.data.sync
  */
 object SyncProtocol {
 
-    /** 本端同步数据结构版本。v4：日记新增编辑/摘要失效字段；习惯、印象与审计仍为设备本地。 */
-    const val SCHEMA_VERSION = 4
+    /**
+     * 本端同步数据结构版本。
+     *
+     * v4：日记新增编辑/摘要失效字段；习惯、印象与审计仍为设备本地。
+     * v5：新增 workflow 同步表（agent_workflows / workflow_nodes / workflow_assets）。
+     * v6：工作流资产二进制改走 /api/asset 分片接口，workflow_assets 行只带
+     *     size / sha256 / storage=chunked；base64 行仍可读（旧数据 / 旧客户端）。
+     */
+    const val SCHEMA_VERSION = 6
 
     /**
      * 加版本号之前的客户端 / 服务器协议按 1 处理。

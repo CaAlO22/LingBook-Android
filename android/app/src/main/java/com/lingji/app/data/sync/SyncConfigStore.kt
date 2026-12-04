@@ -7,9 +7,11 @@ import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
 
-/** 云同步配置快照：笔记 / 模型配置 / 访问令牌三类各自独立开关。 */
+/** 云同步配置快照：笔记 / 工作流 / 对话记录 / 模型配置 / 访问令牌各自独立开关。 */
 data class SyncConfig(
     val syncNotes: Boolean,
+    val syncWorkflows: Boolean,
+    val syncChat: Boolean,
     val syncModels: Boolean,
     val syncTokens: Boolean,
     val host: String,
@@ -20,14 +22,16 @@ data class SyncConfig(
     val isValid: Boolean get() = host.isNotBlank() && port in 1..65535
 
     /** 任一类别开启即视为启用同步。 */
-    val enabled: Boolean get() = syncNotes || syncModels || syncTokens
+    val enabled: Boolean
+        get() = syncNotes || syncWorkflows || syncChat || syncModels || syncTokens
 }
 
 /**
  * 云同步配置与游标存储（SharedPreferences）。
  *
- * 三类内容的水位线各自独立：关闭某一类时，它既不推送也不应用远端变更，
- * 且自己的水位线不推进，重新开启后仍能补上关闭期间的本地改动；
+ * 各类内容（笔记 / 工作流 / 对话记录 / 模型配置 / 令牌）的水位线各自独立：
+ * 关闭某一类时，它既不推送也不应用远端变更，且自己的水位线不推进，
+ * 重新开启后仍能补上关闭期间的本地改动；
  * 重新开启时 SyncViewModel 会把 lastRev 归零，触发一次全量拉取，
  * 以补齐其他设备已有的数据。
  *
@@ -39,13 +43,28 @@ class SyncConfigStore @Inject constructor(@ApplicationContext private val contex
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    /** 旧版总开关，只用于升级时给三个分类开关提供默认值。 */
+    /** 旧版总开关，只用于升级时给各分类开关提供默认值。 */
     private val legacyEnabled: Boolean
         get() = prefs.getBoolean(KEY_ENABLED_LEGACY, false)
 
     var syncNotes: Boolean
         get() = prefs.getBoolean(KEY_SYNC_NOTES, legacyEnabled)
         set(value) = prefs.edit().putBoolean(KEY_SYNC_NOTES, value).apply()
+
+    /**
+     * 工作流（工作流 / 节点 / 图片资产）独立开关。
+     *
+     * 默认跟随「笔记」：拆分前工作流是随笔记一起同步的，这样升级后行为不变；
+     * 用户显式改过之后以自己选择为准。
+     */
+    var syncWorkflows: Boolean
+        get() = prefs.getBoolean(KEY_SYNC_WORKFLOWS, syncNotes)
+        set(value) = prefs.edit().putBoolean(KEY_SYNC_WORKFLOWS, value).apply()
+
+    /** lingent 对话记录（会话 / 消息）独立开关；默认同样跟随「笔记」。 */
+    var syncChat: Boolean
+        get() = prefs.getBoolean(KEY_SYNC_CHAT, syncNotes)
+        set(value) = prefs.edit().putBoolean(KEY_SYNC_CHAT, value).apply()
 
     var syncModels: Boolean
         get() = prefs.getBoolean(KEY_SYNC_MODELS, legacyEnabled)
@@ -150,6 +169,63 @@ class SyncConfigStore @Inject constructor(@ApplicationContext private val contex
         get() = prefs.getLong(KEY_WATERMARK_TOKENS, legacyWatermark)
         set(value) = prefs.edit().putLong(KEY_WATERMARK_TOKENS, value).apply()
 
+    /**
+     * 工作流（工作流 / 节点 / 图片资产）的推送水位线。
+     *
+     * 独立开关、独立水位线：图片资产可能很大，混进 notes 水位线会让笔记同步的时间下界失真；
+     * 关闭工作流开关期间水位线不推进，重新开启后仍能补上关闭期间的本地改动。
+     */
+    var watermarkWorkflows: Long
+        get() = prefs.getLong(KEY_WATERMARK_WORKFLOWS, 0L)
+        set(value) = prefs.edit().putLong(KEY_WATERMARK_WORKFLOWS, value).apply()
+
+    /**
+     * lingent 对话记录（会话 / 消息）的推送水位线。
+     *
+     * 拆出前对话跟随笔记水位同步，因此默认值继承笔记水位线，升级后不会把历史对话重推一遍。
+     */
+    var watermarkChat: Long
+        get() = prefs.getLong(KEY_WATERMARK_CHAT, watermarkNotes)
+        set(value) = prefs.edit().putLong(KEY_WATERMARK_CHAT, value).apply()
+
+    /**
+     * 上次成功同步时本机存在的工作流 / 节点 / 资产 id。
+     *
+     * 用于推导「本地删除了什么」：工作流的删除入口分散在 UI 与 agent 工具里，
+     * 逐处记录墓碑容易漏；同步前与这份快照做差集更稳，且不依赖 Room 迁移。
+     */
+    var knownWorkflowIds: Set<String>
+        get() = prefs.getStringSet(KEY_KNOWN_WORKFLOWS, emptySet())?.toSet() ?: emptySet()
+        set(value) = prefs.edit().putStringSet(KEY_KNOWN_WORKFLOWS, value).apply()
+
+    var knownWorkflowNodeIds: Set<String>
+        get() = prefs.getStringSet(KEY_KNOWN_WORKFLOW_NODES, emptySet())?.toSet() ?: emptySet()
+        set(value) = prefs.edit().putStringSet(KEY_KNOWN_WORKFLOW_NODES, value).apply()
+
+    /** 资产 key：`<workflowId>/<fileName>`。 */
+    var knownWorkflowAssetKeys: Set<String>
+        get() = prefs.getStringSet(KEY_KNOWN_WORKFLOW_ASSETS, emptySet())?.toSet() ?: emptySet()
+        set(value) = prefs.edit().putStringSet(KEY_KNOWN_WORKFLOW_ASSETS, value).apply()
+
+    /**
+     * 是否已做过一次「仅工作流」的全量基线拉取。
+     *
+     * 旧客户端（v4 及以前）不认识工作流表，同步时仍会推进全局 lastRev，
+     * 导致它们在线期间产生的工作流在升级后被跳过。v5 首次同步补一次全量拉取。
+     */
+    var workflowBaselineDone: Boolean
+        get() = prefs.getBoolean(KEY_WORKFLOW_BASELINE, false)
+        set(value) = prefs.edit().putBoolean(KEY_WORKFLOW_BASELINE, value).apply()
+
+    /** 覆盖本地数据后清空删除推导快照，避免把云端数据又当成「本机删除」推上去。 */
+    fun clearKnownWorkflowState() {
+        prefs.edit()
+            .remove(KEY_KNOWN_WORKFLOWS)
+            .remove(KEY_KNOWN_WORKFLOW_NODES)
+            .remove(KEY_KNOWN_WORKFLOW_ASSETS)
+            .apply()
+    }
+
     var lastSyncAt: Long
         get() = prefs.getLong(KEY_LAST_SYNC_AT, 0L)
         set(value) = prefs.edit().putLong(KEY_LAST_SYNC_AT, value).apply()
@@ -195,6 +271,8 @@ class SyncConfigStore @Inject constructor(@ApplicationContext private val contex
 
     fun loadConfig(): SyncConfig = SyncConfig(
         syncNotes = syncNotes,
+        syncWorkflows = syncWorkflows,
+        syncChat = syncChat,
         syncModels = syncModels,
         syncTokens = syncTokens,
         host = host,
@@ -204,6 +282,8 @@ class SyncConfigStore @Inject constructor(@ApplicationContext private val contex
 
     fun saveConfig(
         syncNotes: Boolean,
+        syncWorkflows: Boolean,
+        syncChat: Boolean,
         syncModels: Boolean,
         syncTokens: Boolean,
         host: String,
@@ -212,6 +292,8 @@ class SyncConfigStore @Inject constructor(@ApplicationContext private val contex
     ) {
         prefs.edit()
             .putBoolean(KEY_SYNC_NOTES, syncNotes)
+            .putBoolean(KEY_SYNC_WORKFLOWS, syncWorkflows)
+            .putBoolean(KEY_SYNC_CHAT, syncChat)
             .putBoolean(KEY_SYNC_MODELS, syncModels)
             .putBoolean(KEY_SYNC_TOKENS, syncTokens)
             .putString(KEY_HOST, host.trim())
@@ -225,6 +307,8 @@ class SyncConfigStore @Inject constructor(@ApplicationContext private val contex
         private const val KEY_ENABLED_LEGACY = "enabled"
 
         private const val KEY_SYNC_NOTES = "sync_notes"
+        private const val KEY_SYNC_WORKFLOWS = "sync_workflows"
+        private const val KEY_SYNC_CHAT = "sync_chat"
         private const val KEY_SYNC_MODELS = "sync_models"
         private const val KEY_SYNC_TOKENS = "sync_tokens"
 
@@ -239,6 +323,13 @@ class SyncConfigStore @Inject constructor(@ApplicationContext private val contex
         private const val KEY_WATERMARK_NOTES = "watermark_notes"
         private const val KEY_WATERMARK_MODELS = "watermark_models"
         private const val KEY_WATERMARK_TOKENS = "watermark_tokens"
+        private const val KEY_WATERMARK_WORKFLOWS = "watermark_workflows"
+        private const val KEY_WATERMARK_CHAT = "watermark_chat"
+
+        private const val KEY_KNOWN_WORKFLOWS = "known_workflows"
+        private const val KEY_KNOWN_WORKFLOW_NODES = "known_workflow_nodes"
+        private const val KEY_KNOWN_WORKFLOW_ASSETS = "known_workflow_assets"
+        private const val KEY_WORKFLOW_BASELINE = "workflow_baseline_done"
 
         private const val KEY_LAST_SYNC_AT = "last_sync_at"
         private const val KEY_LAST_SYNC_MSG = "last_sync_msg"

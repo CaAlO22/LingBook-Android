@@ -72,6 +72,20 @@ fun SyncSettingsContent(
     )
 
     SyncCategoryRow(
+        title = stringResource(R.string.sync_enable_workflows),
+        hint = stringResource(R.string.sync_enable_workflows_hint),
+        checked = config.syncWorkflows,
+        onCheckedChange = { viewModel.setSyncWorkflows(it) }
+    )
+
+    SyncCategoryRow(
+        title = stringResource(R.string.sync_enable_chat),
+        hint = stringResource(R.string.sync_enable_chat_hint),
+        checked = config.syncChat,
+        onCheckedChange = { viewModel.setSyncChat(it) }
+    )
+
+    SyncCategoryRow(
         title = stringResource(R.string.sync_enable_models),
         hint = stringResource(R.string.sync_enable_models_hint),
         checked = config.syncModels,

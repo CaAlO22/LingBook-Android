@@ -10,7 +10,7 @@
 
 数据存储在同目录下的 SQLite 文件中（默认 lingji_sync.db），无需任何外部服务。
 
-协议（全部为 JSON）：
+协议（同步接口为 JSON；资产二进制见「资产分片接口」）：
     GET  /api/ping                -> {"ok": true, "serverTime": <ms>, "schemaVersion": <int>}
     GET  /api/model_catalog       -> 模型目录（见下方「模型目录」）
                                      支持 ?version=<客户端已有版本>，相同则只回 {"unchanged": true}
@@ -47,6 +47,19 @@
         }
         说明：只删除 entities / tombstones 中指定表的记录，模型目录等其它数据不受影响。
         该接口属于可选能力：旧服务器返回 404 时，App 会提示升级服务端程序。
+
+    资产分片接口（v6；图片等二进制不走 JSON）：
+        POST /api/asset/init     {"assetId": "w1/a.png", "sha256": "<64 hex>", "size": 31457280}
+             -> {"ok": true, "uploadId": "<sha256>", "chunkSize": 4194304, "missing": [0,3,...]}
+             missing 是对已暂存分片的续传提示；uploadId 即内容哈希，天然支持断点续传。
+        PUT  /api/asset/chunk?uploadId=<sha256>&index=<n>   请求体为原始分片字节
+             -> {"ok": true, "index": n}
+             可选请求头 X-Chunk-Sha256 做片级校验；长度不符 / 片哈希不符直接拒绝。
+        POST /api/asset/complete {"uploadId": "<sha256>"}
+             -> 200 {"ok": true, "assetId": "...", "sha256": "...", "size": n}
+             收齐后串流拼接并校验整张哈希；不符返回 422 hash_mismatch（不落库、清空暂存）。
+        GET  /api/asset?id=<assetId>[&offset=<n>&length=<n>]
+             -> 二进制流（206 可分段），客户端边写临时文件边算哈希，一致后才替换本地文件。
 
 管理台（浏览器直接打开，方便查看与清理云端数据）：
     GET  /admin                     -> 内置网页管理台（零依赖，自动适配深浅色）
@@ -87,8 +100,11 @@
 """
 
 import argparse
+import hashlib
 import json
 import os
+import re
+import shutil
 import sqlite3
 import threading
 import time
@@ -109,14 +125,59 @@ TABLES = {
     "model_configs": ("id", "updatedAt"),
     # 更新源访问令牌（GitHub / Gitee）：单行 app_settings#singleton，客户端不建表
     "app_settings": ("id", "updatedAt"),
+    # 工作流：元数据 / 节点 / 图片资产。资产是客户端按文件生成的伪表行，内容为 base64。
+    "agent_workflows": ("id", "updatedAt"),
+    "workflow_nodes": ("id", "updatedAt"),
+    "workflow_assets": ("id", "updatedAt"),
 }
 
-MAX_BODY_BYTES = 64 * 1024 * 1024  # 64 MB
+MAX_BODY_BYTES = 64 * 1024 * 1024  # 64 MB（仅 JSON 请求体；图片走分片接口，不受此限）
+
+# ---- 资产分片传输 ----
+# 图片 / 资产不再 base64 塞进同步 JSON，而是按 4 MB 分片上传、按分片下载。
+# 分片大小权衡：4 MB 在弱 Wi-Fi 下单请求约 1~3 秒，失败重传代价小；
+# 又足够大到 30 MB 图片只需 8 次请求，避免大量小请求拖慢同步。
+ASSET_CHUNK_SIZE = 4 * 1024 * 1024
+# 未完成的上传暂存目录保留 24 小时，过期由启动清理 / 管理操作清理。
+ASSET_STAGING_TTL_MS = 24 * 60 * 60 * 1000
+# 单资产上限（4 GiB）：只是防误传的保险丝，不再有 16 MB 级别的业务截断。
+ASSET_MAX_SIZE = 4 * 1024 * 1024 * 1024
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_SAFE_ASSET_PART = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def split_asset_id(asset_id):
+    """资产 id 约定为 `<workflowId>/<fileName>`；非法时返回 None（防路径穿越）。"""
+    if not isinstance(asset_id, str):
+        return None
+    parts = asset_id.split("/")
+    if len(parts) != 2:
+        return None
+    workflow_id, name = parts
+    if workflow_id in (".", "..") or name in (".", ".."):
+        return None
+    if not _SAFE_ASSET_PART.match(workflow_id) or not _SAFE_ASSET_PART.match(name):
+        return None
+    return workflow_id, name
+
+
+class AssetError(Exception):
+    """资产接口的可预期错误：HTTP 状态码 + 机器可读错误码 + 附加字段。"""
+
+    def __init__(self, status, code, message, extra=None):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.extra = extra or {}
 
 # 同步数据结构版本。新增/删除下面 TABLES 里的表、或改变字段语义时必须 +1；
 # 客户端同步前会读 /api/ping 的 schemaVersion，低于自己就拒绝同步。
 # v4：日记新增编辑/摘要失效字段；习惯、印象、审计与 dream 状态仍是设备本地数据。
-SCHEMA_VERSION = 4
+# v5：新增工作流表（agent_workflows / workflow_nodes / workflow_assets）。
+# v6：workflow_assets 行可省略 base64，改为携带 size/sha256/storage=chunked，
+#     二进制经 /api/asset/{init,chunk,complete} 与 GET /api/asset 分片传输。
+#     v5 及更早客户端仍可继续推送/读取 base64 行（服务端原样保存）。
+SCHEMA_VERSION = 6
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS entities (
@@ -398,17 +459,33 @@ def now_ms() -> int:
     return int(time.time() * 1000)
 
 
+def run_quietly(func, *args):
+    """执行清理类操作并吞掉 OSError（文件被占用 / 已删除都不应影响主流程）。"""
+    try:
+        func(*args)
+    except OSError:
+        pass
+
+
 class SyncStore:
     """SQLite 存储，所有操作都在内部串行化（个人级部署足够）。"""
 
-    def __init__(self, db_path: str):
+    def __init__(self, db_path: str, asset_dir: str = None):
         self._lock = threading.Lock()
         self._db_path = db_path
+        self._asset_dir = asset_dir or os.path.join(
+            os.path.dirname(os.path.abspath(db_path)) or ".", "lingji_sync_assets"
+        )
+        os.makedirs(self._files_root(), exist_ok=True)
+        os.makedirs(self._staging_root(), exist_ok=True)
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.executescript(SCHEMA)
         self._conn.commit()
         self._seed_catalog_if_empty()
+        # 启动时清理：没有 workflow_assets 实体引用的成品文件（含被旧版本遗漏的删除）、
+        # 以及超过 24 小时未完成的上传暂存。
+        self.cleanup_orphans()
 
     def close(self):
         with self._lock:
@@ -601,6 +678,225 @@ class SyncStore:
             "DELETE FROM change_log WHERE seq <= (SELECT MAX(seq) FROM change_log) - 5000"
         )
 
+    # ---- 资产分片存储 ----
+    # 目录结构：
+    #   <asset_dir>/files/<workflowId>/<fileName>   校验通过的成品文件（与客户端目录同构）
+    #   <asset_dir>/staging/<sha256>/meta.json      上传会话元数据
+    #   <asset_dir>/staging/<sha256>/<index>.chunk  已收到的分片
+    # 成品文件只在整张哈希校验通过后由 os.replace 原子落位，客户端不会读到半成品。
+
+    def _files_root(self):
+        return os.path.join(self._asset_dir, "files")
+
+    def _staging_root(self):
+        return os.path.join(self._asset_dir, "staging")
+
+    def asset_path(self, asset_id):
+        parts = split_asset_id(asset_id)
+        if not parts:
+            return None
+        return os.path.join(self._files_root(), parts[0], parts[1])
+
+    def asset_init(self, asset_id, sha256, size):
+        """创建 / 复用上传会话；返回缺失分片索引，支持断点续传。"""
+        if not split_asset_id(asset_id):
+            raise AssetError(400, "invalid_asset_id", "assetId 必须形如 <workflowId>/<fileName>")
+        if not isinstance(sha256, str) or not _SHA256_RE.match(sha256):
+            raise AssetError(400, "invalid_sha256", "sha256 必须是 64 位小写十六进制")
+        if isinstance(size, bool) or not isinstance(size, int) or size < 0 or size > ASSET_MAX_SIZE:
+            raise AssetError(400, "invalid_size", "size 超出允许范围")
+        upload_id = sha256
+        stage = os.path.join(self._staging_root(), upload_id)
+        chunk_count = (size + ASSET_CHUNK_SIZE - 1) // ASSET_CHUNK_SIZE
+        with self._lock:
+            os.makedirs(stage, exist_ok=True)
+            meta = {
+                "assetId": asset_id,
+                "sha256": sha256,
+                "size": size,
+                "chunkSize": ASSET_CHUNK_SIZE,
+                "chunks": chunk_count,
+                "createdAt": now_ms(),
+            }
+            with open(os.path.join(stage, "meta.json"), "w", encoding="utf-8") as fp:
+                json.dump(meta, fp, ensure_ascii=False)
+            missing = []
+            for index in range(chunk_count):
+                path = os.path.join(stage, "%d.chunk" % index)
+                expected = min(ASSET_CHUNK_SIZE, size - index * ASSET_CHUNK_SIZE)
+                if not (os.path.isfile(path) and os.path.getsize(path) == expected):
+                    missing.append(index)
+            return {
+                "ok": True,
+                "uploadId": upload_id,
+                "chunkSize": ASSET_CHUNK_SIZE,
+                "size": size,
+                "missing": missing,
+            }
+
+    def _read_upload_meta(self, upload_id):
+        if not isinstance(upload_id, str) or not _SHA256_RE.match(upload_id):
+            raise AssetError(400, "invalid_upload", "uploadId 非法")
+        stage = os.path.join(self._staging_root(), upload_id)
+        meta_path = os.path.join(stage, "meta.json")
+        if not os.path.isfile(meta_path):
+            raise AssetError(404, "upload_not_found", "上传会话不存在或已过期")
+        try:
+            with open(meta_path, "r", encoding="utf-8") as fp:
+                return stage, json.load(fp)
+        except (ValueError, OSError):
+            raise AssetError(404, "upload_not_found", "上传会话元数据损坏")
+
+    def asset_put_chunk(self, upload_id, index, body, chunk_sha=None):
+        """写入单个分片；长度与可选片级哈希不符时拒绝，不覆盖已有分片。"""
+        with self._lock:
+            stage, meta = self._read_upload_meta(upload_id)
+            size = int(meta["size"])
+            count = int(meta["chunks"])
+            if index < 0 or index >= count:
+                raise AssetError(400, "invalid_index", "分片索引超出范围")
+            expected = min(ASSET_CHUNK_SIZE, size - index * ASSET_CHUNK_SIZE)
+            if len(body) != expected:
+                raise AssetError(400, "chunk_size_mismatch", "分片长度不符",
+                                 {"expected": expected, "actual": len(body)})
+            if chunk_sha:
+                actual = hashlib.sha256(body).hexdigest()
+                if chunk_sha != actual:
+                    raise AssetError(422, "chunk_hash_mismatch", "分片哈希不符",
+                                     {"expected": chunk_sha, "actual": actual})
+            tmp = os.path.join(stage, ".%d.part" % index)
+            with open(tmp, "wb") as fp:
+                fp.write(body)
+            os.replace(tmp, os.path.join(stage, "%d.chunk" % index))
+            return {"ok": True, "index": index, "received": index + 1}
+
+    def asset_complete(self, upload_id):
+        """收齐分片后串流拼接并校验整张 sha256；通过才原子落位，失败清空暂存。
+
+        哈希不符时返回 422 且不落库；暂存被清空，客户端重试即整张重传。
+        网络中断导致缺片时返回 400 incomplete（暂存保留，下一次 init 会给出 missing）。
+        """
+        with self._lock:
+            stage, meta = self._read_upload_meta(upload_id)
+            size = int(meta["size"])
+            count = int(meta["chunks"])
+            missing = [
+                i for i in range(count)
+                if not os.path.isfile(os.path.join(stage, "%d.chunk" % i))
+            ]
+            if missing:
+                raise AssetError(400, "incomplete", "分片未收齐", {"missing": missing})
+
+            assembled = os.path.join(stage, "assembled.part")
+            digest = hashlib.sha256()
+            written = 0
+            try:
+                with open(assembled, "wb") as out:
+                    for index in range(count):
+                        with open(os.path.join(stage, "%d.chunk" % index), "rb") as fp:
+                            while True:
+                                buf = fp.read(1024 * 1024)
+                                if not buf:
+                                    break
+                                digest.update(buf)
+                                out.write(buf)
+                                written += len(buf)
+                actual = digest.hexdigest()
+                if actual != meta["sha256"] or written != size:
+                    shutil.rmtree(stage, ignore_errors=True)
+                    raise AssetError(422, "hash_mismatch", "整张资产 sha256 校验失败",
+                                     {"expected": meta["sha256"], "actual": actual, "size": written})
+                target = self.asset_path(meta["assetId"])
+                if not target:
+                    raise AssetError(400, "invalid_asset_id", "assetId 非法")
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                os.replace(assembled, target)
+            finally:
+                if os.path.isfile(assembled):
+                    run_quietly(os.remove, assembled)
+            shutil.rmtree(stage, ignore_errors=True)
+            return {
+                "ok": True,
+                "assetId": meta["assetId"],
+                "sha256": meta["sha256"],
+                "size": size,
+            }
+
+    def readiness(self, asset_id):
+        """返回已落位成品文件的路径；不存在返回 None。"""
+        path = self.asset_path(asset_id)
+        return path if path and os.path.isfile(path) else None
+
+    def _delete_asset_files(self, asset_id):
+        path = self.asset_path(asset_id)
+        if path and os.path.isfile(path):
+            run_quietly(os.remove, path)
+            run_quietly(os.rmdir, os.path.dirname(path))
+        self._purge_staging_for(asset_id)
+
+    def _delete_workflow_assets(self, workflow_id):
+        if not _SAFE_ASSET_PART.match(workflow_id or "") or workflow_id in (".", ".."):
+            return
+        shutil.rmtree(os.path.join(self._files_root(), workflow_id), ignore_errors=True)
+        self._purge_staging_for(workflow_id + "/")
+
+    def _purge_staging_for(self, asset_id_or_prefix):
+        staging = self._staging_root()
+        if not os.path.isdir(staging):
+            return
+        for name in os.listdir(staging):
+            stage = os.path.join(staging, name)
+            meta_path = os.path.join(stage, "meta.json")
+            try:
+                with open(meta_path, "r", encoding="utf-8") as fp:
+                    asset_id = json.load(fp).get("assetId") or ""
+            except (OSError, ValueError):
+                continue
+            if asset_id == asset_id_or_prefix.rstrip("/") or asset_id.startswith(asset_id_or_prefix):
+                shutil.rmtree(stage, ignore_errors=True)
+
+    def cleanup_orphans(self):
+        """删除没有实体引用的成品文件与过期上传暂存；启动及清表 / 删除实体后调用。"""
+        with self._lock:
+            try:
+                self._cleanup_orphans_locked()
+            except Exception as exc:  # noqa: BLE001 - 清理失败不影响同步
+                print("[asset] cleanup failed: %s" % exc, flush=True)
+
+    def _cleanup_orphans_locked(self):
+        cur = self._conn.cursor()
+        cur.execute("SELECT id FROM entities WHERE tbl='agent_workflows'")
+        workflow_ids = {row[0] for row in cur.fetchall()}
+        cur.execute("SELECT id FROM entities WHERE tbl='workflow_assets'")
+        # 只保留「资产行存在且其工作流仍存在」的文件：工作流没了但资产墓碑尚未到达时
+        # 也不会留下永远没人引用的图片。
+        keep = {
+            row[0] for row in cur.fetchall()
+            if isinstance(row[0], str) and row[0].split("/", 1)[0] in workflow_ids
+        }
+        root = self._files_root()
+        for workflow_id in os.listdir(root) if os.path.isdir(root) else []:
+            wf_dir = os.path.join(root, workflow_id)
+            if not os.path.isdir(wf_dir):
+                continue
+            for name in os.listdir(wf_dir):
+                if "%s/%s" % (workflow_id, name) not in keep:
+                    run_quietly(os.remove, os.path.join(wf_dir, name))
+            run_quietly(os.rmdir, wf_dir)
+
+        staging = self._staging_root()
+        cutoff = now_ms() - ASSET_STAGING_TTL_MS
+        for name in os.listdir(staging) if os.path.isdir(staging) else []:
+            stage = os.path.join(staging, name)
+            created = 0
+            try:
+                with open(os.path.join(stage, "meta.json"), "r", encoding="utf-8") as fp:
+                    created = int(json.load(fp).get("createdAt") or 0)
+            except (OSError, ValueError):
+                pass
+            if created < cutoff:
+                shutil.rmtree(stage, ignore_errors=True)
+
     # 信息岛：App「覆盖云端数据」——清空指定同步表的实体与墓碑，再推进一次 rev
     def reset(self, tables: list, device: str = "") -> dict:
         """清空指定同步表在云端的实体与墓碑，并推进一次 rev（覆盖云端数据用）。
@@ -632,6 +928,8 @@ class SyncStore:
                     cur.execute("DELETE FROM entities WHERE tbl=?", (tbl,))
                     cur.execute("DELETE FROM tombstones WHERE tbl=?", (tbl,))
                 self._conn.commit()
+                # 清空工作流相关表后，没有实体引用的分片文件即孤儿，立即回收
+                self._cleanup_orphans_locked()
                 return {"rev": rev, "tables": allowed}
             except Exception:
                 self._conn.rollback()
@@ -807,6 +1105,10 @@ class SyncStore:
                 cur.execute("DELETE FROM entities WHERE tbl=? AND id=?", (tbl, rid))
                 self._log_change(cur, rev, tbl, rid, "delete", "admin", label)
                 self._conn.commit()
+                if tbl == "agent_workflows":
+                    self._delete_workflow_assets(rid)
+                elif tbl == "workflow_assets":
+                    self._delete_asset_files(rid)
                 return {"ok": True, "rev": rev, "tbl": tbl, "id": rid}
             except Exception:
                 self._conn.rollback()
@@ -835,6 +1137,8 @@ class SyncStore:
                 cur.execute("DELETE FROM tombstones WHERE tbl=?", (tbl,))
                 deleted_tombstones = cur.rowcount
                 self._conn.commit()
+                if tbl in ("agent_workflows", "workflow_assets"):
+                    self._cleanup_orphans_locked()
                 return {
                     "ok": True,
                     "rev": rev,
@@ -954,6 +1258,11 @@ class SyncStore:
                         (tbl, rid, deleted_at, device_id, rev),
                     )
                     cur.execute("DELETE FROM entities WHERE tbl=? AND id=?", (tbl, rid))
+                    # 二进制资产与实体生命周期绑定：删工作流连带其资产目录，删资产删单文件。
+                    if tbl == "agent_workflows":
+                        self._delete_workflow_assets(rid)
+                    elif tbl == "workflow_assets":
+                        self._delete_asset_files(rid)
                     self._log_change(cur, rev, tbl, rid, "delete", device_id, label)
 
                 # ---- 3. 取出 lastRev 之后、本轮推送之前的变更 ----
@@ -1463,6 +1772,44 @@ class SyncHandler(BaseHTTPRequestHandler):
             except Exception as exc:  # noqa: BLE001
                 return self._send_json(500, {"ok": False, "error": str(exc)})
             return self._send_json(404, {"ok": False, "error": "not found"})
+        if path == "/api/asset":
+            if not self._authorized():
+                return self._send_json(401, {"ok": False, "error": "unauthorized"})
+            asset_id = query.get("id", [""])[0]
+            file_path = self.store.readiness(asset_id)
+            if not file_path:
+                return self._send_json(404, {"ok": False, "error": "asset_not_found"})
+            total = os.path.getsize(file_path)
+            try:
+                offset = int(query.get("offset", ["0"])[0])
+                length = int(query.get("length", ["-1"])[0])
+            except ValueError:
+                return self._send_json(400, {"ok": False, "error": "invalid offset/length"})
+            if offset < 0 or offset > total:
+                return self._send_json(400, {"ok": False, "error": "invalid offset"})
+            if length < 0 or offset + length > total:
+                length = total - offset
+            code = 200 if offset == 0 and length == total else 206
+            self.send_response(code)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(length))
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Range", "bytes %d-%d/%d"
+                             % (offset, offset + length - 1, total) if total else "bytes */0")
+            self.end_headers()
+            try:
+                with open(file_path, "rb") as fp:
+                    fp.seek(offset)
+                    remaining = length
+                    while remaining > 0:
+                        buf = fp.read(min(256 * 1024, remaining))
+                        if not buf:
+                            break
+                        self.wfile.write(buf)
+                        remaining -= len(buf)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
         if path == "/api/ping":
             if not self._authorized():
                 return self._send_json(401, {"ok": False, "error": "unauthorized"})
@@ -1480,6 +1827,37 @@ class SyncHandler(BaseHTTPRequestHandler):
                 known = int(raw_version)
             return self._send_json(200, self.store.catalog(known))
         self._send_json(404, {"ok": False, "error": "not found"})
+
+    def do_PUT(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        query = parse_qs(parsed.query)
+        if path != "/api/asset/chunk":
+            return self._send_json(404, {"ok": False, "error": "not found"})
+        if not self._authorized():
+            return self._send_json(401, {"ok": False, "error": "unauthorized"})
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = -1
+        # 单分片固定 4 MB，只留 1 MB 余量，防止把整张图塞进单个分片请求
+        if length < 0 or length > ASSET_CHUNK_SIZE + 1024 * 1024:
+            return self._send_json(400, {"ok": False, "error": "bad content length"})
+        body = self.rfile.read(length)
+        upload_id = query.get("uploadId", [""])[0]
+        try:
+            index = int(query.get("index", ["-1"])[0])
+        except ValueError:
+            index = -1
+        try:
+            result = self.store.asset_put_chunk(
+                upload_id, index, body, self.headers.get("X-Chunk-Sha256"))
+        except AssetError as exc:
+            return self._send_json(exc.status, dict(
+                {"ok": False, "error": exc.code, "message": str(exc)}, **exc.extra))
+        except Exception as exc:  # noqa: BLE001
+            return self._send_json(500, {"ok": False, "error": str(exc)})
+        return self._send_json(200, result)
 
     def do_POST(self):
         path = urlparse(self.path).path
@@ -1500,6 +1878,29 @@ class SyncHandler(BaseHTTPRequestHandler):
             except Exception as exc:  # noqa: BLE001
                 return self._send_json(500, {"ok": False, "error": str(exc)})
             print("[%s] admin %s -> %s" % (now_ms(), path.rsplit("/", 1)[-1], result), flush=True)
+            return self._send_json(200, result)
+        if path in ("/api/asset/init", "/api/asset/complete"):
+            if not self._authorized():
+                return self._send_json(401, {"ok": False, "error": "unauthorized"})
+            payload = self._read_json_body()
+            if payload is None:
+                return
+            if not isinstance(payload, dict):
+                return self._send_json(400, {"ok": False, "error": "invalid json"})
+            try:
+                if path == "/api/asset/init":
+                    result = self.store.asset_init(
+                        str(payload.get("assetId") or ""),
+                        str(payload.get("sha256") or ""),
+                        payload.get("size"),
+                    )
+                else:
+                    result = self.store.asset_complete(str(payload.get("uploadId") or ""))
+            except AssetError as exc:
+                return self._send_json(exc.status, dict(
+                    {"ok": False, "error": exc.code, "message": str(exc)}, **exc.extra))
+            except Exception as exc:  # noqa: BLE001 - 服务器不应因单请求崩溃
+                return self._send_json(500, {"ok": False, "error": str(exc)})
             return self._send_json(200, result)
         if path not in ("/api/sync", "/api/sync/reset"):
             return self._send_json(404, {"ok": False, "error": "not found"})
@@ -1567,6 +1968,8 @@ def main():
     parser.add_argument("--host", default="0.0.0.0", help="监听地址（默认 0.0.0.0）")
     parser.add_argument("--port", type=int, default=8765, help="监听端口（默认 8765）")
     parser.add_argument("--db", default="lingji_sync.db", help="SQLite 数据文件路径")
+    parser.add_argument("--assets", default=None,
+                        help="资产文件目录（默认与数据库同级的 lingji_sync_assets）")
     parser.add_argument("--token", default=None, help="可选访问令牌；设置后客户端必须携带")
     parser.add_argument("--dump-catalog", metavar="FILE",
                         help="导出模型目录到 JSON 后退出（不启动服务），用于编辑前取现状")
@@ -1574,7 +1977,7 @@ def main():
                         help="用 JSON 整表覆盖模型目录（版本 +1）后退出，不启动服务")
     args = parser.parse_args()
 
-    store = SyncStore(args.db)
+    store = SyncStore(args.db, asset_dir=args.assets)
 
     if args.dump_catalog:
         data = store.catalog()

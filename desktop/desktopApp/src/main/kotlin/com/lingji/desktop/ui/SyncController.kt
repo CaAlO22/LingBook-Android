@@ -24,6 +24,9 @@ class SyncController(
     private val repository: SyncRepository,
     private val store: LibraryStore,
     private val scope: CoroutineScope,
+    /** 内嵌同步服务的启动结果说明；null 表示本次未启动（如自动化模式）。 */
+    private val embeddedStatus: String? = null,
+    private val afterSync: () -> Unit = {},
 ) {
 
     data class UiState(
@@ -35,6 +38,7 @@ class SyncController(
         val lastResult: SyncResult? = null,
         val lastRev: Long,
         val lastSyncAt: Long,
+        val serverStatus: String? = null,
     )
 
     private val _state = MutableStateFlow(
@@ -43,6 +47,7 @@ class SyncController(
             deviceId = configStore.deviceId,
             lastRev = configStore.lastRev,
             lastSyncAt = configStore.lastSyncAt,
+            serverStatus = embeddedStatus,
         )
     )
     val state: StateFlow<UiState> = _state.asStateFlow()
@@ -61,6 +66,10 @@ class SyncController(
     }
 
     fun setNotes(enabled: Boolean) = updateConfig { it.copy(syncNotes = enabled) }
+
+    fun setWorkflows(enabled: Boolean) = updateConfig { it.copy(syncWorkflows = enabled) }
+
+    fun setChat(enabled: Boolean) = updateConfig { it.copy(syncChat = enabled) }
 
     fun setModels(enabled: Boolean) = updateConfig { it.copy(syncModels = enabled) }
 
@@ -103,6 +112,7 @@ class SyncController(
                 runCatching { block() }.getOrElse { SyncResult.Error(it.message ?: it.javaClass.simpleName) }
             }
             withContext(Dispatchers.IO) { store.reload() }
+            afterSync()
             _state.update {
                 it.copy(
                     syncing = false,

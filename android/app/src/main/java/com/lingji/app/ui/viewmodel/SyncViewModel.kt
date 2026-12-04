@@ -21,9 +21,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
-/** 云同步设置表单的 UI 状态（端口以字符串编辑）。三类内容各自独立开关。 */
+/** 云同步设置表单的 UI 状态（端口以字符串编辑）。各类内容各自独立开关。 */
 data class SyncConfigUiState(
     val syncNotes: Boolean = false,
+    val syncWorkflows: Boolean = false,
+    val syncChat: Boolean = false,
     val syncModels: Boolean = false,
     val syncTokens: Boolean = false,
     val host: String = "",
@@ -33,7 +35,8 @@ data class SyncConfigUiState(
     val deviceId: String = ""
 ) {
     /** 任一类别开启即可执行同步。 */
-    val anyEnabled: Boolean get() = syncNotes || syncModels || syncTokens
+    val anyEnabled: Boolean
+        get() = syncNotes || syncWorkflows || syncChat || syncModels || syncTokens
 }
 
 /** 局域网扫描的界面状态。 */
@@ -56,6 +59,8 @@ class SyncViewModel @Inject constructor(
     private val _config = MutableStateFlow(
         SyncConfigUiState(
             syncNotes = configStore.syncNotes,
+            syncWorkflows = configStore.syncWorkflows,
+            syncChat = configStore.syncChat,
             syncModels = configStore.syncModels,
             syncTokens = configStore.syncTokens,
             host = configStore.host,
@@ -86,6 +91,20 @@ class SyncViewModel @Inject constructor(
     fun setSyncNotes(enabled: Boolean) {
         val wasOn = _config.value.syncNotes
         _config.value = _config.value.copy(syncNotes = enabled)
+        persist()
+        onCategoryToggled(wasOn, enabled)
+    }
+
+    fun setSyncWorkflows(enabled: Boolean) {
+        val wasOn = _config.value.syncWorkflows
+        _config.value = _config.value.copy(syncWorkflows = enabled)
+        persist()
+        onCategoryToggled(wasOn, enabled)
+    }
+
+    fun setSyncChat(enabled: Boolean) {
+        val wasOn = _config.value.syncChat
+        _config.value = _config.value.copy(syncChat = enabled)
         persist()
         onCategoryToggled(wasOn, enabled)
     }
@@ -246,6 +265,8 @@ class SyncViewModel @Inject constructor(
         val c = _config.value
         configStore.saveConfig(
             syncNotes = c.syncNotes,
+            syncWorkflows = c.syncWorkflows,
+            syncChat = c.syncChat,
             syncModels = c.syncModels,
             syncTokens = c.syncTokens,
             host = c.host,

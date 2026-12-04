@@ -17,7 +17,15 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -39,6 +47,12 @@ fun SyncScreen(
     onClose: () -> Unit,
 ) {
     val config = syncState.config
+    var confirmModels by remember { mutableStateOf(false) }
+    if (confirmModels) AlertDialog(onDismissRequest = { confirmModels = false },
+        title = { Text("开启模型配置同步？") },
+        text = { Text("会把全部模型配置及 API Key／环境变量名传给已配置的同步服务器和其他设备。环境变量的值不会上传，其他设备需自行设置该变量。请只使用可信的同步服务器。") },
+        confirmButton = { TextButton(onClick = { sync.setModels(true); confirmModels = false }) { Text("开启") } },
+        dismissButton = { TextButton(onClick = { confirmModels = false }) { Text("取消") } })
     Column(
         Modifier.fillMaxSize().background(Paper).padding(horizontal = 28.dp, vertical = 22.dp)
             .verticalScroll(rememberScrollState())
@@ -58,9 +72,17 @@ fun SyncScreen(
         }
 
         Spacer(Modifier.height(16.dp))
+        if (syncState.serverStatus != null) {
+            Text(
+                syncState.serverStatus,
+                fontSize = 12.sp,
+                color = if (syncState.serverStatus.contains("失败")) Color(0xFFB45309) else Color(0xFF047857),
+            )
+            Spacer(Modifier.height(12.dp))
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
             Column(Modifier.weight(1f)) {
-                SyncFieldLabel("服务器地址（Python v4 服务端）")
+                SyncFieldLabel("服务器地址（内嵌 v6 服务默认 127.0.0.1，可改为外部服务）")
                 NativeImeTextField(
                     value = config.host,
                     onValueChange = sync::setHost,
@@ -83,23 +105,21 @@ fun SyncScreen(
             }
             Column(Modifier.weight(1f)) {
                 SyncFieldLabel("访问令牌（可留空）")
-                NativeImeTextField(
-                    value = config.token,
-                    onValueChange = sync::setToken,
-                    ownerWindow = ownerWindow,
-                    singleLine = true,
-                    placeholder = "与启动服务端的 --token 一致",
-                    height = 42.dp,
-                )
+                OutlinedTextField(value = config.token, onValueChange = sync::setToken,
+                    singleLine = true, visualTransformation = PasswordVisualTransformation(),
+                    enabled = !syncState.syncing, modifier = Modifier.fillMaxWidth())
             }
         }
 
         Spacer(Modifier.height(14.dp))
         SyncFieldLabel("同步内容")
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             SyncChip("笔记数据", config.syncNotes) { sync.setNotes(!config.syncNotes) }
-            SyncChip("模型配置", config.syncModels) { sync.setModels(!config.syncModels) }
-            SyncChip("访问令牌", config.syncTokens) { sync.setTokens(!config.syncTokens) }
+            SyncChip("工作流", config.syncWorkflows) { sync.setWorkflows(!config.syncWorkflows) }
+            SyncChip("对话", config.syncChat) { sync.setChat(!config.syncChat) }
+            SyncChip("模型配置", config.syncModels) {
+                if (!syncState.syncing) { if (config.syncModels) sync.setModels(false) else confirmModels = true }
+            }
         }
 
         Spacer(Modifier.height(16.dp))
@@ -149,7 +169,8 @@ fun SyncScreen(
             Text(
                 "Last-Write-Wins：同一条记录按 updatedAt 比较，较新者胜出；" +
                     "删除墓碑的 deletedAt ≥ 记录 updatedAt 时删除胜出。\n" +
-                    "同步前先比对服务端协议版本，低于本端（v4）时拒绝上传任何数据。",
+                    "工作流图片走 v6 分片通道（4 MB/片，整张 sha256 校验）；" +
+                    "同步前先比对服务端协议版本，低于本端（v6）时拒绝上传任何数据。",
                 fontSize = 12.sp,
                 color = InkSoft,
                 lineHeight = 19.sp,

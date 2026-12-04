@@ -1,0 +1,384 @@
+!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>灵记 · 云同步管理台</title>
+<style>
+:root{
+  --bg:#f5f6f8;--panel:#ffffff;--text:#1b1e23;--muted:#6b7280;--border:#e4e7ec;
+  --accent:#3b6ef0;--accent-soft:#e8eefe;--danger:#d64545;--danger-soft:#fdecec;--chip:#eef1f6;
+}
+@media (prefers-color-scheme: dark){
+  :root{
+    --bg:#141619;--panel:#1c1f23;--text:#e7e9ec;--muted:#98a0aa;--border:#2a2f36;
+    --accent:#6f9bff;--accent-soft:#20293c;--danger:#ff7070;--danger-soft:#3a2222;--chip:#23282f;
+  }
+}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{background:var(--bg);color:var(--text);font:14px/1.55 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+header{position:sticky;top:0;z-index:9;display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:12px 20px;background:var(--panel);border-bottom:1px solid var(--border)}
+header h1{margin:0;font-size:15px;font-weight:600;letter-spacing:.3px}
+header .sub{color:var(--muted);font-size:12px}
+header .spacer{flex:1}
+input,select,button{font:inherit;color:inherit}
+input,select{background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:7px 10px;outline:none}
+input:focus,select:focus{border-color:var(--accent)}
+button{cursor:pointer;border:1px solid var(--border);background:var(--panel);border-radius:8px;padding:7px 12px}
+button:hover{border-color:var(--accent)}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+button.danger{color:var(--danger)}
+button.danger:hover{background:var(--danger-soft);border-color:var(--danger)}
+button:disabled{opacity:.45;cursor:not-allowed}
+main{max-width:1080px;margin:0 auto;padding:18px 20px 40px}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:12px 14px}
+.card .k{color:var(--muted);font-size:12px}
+.card .v{margin-top:4px;font-size:20px;font-weight:600}
+section{margin-top:18px}
+section h2{margin:0 0 8px;font-size:13px;color:var(--muted);font-weight:600}
+.chips{display:flex;flex-wrap:wrap;gap:8px}
+.chip{display:inline-flex;align-items:center;gap:8px;background:var(--panel);border:1px solid var(--border);border-radius:999px;padding:6px 12px;cursor:pointer}
+.chip.on{background:var(--accent-soft);border-color:var(--accent);color:var(--accent)}
+.chip .n{color:var(--muted);font-size:12px}
+.chip.on .n{color:inherit;opacity:.8}
+.toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px}
+.toolbar .spacer{flex:1}
+.tabs{display:flex;border:1px solid var(--border);border-radius:8px;overflow:hidden}
+.tabs button{border:0;border-radius:0;background:transparent}
+.tabs button.on{background:var(--accent-soft);color:var(--accent)}
+.list{display:flex;flex-direction:column;gap:8px;margin-top:8px}
+.item{background:var(--panel);border:1px solid var(--border);border-radius:10px}
+.item>summary{display:flex;gap:10px;align-items:center;padding:10px 12px;cursor:pointer;list-style:none}
+.item>summary::-webkit-details-marker{display:none}
+.tag{font-size:12px;background:var(--chip);border-radius:6px;padding:2px 7px;color:var(--muted);flex:none}
+.mono{font-family:ui-monospace,Consolas,monospace;font-size:12px}
+.grow{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.meta{color:var(--muted);font-size:12px;white-space:nowrap}
+.item pre{margin:0;padding:10px 12px;border-top:1px solid var(--border);overflow:auto;max-height:340px;font-family:ui-monospace,Consolas,monospace;font-size:12px}
+.item .actions{padding:0 12px 10px}
+.item .actions button{padding:5px 10px;font-size:12px}
+.item .parsed{padding:8px 12px;color:var(--muted);font-size:12px;border-top:1px solid var(--border);word-break:break-all}
+.act{font-size:12px;font-weight:600;border-radius:6px;padding:2px 8px;flex:none}
+.act.add{background:#e6f7ed;color:#1a7f45}
+.act.update{background:var(--accent-soft);color:var(--accent)}
+.act.delete{background:var(--danger-soft);color:var(--danger)}
+@media (prefers-color-scheme: dark){.act.add{background:#173326;color:#4ade80}}
+.empty{padding:28px;text-align:center;color:var(--muted);background:var(--panel);border:1px dashed var(--border);border-radius:10px}
+.pager{display:flex;gap:10px;align-items:center;justify-content:flex-end;margin-top:12px;color:var(--muted);font-size:12px}
+#status{font-size:12px;color:var(--muted);min-height:18px}
+#status.err{color:var(--danger)}
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>灵记 · 云同步管理台</h1>
+    <div class="sub" id="conn">未连接</div>
+  </div>
+  <div class="spacer"></div>
+  <input id="token" type="password" placeholder="访问令牌（可选）" autocomplete="off" style="width:180px">
+  <button id="saveToken">保存令牌</button>
+  <button class="primary" id="refresh">刷新</button>
+</header>
+<main>
+  <div class="cards" id="cards"></div>
+
+  <section>
+    <h2>同步表</h2>
+    <div class="chips" id="chips"></div>
+  </section>
+
+  <section>
+    <h2>数据</h2>
+    <div class="toolbar">
+      <div class="tabs">
+        <button id="tabEntities" class="on">实体</button>
+        <button id="tabTombstones">墓碑</button>
+        <button id="tabChanges">变更日志</button>
+      </div>
+      <input id="q" placeholder="搜索 id / 名称" style="width:220px">
+      <button id="search">搜索</button>
+      <button id="clearSearch">清除筛选</button>
+      <div class="spacer"></div>
+      <select id="limit">
+        <option value="20">每页 20</option>
+        <option value="50">每页 50</option>
+        <option value="100">每页 100</option>
+      </select>
+      <button class="danger" id="clearTable" disabled>清空当前表</button>
+    </div>
+    <div id="status"></div>
+    <div class="list" id="list"></div>
+    <div class="pager">
+      <button id="prev">上一页</button>
+      <span id="pageInfo"></span>
+      <button id="next">下一页</button>
+    </div>
+  </section>
+</main>
+<script>
+const $ = (s) => document.querySelector(s);
+const state = { tab: 'entities', tbl: '', q: '', offset: 0, limit: 20, total: 0, busy: false, overview: null };
+let token = localStorage.getItem('lingji_admin_token') || '';
+$('#token').value = token;
+
+function el(tag, cls, text) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text !== undefined && text !== null) n.textContent = String(text);
+  return n;
+}
+function fmtBytes(n) {
+  if (!n) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let i = 0, v = n;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return (i === 0 ? v : v.toFixed(1)) + ' ' + units[i];
+}
+function fmtTime(ms) {
+  if (!ms) return '-';
+  return new Date(ms).toLocaleString('zh-CN', { hour12: false });
+}
+function setStatus(msg, isErr) {
+  const n = $('#status');
+  n.textContent = msg || '';
+  n.className = isErr ? 'err' : '';
+}
+
+async function api(path, opts) {
+  const o = Object.assign({}, opts || {});
+  o.headers = Object.assign({ 'Authorization': 'Bearer ' + token }, o.headers || {});
+  const res = await fetch(path, o);
+  let data = null;
+  try { data = await res.json(); } catch (e) { data = null; }
+  if (res.status === 401) throw new Error('需要访问令牌：请在右上角填写后点「保存令牌」');
+  if (!res.ok || !data || data.ok === false) {
+    throw new Error((data && data.error) || ('HTTP ' + res.status));
+  }
+  return data;
+}
+
+function renderChips() {
+  const d = state.overview;
+  if (!d) return;
+  const chips = $('#chips');
+  chips.textContent = '';
+  const all = el('button', 'chip' + (state.tbl ? '' : ' on'), '全部');
+  all.appendChild(el('span', 'n', d.entities + ' 实体'));
+  all.addEventListener('click', () => {
+    state.tbl = '';
+    state.offset = 0;
+    $('#clearTable').disabled = true;
+    renderChips();
+    loadList();
+  });
+  chips.appendChild(all);
+  for (const t of d.tables) {
+    const b = el('button', 'chip' + (state.tbl === t.tbl ? ' on' : ''), t.tbl);
+    b.appendChild(el('span', 'n', t.entities + ' 实体 / ' + t.tombstones + ' 墓碑'));
+    b.addEventListener('click', () => {
+      state.tbl = state.tbl === t.tbl ? '' : t.tbl;
+      state.offset = 0;
+      $('#clearTable').disabled = state.tab === 'changes' || !state.tbl;
+      renderChips();
+      loadList();
+    });
+    chips.appendChild(b);
+  }
+}
+
+async function loadOverview() {
+  const d = await api('/api/admin/overview');
+  state.overview = d;
+  const cards = $('#cards');
+  cards.textContent = '';
+  const items = [
+    ['同步游标 rev', d.rev],
+    ['实体总数', d.entities],
+    ['墓碑总数', d.tombstones],
+    ['模型目录版本', 'v' + d.catalogVersion],
+    ['协议版本', 'v' + d.schemaVersion],
+    ['数据库体积', fmtBytes(d.dbBytes)]
+  ];
+  for (const pair of items) {
+    const c = el('div', 'card');
+    c.appendChild(el('div', 'k', pair[0]));
+    c.appendChild(el('div', 'v', pair[1]));
+    cards.appendChild(c);
+  }
+  renderChips();
+  $('#conn').textContent = '已连接 · ' + location.host + ' · ' + new Date().toLocaleTimeString('zh-CN', { hour12: false });
+}
+
+function actionLabel(a) {
+  return a === 'add' ? '新增' : a === 'update' ? '更新' : a === 'delete' ? '删除' : a;
+}
+
+function renderList(rows) {
+  const list = $('#list');
+  list.textContent = '';
+  if (!rows.length) {
+    list.appendChild(el('div', 'empty', (state.q || state.tbl) ? '没有匹配的数据' : '暂无数据'));
+    return;
+  }
+  for (const row of rows) {
+    const item = el('details', 'item');
+    const summary = el('summary');
+    summary.appendChild(el('span', 'tag', row.tbl));
+
+    if (state.tab === 'changes') {
+      summary.appendChild(el('span', 'act ' + row.action, actionLabel(row.action)));
+      summary.appendChild(el('span', 'grow', row.label || row.id));
+      summary.appendChild(el('span', 'meta',
+        'rev ' + row.rev + ' · ' + fmtTime(row.at) + (row.device ? ' · ' + row.device : '')));
+      item.appendChild(summary);
+      item.appendChild(el('pre', 'mono',
+        '实体 id: ' + row.id + '\\n类型: ' + row.tbl + '\\n操作: ' + actionLabel(row.action) +
+        '\\n设备: ' + (row.device || '-') + '\\n时间: ' + fmtTime(row.at) + '\\nrev: ' + row.rev));
+      list.appendChild(item);
+      continue;
+    }
+
+    if (state.tab === 'entities') {
+      summary.appendChild(el('span', 'grow', row.label || row.id));
+      summary.appendChild(el('span', 'meta', 'rev ' + row.rev + ' · ' + fmtTime(row.updatedAt)));
+      item.appendChild(summary);
+      item.appendChild(el('div', 'parsed',
+        'id ' + row.id + ' · 设备 ' + (row.device || '-')));
+      item.appendChild(el('pre', 'mono', JSON.stringify(row.data, null, 2)));
+      const actions = el('div', 'actions');
+      const del = el('button', 'danger', '删除此实体');
+      del.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        if (!confirm('确定删除 ' + row.tbl + ' / ' + row.id + ' ？\\n将写入墓碑，客户端下次同步会同步删除。')) return;
+        api('/api/admin/delete_entity', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ tbl: row.tbl, id: row.id })
+        }).then(() => {
+          setStatus('已删除 ' + row.id);
+          return loadOverview();
+        }).then(loadList).catch((e) => setStatus(e.message, true));
+      });
+      actions.appendChild(del);
+      item.appendChild(actions);
+    } else {
+      summary.appendChild(el('span', 'mono grow', row.id));
+      summary.appendChild(el('span', 'meta', 'rev ' + row.rev + ' · 删除于 ' + fmtTime(row.deletedAt)));
+      item.appendChild(summary);
+      item.appendChild(el('pre', 'mono',
+        '设备: ' + (row.device || '-') + '\\n删除时间: ' + fmtTime(row.deletedAt) + '\\nrev: ' + row.rev));
+    }
+    list.appendChild(item);
+  }
+}
+
+async function loadList() {
+  if (state.busy) return;
+  state.busy = true;
+  const path = state.tab === 'entities'
+    ? '/api/admin/entities'
+    : state.tab === 'tombstones'
+      ? '/api/admin/tombstones'
+      : '/api/admin/changes';
+  const params = new URLSearchParams();
+  if (state.tbl) params.set('tbl', state.tbl);
+  if (state.q) params.set('q', state.q);
+  params.set('limit', state.limit);
+  params.set('offset', state.offset);
+  try {
+    const d = await api(path + '?' + params.toString());
+    state.total = d.total;
+    renderList(d.rows);
+    const page = Math.floor(state.offset / state.limit) + 1;
+    const pages = Math.max(1, Math.ceil(d.total / state.limit));
+    $('#pageInfo').textContent = '第 ' + page + ' / ' + pages + ' 页 · 共 ' + d.total + ' 条';
+    $('#prev').disabled = state.offset <= 0;
+    $('#next').disabled = state.offset + state.limit >= d.total;
+    setStatus('');
+  } catch (e) {
+    setStatus(e.message, true);
+    $('#list').textContent = '';
+  } finally {
+    state.busy = false;
+  }
+}
+
+function refreshAll() {
+  loadOverview().then(loadList).catch((e) => setStatus(e.message, true));
+}
+
+function switchTab(tab) {
+  state.tab = tab;
+  state.offset = 0;
+  $('#tabEntities').classList.toggle('on', tab === 'entities');
+  $('#tabTombstones').classList.toggle('on', tab === 'tombstones');
+  $('#tabChanges').classList.toggle('on', tab === 'changes');
+  $('#clearTable').disabled = tab === 'changes' || !state.tbl;
+  loadList();
+}
+
+$('#saveToken').addEventListener('click', () => {
+  token = $('#token').value.trim();
+  localStorage.setItem('lingji_admin_token', token);
+  refreshAll();
+});
+$('#refresh').addEventListener('click', refreshAll);
+$('#tabEntities').addEventListener('click', () => switchTab('entities'));
+$('#tabTombstones').addEventListener('click', () => switchTab('tombstones'));
+$('#tabChanges').addEventListener('click', () => switchTab('changes'));
+$('#search').addEventListener('click', () => {
+  state.q = $('#q').value.trim();
+  state.offset = 0;
+  loadList();
+});
+$('#q').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    state.q = $('#q').value.trim();
+    state.offset = 0;
+    loadList();
+  }
+});
+$('#clearSearch').addEventListener('click', () => {
+  state.q = '';
+  state.tbl = '';
+  state.offset = 0;
+  $('#q').value = '';
+  $('#clearTable').disabled = true;
+  renderChips();
+  loadList();
+});
+$('#limit').addEventListener('change', () => {
+  state.limit = parseInt($('#limit').value, 10) || 20;
+  state.offset = 0;
+  loadList();
+});
+$('#prev').addEventListener('click', () => {
+  state.offset = Math.max(0, state.offset - state.limit);
+  loadList();
+});
+$('#next').addEventListener('click', () => {
+  state.offset += state.limit;
+  loadList();
+});
+$('#clearTable').addEventListener('click', () => {
+  const tbl = state.tbl;
+  if (!tbl) return;
+  if (!confirm('确定清空表 ' + tbl + ' 的全部云端数据（实体 + 墓碑）？\\n该操作会推进 rev；客户端本地数据不受影响，但下次同步可能重新上传。')) return;
+  if (!confirm('再次确认：清空 ' + tbl + '，此操作不可撤销。')) return;
+  api('/api/admin/clear_table', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ tbl: tbl })
+  }).then((r) => {
+    setStatus('已清空 ' + tbl + '：删除实体 ' + r.deletedEntities + ' 条、墓碑 ' + r.deletedTombstones + ' 条');
+    return loadOverview();
+  }).then(loadList).catch((e) => setStatus(e.message, true));
+});
+
+refreshAll();
+</script>
+</body>
+</html>

@@ -15,8 +15,14 @@ package com.lingji.core.sync
  */
 object SyncProtocol {
 
-    /** 本端同步数据结构版本。v4：日记新增编辑/摘要失效字段；习惯、印象与审计仍为设备本地。 */
-    const val SCHEMA_VERSION = 4
+    /**
+     * 本端同步数据结构版本。
+     *
+     * v5：新增工作流（agent_workflows / workflow_nodes / workflow_assets）与
+     *     lingent 对话（home_conversations / home_messages），工作流图片以 base64 内嵌；
+     * v6：工作流图片改为元数据行 + 分片二进制通道（/api/asset 接口组），JSON 不再携带大图。
+     */
+    const val SCHEMA_VERSION = 6
 
     /**
      * 加版本号之前的客户端 / 服务器协议按 1 处理。
