@@ -24,7 +24,16 @@ class LingjiAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // 拉模式：不处理事件流
+        // 拉模式：控件树仍在工具调用时主动读取；
+        // 只记录窗口切换，用于 click/pre_click 返回当前页标题与 Activity。
+        if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            val pkg = event.packageName?.toString().orEmpty()
+            // 忽略灵记自己的窗口（悬浮岛/弹窗），否则会把当前页信息覆盖成灵记。
+            if (pkg.isEmpty() || pkg == packageName) return
+            val activity = event.className?.toString().orEmpty()
+            val title = event.text?.firstOrNull { it.isNotBlank() }?.toString().orEmpty()
+            AccessibilityBridge.setWindowInfo(pkg, activity, title)
+        }
     }
 
     override fun onInterrupt() {}

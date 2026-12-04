@@ -9,9 +9,14 @@ import android.view.accessibility.AccessibilityNodeInfo
 import com.google.gson.JsonObject
 import com.lingji.app.data.phone.AccessibilityBridge
 import com.lingji.app.data.phone.AgentOverlayController
+import com.lingji.app.data.phone.InputDisplaySpaceReader
 import com.lingji.app.data.phone.LingjiAccessibilityService
 import com.lingji.app.data.phone.ScreenCaptureManager
+import com.lingji.app.data.repository.SettingsRepository
+import com.lingji.agent.computeruse.ClickTool
+import com.lingji.agent.computeruse.PreClickTool
 import com.lingji.app.domain.tool.Tool
+import com.lingji.app.domain.tool.image.ConversationImageStore
 import com.lingji.app.domain.tool.ToolErrorCode
 import com.lingji.app.domain.tool.buildJsonArray
 import com.lingji.app.domain.tool.buildJsonObject
@@ -26,7 +31,7 @@ import kotlin.coroutines.resume
  * 无障碍屏幕操控工具。所有工具先检查服务连接，未开启时返回
  * ACCESSIBILITY_DISABLED 并引导 open_settings(accessibility)。
  *
- * 操作模式：get_screen 生成带编号的元素快照 → tap/type_text 按编号操作。
+ * 操作模式：get_screen 生成带编号的元素快照 → click/type_text 按编号操作。
  * 界面变化后旧编号失效，需重新 get_screen。
  */
 object ScreenTools {
@@ -37,7 +42,7 @@ object ScreenTools {
     // 快照超过该时长视为失效，避免用户已切换界面后仍按旧编号点击
     private const val SNAPSHOT_MAX_AGE_MS = 120_000L
 
-    private fun snapshotInvalidReason(
+    internal fun snapshotInvalidReason(
         snapshot: AccessibilityBridge.Snapshot,
         service: LingjiAccessibilityService
     ): String? {
@@ -62,24 +67,31 @@ object ScreenTools {
     // 信息岛：屏幕操控前先要屏幕共享权限，未授权时统一由 RequireScreenCapture 弹窗并阻止操作
     fun create(
         captureManager: ScreenCaptureManager,
-        overlayController: AgentOverlayController
-    ): List<Tool> = listOf(
-        GetScreen(),
-        Tap(captureManager, overlayController),
-        TypeText(),
-        Swipe(captureManager, overlayController),
-        GlobalAction()
-    ).map { RequireScreenCapture(it, captureManager) }
+        overlayController: AgentOverlayController,
+        imageStore: ConversationImageStore,
+        settingsRepository: SettingsRepository
+    ): List<Tool> {
+        // click 与 pre_click 共用同一个设备实例，缓存的上一次点击前画面才能回放
+        val device = AndroidPointerDevice(captureManager, overlayController, settingsRepository)
+        return listOf(
+            GetScreen(),
+            ClickTool(device),
+            PreClickTool(device, imageStore),
+            TypeText(),
+            Swipe(captureManager, overlayController),
+            GlobalAction()
+        ).map { RequireScreenCapture(it, captureManager) }
+    }
 
-    private fun disabledError(): String = toolError(
+    internal fun disabledError(): String = toolError(
         ToolErrorCode.ACCESSIBILITY_DISABLED,
         "灵记无障碍服务未开启，无法读取或操控屏幕",
         "suggestion" to "调用 open_settings(page=\"accessibility\") 为用户准备「前往设置」按钮，并说明要在「已下载的服务/应用」中开启「灵记」；按钮需用户自己点击，开启后重试"
     )
 
-    private fun service(): LingjiAccessibilityService? = AccessibilityBridge.service()
+    internal fun service(): LingjiAccessibilityService? = AccessibilityBridge.service()
 
-    private fun nodeLabel(node: AccessibilityNodeInfo): String {
+    internal fun nodeLabel(node: AccessibilityNodeInfo): String {
         val text = node.text?.toString()?.trim().orEmpty()
         if (text.isNotEmpty()) return text
         val desc = node.contentDescription?.toString()?.trim().orEmpty()
@@ -87,10 +99,10 @@ object ScreenTools {
         return node.viewIdResourceName?.substringAfterLast('/') ?: ""
     }
 
-    private fun isEditable(node: AccessibilityNodeInfo): Boolean =
+    internal fun isEditable(node: AccessibilityNodeInfo): Boolean =
         node.isEditable || node.className?.toString()?.contains("EditText") == true
 
-    private suspend fun performGesture(service: LingjiAccessibilityService, path: Path, durationMs: Long): Boolean =
+    internal suspend fun performGesture(service: LingjiAccessibilityService, path: Path, durationMs: Long): Boolean =
         suspendCancellableCoroutine { cont ->
             val gesture = GestureDescription.Builder()
                 .addStroke(GestureDescription.StrokeDescription(path, 0, durationMs))
@@ -111,12 +123,12 @@ object ScreenTools {
             if (!dispatched && cont.isActive) cont.resume(false)
         }
 
-    private fun tapPath(x: Float, y: Float): Path = Path().apply { moveTo(x, y) }
+    internal fun tapPath(x: Float, y: Float): Path = Path().apply { moveTo(x, y) }
 
     private class GetScreen : Tool {
         override val name = "get_screen"
         override val description = "读取当前手机屏幕：返回带编号的可操作元素列表（按钮/输入框/可点击项）和屏幕文本。" +
-            "操控手机前先调用本工具了解界面，再用 tap(编号) / type_text 操作；界面变化后需重新调用。" +
+            "操控手机前先调用本工具了解界面，再用 click(编号) / type_text 操作；界面变化后需重新调用。" +
             "需要灵记无障碍服务已开启。控件树无法描述的界面（游戏/画布）改用 screenshot。"
         override val parameters: JsonObject = buildJsonObject {
             "type" to "object"
@@ -178,79 +190,10 @@ object ScreenTools {
         }
     }
 
-    private class Tap(
-        private val captureManager: ScreenCaptureManager,
-        private val overlayController: AgentOverlayController
-    ) : Tool {
-        override val name = "tap"
-        override val description = "点击屏幕。优先用 index（get_screen 返回的元素编号，从 1 开始）；" +
-            "也可传 x、y 坐标（默认按最近一次 screenshot 的图片像素；从未截图时按屏幕像素），" +
-            "工具会自动换算成屏幕坐标。点击后界面可能变化，需要时重新 get_screen。"
-        override val parameters: JsonObject = buildJsonObject {
-            "type" to "object"
-            "properties" to buildJsonObject {
-                "index" to buildJsonObject { "type" to "integer"; "description" to "get_screen 返回的元素编号（与 x/y 二选一）" }
-                "x" to buildJsonObject { "type" to "integer"; "description" to "横坐标像素（与 y 一起传）" }
-                "y" to buildJsonObject { "type" to "integer"; "description" to "纵坐标像素" }
-            }
-        }
-
-        override suspend fun execute(params: JsonObject): String {
-            val service = service() ?: return disabledError()
-            val index = params.paramInt("index")
-            val x = params.paramInt("x")
-            val y = params.paramInt("y")
-            if (index != null) {
-                val snapshot = AccessibilityBridge.snapshot()
-                    ?: return toolError(ToolErrorCode.INVALID_PARAMETER, "还没有屏幕快照", "suggestion" to "先调用 get_screen")
-                snapshotInvalidReason(snapshot, service)?.let { return it }
-                if (index < 1 || index > snapshot.nodes.size) {
-                    return toolError(
-                        ToolErrorCode.INVALID_PARAMETER,
-                        "编号 $index 超出范围（当前 1..${snapshot.nodes.size}）",
-                        "suggestion" to "重新 get_screen 获取最新编号"
-                    )
-                }
-                val node = snapshot.nodes[index - 1]
-                val bounds = Rect().also { node.getBoundsInScreen(it) }
-                // 信息岛：悬浮窗标注实际点击位置，用户能看到 agent 点在了哪里
-                overlayController.markTap(bounds.centerX().toFloat(), bounds.centerY().toFloat())
-                // 节点本身不可点击时向上找可点击祖先
-                var target: AccessibilityNodeInfo? = node
-                while (target != null && !target.isClickable) target = target.parent
-                if (target != null && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                    return buildJsonObject { "success" to true; "index" to index }.toString()
-                }
-                return if (performGesture(service, tapPath(bounds.centerX().toFloat(), bounds.centerY().toFloat()), 50)) {
-                    buildJsonObject { "success" to true; "index" to index; "via" to "gesture" }.toString()
-                } else {
-                    toolError(ToolErrorCode.EXECUTION_FAILED, "点击失败，界面可能已变化", "suggestion" to "重新 get_screen 后再试")
-                }
-            }
-            if (x != null && y != null) {
-                val sx = captureManager.toScreenX(x)
-                val sy = captureManager.toScreenY(y)
-                overlayController.markTap(sx.toFloat(), sy.toFloat())
-                return if (performGesture(service, tapPath(sx.toFloat(), sy.toFloat()), 50)) {
-                    buildJsonObject {
-                        "success" to true
-                        "x" to x
-                        "y" to y
-                        "screen_x" to sx
-                        "screen_y" to sy
-                    }.toString()
-                } else {
-                    toolError(ToolErrorCode.EXECUTION_FAILED, "坐标点击失败", "suggestion" to "确认坐标在屏幕范围内")
-                }
-            }
-            return missingParameter("index", "x + y")
-        }
-    }
-
     private class TypeText : Tool {
         override val name = "type_text"
         override val description = "向当前聚焦的输入框输入文本（替换原有内容）。没有聚焦输入框时，" +
-            "先 tap 点击目标输入框再调用本工具。需要灵记无障碍服务已开启。"
+            "先 click 点击目标输入框再调用本工具。需要灵记无障碍服务已开启。"
         override val parameters: JsonObject = buildJsonObject {
             "type" to "object"
             "properties" to buildJsonObject {
@@ -271,7 +214,7 @@ object ScreenTools {
                 ?: return toolError(
                     ToolErrorCode.OBJECT_NOT_FOUND,
                     "屏幕上没有聚焦的输入框",
-                    "suggestion" to "先 get_screen 找到输入框编号，tap 点击聚焦后再输入"
+                    "suggestion" to "先 get_screen 找到输入框编号，click 点击聚焦后再输入"
                 )
             val args = Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
@@ -279,7 +222,7 @@ object ScreenTools {
             return if (focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
                 buildJsonObject { "success" to true; "text" to text }.toString()
             } else {
-                toolError(ToolErrorCode.EXECUTION_FAILED, "输入失败，输入框可能已失焦", "suggestion" to "重新 tap 输入框后再试")
+                toolError(ToolErrorCode.EXECUTION_FAILED, "输入失败，输入框可能已失焦", "suggestion" to "重新 click 输入框后再试")
             }
         }
     }
@@ -314,9 +257,10 @@ object ScreenTools {
 
         override suspend fun execute(params: JsonObject): String {
             val service = service() ?: return disabledError()
-            val metrics = service.resources.displayMetrics
-            val w = metrics.widthPixels.toFloat()
-            val h = metrics.heightPixels.toFloat()
+            // 方向滑动与 click 一样以真实输入空间为准（含系统栏），不用可能扣栏的 displayMetrics。
+            val space = InputDisplaySpaceReader.read(service)
+            val w = space.width.toFloat()
+            val h = space.height.toFloat()
             val durationMs = (params.paramInt("duration_ms") ?: 300).coerceIn(50, 3000).toLong()
             val direction = params.paramString("direction")
             val path = Path()
@@ -342,6 +286,7 @@ object ScreenTools {
                 if (x1 == null || y1 == null || x2 == null || y2 == null) {
                     return missingParameter("direction", "x1 + y1 + x2 + y2")
                 }
+                captureManager.coordinateError()?.let { return it }
                 startX = captureManager.toScreenX(x1).toFloat()
                 startY = captureManager.toScreenY(y1).toFloat()
                 endX = captureManager.toScreenX(x2).toFloat()

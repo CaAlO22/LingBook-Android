@@ -20,7 +20,7 @@ import com.lingji.app.domain.tool.toolError
 /**
  * 手机操控工具族：
  * - Intent 软操控（零权限）：open_app / dial / share_text / open_settings
- * - 无障碍屏幕操控：get_screen / tap / type_text / swipe / global_action（见 ScreenTools）
+ * - 无障碍屏幕操控：get_screen / click / pre_click / type_text / swipe / global_action（见 ScreenTools）
  * - 截屏视觉补盲：screenshot（见 ScreenshotTool）
  */
 object PhoneTools {
@@ -37,7 +37,7 @@ object PhoneTools {
         Dial(context),
         ShareText(context),
         OpenSettings(context)
-    ) + ScreenTools.create(captureManager, overlayController) + listOf(
+    ) + ScreenTools.create(captureManager, overlayController, imageStore, settingsRepository) + listOf(
         ScreenshotTool(captureManager, imageStore, settingsRepository)
     )
 

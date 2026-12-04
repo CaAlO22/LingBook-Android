@@ -2,7 +2,11 @@ package com.lingji.core.agent.windows
 
 import com.google.gson.Gson
 import com.google.gson.JsonObject
+import java.awt.BasicStroke
+import java.awt.Color
+import java.awt.Graphics2D
 import java.awt.Rectangle
+import java.awt.RenderingHints
 import java.awt.Robot
 import java.awt.Toolkit
 import java.awt.datatransfer.StringSelection
@@ -16,6 +20,7 @@ import java.util.concurrent.TimeUnit
 import javax.imageio.IIOImage
 import javax.imageio.ImageIO
 import javax.imageio.ImageWriteParam
+import kotlin.math.min
 
 /** 前台窗口信息；桌面端以进程名 + 标题代替 Android 的 packageName 判断界面切换。 */
 data class ForegroundWindow(
@@ -119,6 +124,8 @@ class WindowsExecutor {
 
     fun snapshotElement(index: Int): UiElement? = lastSnapshot?.elements?.firstOrNull { it.index == index }
 
+    fun lastSnapshot(): UiSnapshot? = lastSnapshot
+
     fun snapshotValidity(): String? {
         val snap = lastSnapshot ?: return "还没有屏幕快照"
         val current = foregroundWindow()
@@ -131,7 +138,7 @@ class WindowsExecutor {
 
     // ───────────────────────── 截屏与坐标 ─────────────────────────
 
-    fun captureForegroundWindow(): ScreenshotFrame? {
+    fun captureForegroundWindow(markScreenX: Int? = null, markScreenY: Int? = null): ScreenshotFrame? {
         val window = foregroundWindow() ?: return null
         if (window.w <= 0 || window.h <= 0) return null
         val started = System.currentTimeMillis()
@@ -145,6 +152,17 @@ class WindowsExecutor {
         scaled.createGraphics().apply {
             drawImage(full.getScaledInstance(targetW, targetH, java.awt.Image.SCALE_SMOOTH), 0, 0, null)
             dispose()
+        }
+        if (markScreenX != null && markScreenY != null) {
+            val graphics = scaled.createGraphics()
+            drawPointerMarker(
+                graphics,
+                (markScreenX - window.x).toDouble() * targetW / window.w,
+                (markScreenY - window.y).toDouble() * targetH / window.h,
+                targetW,
+                targetH
+            )
+            graphics.dispose()
         }
         val bytes = ByteArrayOutputStream().use { out ->
             val writer = ImageIO.getImageWritersByFormatName("jpeg").next()
@@ -350,4 +368,21 @@ class WindowsExecutor {
         w = int("w"),
         h = int("h")
     )
+}
+
+
+/** 与安卓一致的点击标记：白色描边 + 红色十字/圆环，深浅背景上都看得清。 */
+internal fun drawPointerMarker(g: Graphics2D, x: Double, y: Double, imageWidth: Int, imageHeight: Int) {
+    val radius = (min(imageWidth, imageHeight) * 0.035).coerceIn(14.0, 40.0)
+    g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+    val fx = x.toFloat()
+    val fy = y.toFloat()
+    val r = radius.toFloat()
+    listOf(Color.WHITE to 7f, Color(230, 30, 45) to 3.5f).forEach { (color, width) ->
+        g.color = color
+        g.stroke = BasicStroke(width)
+        g.drawOval((fx - r).toInt(), (fy - r).toInt(), (r * 2).toInt(), (r * 2).toInt())
+        g.drawLine((fx - r * 1.6f).toInt(), fy.toInt(), (fx + r * 1.6f).toInt(), fy.toInt())
+        g.drawLine(fx.toInt(), (fy - r * 1.6f).toInt(), fx.toInt(), (fy + r * 1.6f).toInt())
+    }
 }

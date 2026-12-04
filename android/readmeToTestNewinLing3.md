@@ -135,7 +135,7 @@ adb shell settings put secure accessibility_enabled 0
 ### Tier2 屏幕操控
 
 1. 先打开任意应用，对话「看看我屏幕上有什么」→ `get_screen` 返回编号元素列表。
-2. 「点第 N 个」→ `tap(index)`；「输入 XXX」→ 先 tap 输入框再 `type_text`。
+2. 「点第 N 个」→ `click(index)`；「输入 XXX」→ 先 click 输入框再 `type_text`。
 3. 未开无障碍时所有屏幕工具返回 ACCESSIBILITY_DISABLED 并引导 open_settings。
 4. 锁屏/FLAG_SECURE 界面 get_screen 报「没有可读取的窗口」。
 

@@ -60,8 +60,11 @@ class WindowsToolSchemaTest {
 
         assertEquals(emptyList(), props("get_screen"))
 
-        assertEquals(listOf("index", "x", "y"), props("tap"))
-        assertEquals(emptyList(), required("tap"))
+        assertEquals(listOf("index", "x", "y"), props("click"))
+        assertEquals(emptyList(), required("click"))
+
+        assertEquals(listOf("x", "y"), props("pre_click"))
+        assertEquals(emptyList(), required("pre_click"))
 
         assertEquals(listOf("text"), props("type_text"))
         assertEquals(listOf("text"), required("type_text"))

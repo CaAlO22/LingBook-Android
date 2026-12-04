@@ -17,6 +17,7 @@
 | `prompt` | `SystemPromptBuilder`（GLOBAL / SINGLE_NOTE 两种作用域）、`PromptHabit` |
 | `workflow` | 工作流 Markdown 四字段协议（`WorkflowMarkdown`）、节点控制工具（`NodeControlTools`）、工作流 CRUD/运行工具（`WorkflowTools`）、`WorkflowRunner` |
 | `loop` | `AgentLoop` + `AgentRunConfig` / `AgentCallbacks`、评审（`AgentLoopAssessor`）、`SubagentTool`、工具图片注入 |
+| `computeruse` | 跨端点击体系：`ClickTool` / `PreClickTool` + `PointerDevice` 平台适配接口 |
 | `llm` | OpenAI 兼容的 Chat 数据模型、`Sanitize` 输出净化 |
 | `image` | `ImageStore` / `InMemoryImageStore`（会话图片，编号引用） |
 
@@ -84,7 +85,8 @@ kotlin {
 | `share_text` | 系统分享面板 | Windows 无系统分享面板，**不注册** | — |
 | `open_settings` | 登记“前往设置”按钮 | 直接打开 `ms-settings:`（枚举名一致） | 是（`page`） |
 | `get_screen` | 无障碍树遍历 | UIA `AutomationElement.FindAll`，前台窗口；元素 ≤80 / 文本 ≤60 行 / 摘要 ≤6000 字 | 是（`element_count` + `screen`） |
-| `tap` | 节点点击 / 坐标手势 | 编号 → 元素中心 SendInput 点击；坐标 → 截图像素换算屏幕坐标 | 是（`index` / `x,y`） |
+| `click` | 节点点击 / 坐标点击 | 编号 → 元素中心 SendInput 点击；坐标 → 截图像素换算后命中 UIA 节点则吸附到中心；返回页面标题/进程/关键文本 | 是（`index` / `x,y`） |
+| `pre_click` | 预检点击位置（不点击） | 当前窗口标记图 + 命中节点；不带坐标时回放上次 click 前的画面与落点 | 是（`x,y` 可选） |
 | `type_text` | `ACTION_SET_TEXT` | 剪贴板 + `Ctrl+A/Ctrl+V`（中文可用） | 是（`text`） |
 | `swipe` | 手势滑动 | `up/down` → 滚轮；`left/right` 与坐标 → 拖拽 | 是（方向/坐标/`duration_ms`） |
 | `global_action` | 系统返回/主页/任务/通知 | back→Alt+Left，home→Win+D，recents→Alt+Tab，notifications→Win+N | 是（枚举相同） |

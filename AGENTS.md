@@ -93,7 +93,7 @@ lingji/
 | 本地存储 | SQLite（`--data DIR` 下 `lingji.db`） |
 | 网络 | Retrofit/OkHttp（与 Android 同源接口） |
 
-> 桌面 agent 工具名/参数与手机端一致：`open_app`/`dial`/`open_settings`/`get_screen`/`tap`/`type_text`/`swipe`/`global_action`/`screenshot`/`share_text`/`wait`。`share_text` 不注册，`dial` 仅有 `tel` 协议处理器时注册。映射见 `shared/agent/README.md`。
+> 桌面 agent 工具名/参数与手机端一致：`open_app`/`dial`/`open_settings`/`get_screen`/`click`/`pre_click`/`type_text`/`swipe`/`global_action`/`screenshot`/`share_text`/`wait`。`share_text` 不注册，`dial` 仅有 `tel` 协议处理器时注册。映射见 `shared/agent/README.md`。
 
 ---
 

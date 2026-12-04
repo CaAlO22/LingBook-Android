@@ -31,7 +31,7 @@ class ScreenshotTool(
             "点击/滑动/返回可能触发界面切换或加载：需要确认跳转结果时，用 wait_ms 延迟 1000~2000ms 再截图；" +
             "若画面仍是旧的，加大 wait_ms 重拍，确认画面确实未变化前不要重复点击。" +
             "需要视觉模型与用户屏幕捕获授权。截图内容会发送给当前 AI 模型，涉及隐私界面先征得用户同意。" +
-            "看到截图后，用 tap 的 x/y 坐标点击（坐标按这张截图的像素，工具会自动换算成屏幕坐标）。"
+            "看到截图后，用 click 的 x/y 坐标点击（坐标按这张截图的像素，工具会自动换算成屏幕坐标）。"
 
     override val parameters: JsonObject = buildJsonObject {
         "type" to "object"
@@ -82,7 +82,7 @@ class ScreenshotTool(
             "capture_ms" to frame.captureMs
             "note" to "截图已压缩为 ${frame.imageWidth}x${frame.imageHeight} 并作为图片#$number 附在下一条消息中；" +
                 "本次截屏耗时 ${elapsedMs}ms（等待 ${waitMs}ms，取帧压缩 ${frame.captureMs}ms）；" +
-                "tap/swipe 的坐标直接用这张图的像素，工具会自动换算成屏幕坐标"
+                "click/swipe 的坐标直接用这张图的像素，工具会自动换算成屏幕坐标"
         }.toString()
     }
 }

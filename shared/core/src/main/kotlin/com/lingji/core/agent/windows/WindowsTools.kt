@@ -1,6 +1,8 @@
 package com.lingji.core.agent.windows
 
 import com.google.gson.JsonObject
+import com.lingji.agent.computeruse.ClickTool
+import com.lingji.agent.computeruse.PreClickTool
 import com.lingji.agent.image.ImageStore
 import com.lingji.agent.tool.Tool
 import com.lingji.agent.tool.ToolErrorCode
@@ -32,11 +34,16 @@ object WindowsTools {
         imageStore: ImageStore,
         settings: AISettings
     ): List<Tool> = buildList {
+        val pointerDevice = WindowsPointerDevice(
+            exec,
+            ProviderRegistry.supportsVision(settings.provider, settings.modelName)
+        )
         add(OpenApp(exec))
         if (exec.hasTelHandler()) add(Dial(exec))
         add(OpenSettings(exec))
         add(GetScreen(exec))
-        add(Tap(exec))
+        add(ClickTool(pointerDevice))
+        add(PreClickTool(pointerDevice, imageStore))
         add(TypeText(exec))
         add(Swipe(exec))
         add(GlobalAction(exec))
@@ -164,7 +171,7 @@ object WindowsTools {
     private class GetScreen(private val exec: WindowsExecutor) : Tool {
         override val name = "get_screen"
         override val description = "读取当前前台窗口：返回带编号的可操作元素列表（按钮/输入框/可点击项）和窗口文本。" +
-            "操控电脑前先调用本工具了解界面，再用 tap(编号) / type_text 操作；界面变化后需重新调用。" +
+            "操控电脑前先调用本工具了解界面，再用 click(编号) / type_text 操作；界面变化后需重新调用。" +
             "UIA 读不到的界面（Compose 画布、游戏、部分自绘界面）改用 screenshot。"
         override val parameters: JsonObject = buildJsonObject {
             "type" to "object"
@@ -200,62 +207,10 @@ object WindowsTools {
         }
     }
 
-    private class Tap(private val exec: WindowsExecutor) : Tool {
-        override val name = "tap"
-        override val description = "点击屏幕。优先用 index（get_screen 返回的元素编号，从 1 开始）；" +
-            "也可传 x、y 坐标（默认按最近一次 screenshot 的图片像素，工具会换算成屏幕坐标）。点击后界面可能变化，需要时重新 get_screen。"
-        override val parameters: JsonObject = buildJsonObject {
-            "type" to "object"
-            "properties" to buildJsonObject {
-                "index" to buildJsonObject { "type" to "integer"; "description" to "get_screen 返回的元素编号（与 x/y 二选一）" }
-                "x" to buildJsonObject { "type" to "integer"; "description" to "横坐标像素（与 y 一起传）" }
-                "y" to buildJsonObject { "type" to "integer"; "description" to "纵坐标像素" }
-            }
-        }
-
-        override suspend fun execute(params: JsonObject): String {
-            val index = params.paramInt("index")
-            val x = params.paramInt("x")
-            val y = params.paramInt("y")
-            if (index != null) {
-                exec.snapshotValidity()?.let {
-                    return toolError(ToolErrorCode.INVALID_PARAMETER, it, "suggestion" to "重新调用 get_screen 获取最新编号")
-                }
-                val el = exec.snapshotElement(index)
-                    ?: return toolError(
-                        ToolErrorCode.INVALID_PARAMETER,
-                        "编号 $index 超出范围",
-                        "suggestion" to "重新 get_screen 获取最新编号"
-                    )
-                return if (exec.click(el.centerX, el.centerY)) {
-                    buildJsonObject { "success" to true; "index" to index; "via" to "sendinput" }.toString()
-                } else {
-                    toolError(ToolErrorCode.EXECUTION_FAILED, "点击失败，界面可能已变化", "suggestion" to "重新 get_screen 后再试")
-                }
-            }
-            if (x != null && y != null) {
-                val sx = exec.toScreenX(x)
-                val sy = exec.toScreenY(y)
-                return if (exec.click(sx, sy)) {
-                    buildJsonObject {
-                        "success" to true
-                        "x" to x
-                        "y" to y
-                        "screen_x" to sx
-                        "screen_y" to sy
-                    }.toString()
-                } else {
-                    toolError(ToolErrorCode.EXECUTION_FAILED, "坐标点击失败", "suggestion" to "确认坐标在窗口范围内")
-                }
-            }
-            return missingParameter("index", "x + y")
-        }
-    }
-
     private class TypeText(private val exec: WindowsExecutor) : Tool {
         override val name = "type_text"
         override val description = "向当前聚焦的输入框输入文本（替换原有内容）。没有聚焦输入框时，" +
-            "先 tap 点击目标输入框再调用本工具。中文通过剪贴板粘贴完成。"
+            "先 click 点击目标输入框再调用本工具。中文通过剪贴板粘贴完成。"
         override val parameters: JsonObject = buildJsonObject {
             "type" to "object"
             "properties" to buildJsonObject {
@@ -269,7 +224,7 @@ object WindowsTools {
             return if (exec.pasteText(text)) {
                 buildJsonObject { "success" to true; "text" to text }.toString()
             } else {
-                toolError(ToolErrorCode.EXECUTION_FAILED, "输入失败，输入框可能已失焦", "suggestion" to "先 tap 输入框后再试")
+                toolError(ToolErrorCode.EXECUTION_FAILED, "输入失败，输入框可能已失焦", "suggestion" to "先 click 输入框后再试")
             }
         }
     }
@@ -380,7 +335,7 @@ object WindowsTools {
             "截取当前前台窗口，截图会作为图片附在下一条消息中供你查看。" +
                 "为节省 token，截图会压缩到短边不超过 720px，且只截目标窗口，不截整个桌面。" +
                 "仅在 get_screen 的控件树无法反映界面内容（Compose 画布、游戏、复杂自绘界面）时使用；普通界面优先 get_screen。" +
-                "需要确认跳转结果时，用 wait_ms 延迟 1000~2000ms 再截图；看到截图后可用 tap 的 x/y 坐标点击（坐标按这张截图的像素，工具会自动换算）。"
+                "需要确认跳转结果时，用 wait_ms 延迟 1000~2000ms 再截图；看到截图后可用 click 的 x/y 坐标点击（坐标按这张截图的像素，工具会自动换算）。"
 
         override val parameters: JsonObject = buildJsonObject {
             "type" to "object"
@@ -416,7 +371,7 @@ object WindowsTools {
                 "capture_ms" to frame.captureMs
                 "note" to "截图已压缩为 ${frame.width}x${frame.height} 并作为图片#$number 附在下一条消息中；" +
                     "本次截屏耗时 ${elapsedMs}ms（等待 ${waitMs}ms，取帧压缩 ${frame.captureMs}ms）；" +
-                    "tap/swipe 的坐标直接用这张图的像素，工具会自动换算成屏幕坐标"
+                    "click/swipe 的坐标直接用这张图的像素，工具会自动换算成屏幕坐标"
             }.toString()
         }
     }

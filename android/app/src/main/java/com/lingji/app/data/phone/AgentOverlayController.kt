@@ -193,6 +193,11 @@ class AgentOverlayController @Inject constructor(
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                // 标记层必须与 dispatchGesture 同一坐标系：从屏幕 (0,0) 开始，含系统栏。
+                setFitInsetsTypes(0)
+                setFitInsetsIgnoringVisibility(true)
+            }
         }
         if (runCatching { wm.addView(view, params) }.isFailure) return
         markerView = view
