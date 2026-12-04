@@ -113,10 +113,31 @@ import com.lingji.app.ui.screens.notebook.NotebookSubjectTopBar
 import com.lingji.app.ui.theme.NotoSerifCJKsc
 import com.lingji.app.ui.viewmodel.SubjectViewModel
 import com.lingji.app.util.MarkdownPdfExporter
+import androidx.compose.runtime.DisposableEffect
+import com.lingji.app.ui.components.PageContentAutosave
+import com.lingji.app.util.InlineContentBudget
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private const val MAX_NOTEBOOK_PAGE_CONTENT_CHARS = 1_200_000
+/**
+ * 信息岛：页面正文的上限直接取聊天侧同一套单行字节预算（base64 是 ASCII，字符数即字节数）。
+ * 原先这里是 120 万字符，比 SQLite CursorWindow 的安全线还高一截，写入端拦不住、读取端必崩。
+ */
+private const val MAX_NOTEBOOK_PAGE_CONTENT_CHARS = InlineContentBudget.SAFE_ROW_BYTES
+
+/**
+ * 信息岛：把防抖窗口内还没落库的那次编辑并回笔记对象，供导出/复制使用。
+ * 数据库写完到详情流重新发射之间，liveSubject 仍是旧正文，直接导出会丢最后一段输入。
+ */
+private fun Subject.withPendingPage(page: NotebookPage?): Subject {
+    if (page == null) return this
+    val current = pages ?: return this
+    if (current.none { it.id == page.id }) return this
+    return copy(pages = current.map { if (it.id == page.id) page else it })
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -310,13 +331,30 @@ fun NotebookSubjectScreen(
     val context = LocalContext.current
 
     val scope = rememberCoroutineScope()
+
+    // 信息岛：整页正文（可能内联图片 Base64）逐键落库等于反复复制整页、反复写一份修订快照，
+    // 页面越大越卡。这里合并成“停手后落一次”：离开笔记时立即落库，导出前等它落完。
+    // 作用域不跟随组合销毁——onDispose 里 flush() 之后还得让那次保存跑完。
+    val autosaveScope = remember { CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate) }
+    val pageAutosave = remember(autosaveScope) {
+        PageContentAutosave(autosaveScope) { page ->
+            viewModel.updatePage(liveSubject.id, page)
+        }
+    }
+    DisposableEffect(pageAutosave) {
+        onDispose { pageAutosave.flush() }
+    }
+
     val exportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("*/*")
     ) { uri ->
         uri ?: return@rememberLauncherForActivityResult
         scope.launch {
+            // 信息岛：防抖窗口内最后一次编辑可能还没落库，先取出来合并进导出内容再等它写完
+            val pendingPage = pageAutosave.pendingPage
+            pageAutosave.flushAndAwait()
             try {
-                viewModel.exportSubject(liveSubject, uri)
+                viewModel.exportSubject(liveSubject.withPendingPage(pendingPage), uri)
                 Toast.makeText(
                     context,
                     context.getString(R.string.export_success),
@@ -397,8 +435,10 @@ fun NotebookSubjectScreen(
                 onExportPdf = { if (pages.isNotEmpty()) showExportPdfDialog = true },
                 onCopyToClipboard = {
                     scope.launch {
+                        val pendingPage = pageAutosave.pendingPage
+                        pageAutosave.flushAndAwait()
                         try {
-                            val encoded = viewModel.exportSubjectToText(liveSubject)
+                            val encoded = viewModel.exportSubjectToText(liveSubject.withPendingPage(pendingPage))
                             if (encoded.length > CLIPBOARD_SIZE_LIMIT) {
                                 showClipboardTooLargeDialog = true
                                 return@launch
@@ -438,7 +478,10 @@ fun NotebookSubjectScreen(
                 isProcessing = uiState.isProcessing,
                 onSave = {
                     currentPage?.let { page ->
-                        viewModel.updatePage(liveSubject.id, page)
+                        // 信息岛：手点保存要落防抖窗口内的最新编辑。直接写 currentPage 的话，
+                        // 数据库里的旧正文会把刚输入还没落库的内容盖回去。
+                        val pending = pageAutosave.pendingPage?.takeIf { it.id == page.id }
+                        if (pending != null) pageAutosave.flush() else viewModel.updatePage(liveSubject.id, page)
                         Toast.makeText(context, R.string.page_saved, Toast.LENGTH_SHORT).show()
                     }
                 },
@@ -612,7 +655,9 @@ fun NotebookSubjectScreen(
                             editorHostState = editorHostState,
                             lastCreatedPageId = lastCreatedPageId,
                             onUpdate = { updated ->
-                                viewModel.updatePage(liveSubject.id, updated)
+                                // 信息岛：详情流没给出真实正文前不落库。首页列表带进来的是页面摘要
+                                // （content 恒为空），这时写回去等于把整页正文清空。
+                                if (fullSubject != null) pageAutosave.submit(updated)
                             },
                             onPageChange = { pageId -> currentPageId = pageId },
                             onCursorYChange = { debugCursorY = it },
@@ -702,7 +747,9 @@ fun NotebookSubjectScreen(
     }
 
     showImagePickerForPage?.let { page ->
-        val target = currentPage ?: page
+        val base = currentPage ?: page
+        // 信息岛：以“最新编辑后的正文”为插入基线，否则防抖窗口内刚输入的内容会被这次写回盖掉
+        val target = pageAutosave.pendingPage?.takeIf { it.id == base.id } ?: base
         // 信息岛：按页面剩余空间决定压缩目标，避免单张大图把整页顶到上限而插不进去
         val remainingChars = (MAX_NOTEBOOK_PAGE_CONTENT_CHARS - target.content.length - 64).coerceAtLeast(0)
         // base64 字符数约为压缩后字节数的 4/3；页面快满时哪怕压到很小也先尝试插入
@@ -711,6 +758,16 @@ fun NotebookSubjectScreen(
             state = imagePickerState,
             maxImageBytes = maxImageBytes,
             onImagePicked = { base64 ->
+                if (fullSubject == null) {
+                    // 信息岛：详情流未就绪时正文不可信（列表摘要的 content 恒为空），写回等于清空整页
+                    Toast.makeText(
+                        context,
+                        context.getString(R.string.notebook_content_not_ready),
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    showImagePickerForPage = null
+                    return@PageImagePicker
+                }
                 val cursor = editorHostState.cursorPosition.coerceIn(0, target.content.length)
                 val before = target.content.take(cursor)
                 val after = target.content.drop(cursor)
@@ -732,6 +789,8 @@ fun NotebookSubjectScreen(
                     updatedAt = System.currentTimeMillis()
                 )
                 viewModel.updatePage(liveSubject.id, updated)
+                // 信息岛：target 已含防抖窗口内的编辑，清掉待写，否则旧正文稍后落库会把这张图冲掉
+                pageAutosave.discardPending()
                 showImagePickerForPage = null
             },
             onDismiss = { showImagePickerForPage = null }

@@ -1,5 +1,6 @@
 package com.lingji.app.data.pdf
 
+import com.lingji.app.util.InlineContentBudget
 import java.util.Base64
 import java.util.Locale
 
@@ -8,7 +9,9 @@ internal object PdfImportSupport {
     const val MAX_RENDER_WIDTH = 1440
     const val MAX_RENDER_HEIGHT = 2400
     const val JPEG_QUALITY = 82
-    const val MAX_IMPORTED_PAGE_CONTENT_CHARS = 1_200_000
+
+    /** 单页正文上限直接跟笔记写入/自愈用同一条单行预算，免得导入完就等着被启动自愈重压一次。 */
+    const val MAX_IMPORTED_PAGE_CONTENT_CHARS = InlineContentBudget.SAFE_ROW_BYTES
 
     data class RenderSize(val width: Int, val height: Int)
 

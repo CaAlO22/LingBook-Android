@@ -2,6 +2,7 @@ package com.lingji.app.data.db
 
 import com.lingji.app.data.db.dao.HomeChatDao
 import com.lingji.app.util.ImageDataUri
+import com.lingji.app.util.InlineContentBudget
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -69,30 +70,18 @@ class ChatContentRepair @Inject constructor(
     }
 
     /** 重新压缩内联图片；仍然超限时先丢弃图片、再截断文本，保证消息可被读取。 */
-    private fun compact(content: String): String {
-        var out = IMAGE_REGEX.replace(content) { match ->
-            val alt = match.groupValues[1]
-            val uri = match.groupValues[2]
-            val small = ImageDataUri.recompress(uri)
-            if (small != null) "![$alt]($small)" else "[图片已损坏]"
-        }
-        if (out.utf8Size() > SAFE_CONTENT_BYTES) {
-            out = IMAGE_REGEX.replace(out, "[图片已移除以修复会话体积]")
-        }
-        // 极端数据（纯长文）再截断到安全字节数；中文按 UTF-8 三字节估算
-        if (out.utf8Size() > SAFE_CONTENT_BYTES) {
-            out = out.take(SAFE_CONTENT_BYTES / 3) + "\n\n[内容过长，已截断]"
-        }
-        return out
-    }
-
-    private fun String.utf8Size(): Int = toByteArray(Charsets.UTF_8).size
+    private fun compact(content: String): String = ImageDataUri.compactInlineImages(
+        content = content,
+        maxRowBytes = InlineContentBudget.SAFE_ROW_BYTES,
+        removedLabel = "[图片已移除以修复会话体积]",
+        dropImagesWhenStillOver = true,
+        truncateTextWhenStillOver = true
+    )
 
     private companion object {
-        /** 超过该字节数即视为危险消息：CursorWindow 单行上限约 2MB，这里留足余量。 */
-        const val SAFE_CONTENT_BYTES = 900_000
-        const val MAX_READ_CHARS = 24_000_000
-        const val CHUNK_CHARS = 200_000
-        val IMAGE_REGEX = Regex("""!\[([^\]]*)]\((data:image/[^;)]+;base64,[^)]+)\)""")
+        /** 超过该字节数即视为危险消息：CursorWindow 单行上限约 2MB，安全线由两侧共用策略给出。 */
+        const val SAFE_CONTENT_BYTES = InlineContentBudget.SAFE_ROW_BYTES
+        const val MAX_READ_CHARS = InlineContentBudget.MAX_READ_CHARS
+        const val CHUNK_CHARS = InlineContentBudget.CHUNK_CHARS
     }
 }

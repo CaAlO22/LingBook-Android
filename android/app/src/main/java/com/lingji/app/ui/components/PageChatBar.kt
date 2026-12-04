@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -25,12 +26,15 @@ import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -50,6 +54,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.lingji.app.R
 import com.lingji.app.util.rememberHasHardwareKeyboard
@@ -57,6 +62,7 @@ import com.lingji.app.util.rememberHasHardwareKeyboard
 enum class ChatMode { ASK, AGENT, FRAGMENT }
 enum class ChatScope { PAGE, NOTE }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PageChatBar(
     targetTitle: String,
@@ -76,6 +82,12 @@ fun PageChatBar(
     noteContentAvailable: Boolean = false,
     enableScopeToggle: Boolean = false,
     initialScope: ChatScope = ChatScope.PAGE,
+    /**
+     * 信息岛（紧凑正文布局）：为 true 时把「模式/范围芯片」与输入框收进同一行，
+     * 折叠态高度由约 84dp 降到约 52dp，悬浮条压住的正文随之减少。
+     * 默认 false 保持原来的两行形态，笔记本等页面渲染不变。
+     */
+    compact: Boolean = false,
     onCollapsedTopYChange: ((Float) -> Unit)? = null,
     onBarLayoutChange: ((Float, Float) -> Unit)? = null,
     /** 输入框自身焦点变化回调：宿主据此决定悬浮栏是否跟随键盘上浮。 */
@@ -164,7 +176,7 @@ fun PageChatBar(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp)
+                .padding(horizontal = 12.dp, vertical = if (compact) 6.dp else 10.dp)
         ) {
             AnimatedVisibility(visible = hasHistory) {
                 Column {
@@ -278,12 +290,7 @@ fun PageChatBar(
             }
             val scopeColor = MaterialTheme.colorScheme.primary
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 2.dp, bottom = 6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+            val modeChip: @Composable () -> Unit = {
                 // 左侧：模式切换芯片
                 Surface(
                     shape = RoundedCornerShape(8.dp),
@@ -298,17 +305,16 @@ fun PageChatBar(
                         text = modeLabel,
                         style = MaterialTheme.typography.labelMedium,
                         color = modeColor,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        maxLines = 1,
+                        modifier = Modifier.padding(
+                            horizontal = if (compact) 7.dp else 10.dp,
+                            vertical = 4.dp
+                        )
                     )
                 }
+            }
 
-                Text(
-                    text = "：",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
-                    modifier = Modifier.padding(horizontal = 2.dp)
-                )
-
+            val scopeChip: @Composable () -> Unit = {
                 // 右侧：范围切换芯片
                 Surface(
                     shape = RoundedCornerShape(8.dp),
@@ -321,7 +327,10 @@ fun PageChatBar(
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        modifier = Modifier.padding(
+                            horizontal = if (compact) 6.dp else 8.dp,
+                            vertical = 4.dp
+                        )
                     ) {
                         Text(
                             text = scopeLabel,
@@ -331,6 +340,7 @@ fun PageChatBar(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier
                                 .weight(1f, fill = false)
+                                .then(if (compact) Modifier.widthIn(max = 92.dp) else Modifier)
                                 .padding(end = if (enableScopeToggle) 2.dp else 0.dp)
                         )
                         if (enableScopeToggle) {
@@ -345,69 +355,120 @@ fun PageChatBar(
                 }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                BasicTextField(
-                    value = question,
-                    onValueChange = { question = it },
+            // 两行形态：芯片单独成行。紧凑形态把同一组芯片并进输入框那一行，
+            // 悬浮条因此少掉整行高度（实测约 84dp → 约 52dp）。
+            if (!compact) {
+                Row(
                     modifier = Modifier
-                        .weight(1f)
-                        .padding(horizontal = 12.dp, vertical = 10.dp)
-                        .focusRequester(inputFocusRequester)
-                        // 把自身焦点状态报给宿主：悬浮栏据此判断是否跟随键盘上浮。
-                        .onFocusChanged { state -> onInputFocusChange?.invoke(state.isFocused) }
-                        // 方向键在 Preview 阶段被接管，避免焦点跳到相邻按钮。
-                        .arrowKeyCursorBehavior(question, { question = it }) { textLayout }
-                        .enterSendBehavior(submitQuestion),
-                    enabled = inputEnabled,
-                    maxLines = 4,
-                    onTextLayout = { textLayout = it },
-                    textStyle = MaterialTheme.typography.bodyLarge.copy(
-                        color = if (inputEnabled) {
-                            MaterialTheme.colorScheme.onSurface
-                        } else {
-                            MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+                        .fillMaxWidth()
+                        .padding(start = 2.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    modeChip()
+                    Text(
+                        text = "：",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                        modifier = Modifier.padding(horizontal = 2.dp)
+                    )
+                    scopeChip()
+                }
+            }
+
+            val inputTextStyle = if (compact) {
+                MaterialTheme.typography.bodyMedium
+            } else {
+                MaterialTheme.typography.bodyLarge
+            }
+
+            val inputRow: @Composable () -> Unit = {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 0.dp)
+                ) {
+                    if (compact) {
+                        modeChip()
+                        scopeChip()
+                    }
+                    BasicTextField(
+                        value = question,
+                        onValueChange = { question = it },
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(
+                                horizontal = if (compact) 6.dp else 12.dp,
+                                vertical = if (compact) 8.dp else 10.dp
+                            )
+                            .focusRequester(inputFocusRequester)
+                            // 把自身焦点状态报给宿主：悬浮栏据此判断是否跟随键盘上浮。
+                            .onFocusChanged { state -> onInputFocusChange?.invoke(state.isFocused) }
+                            // 方向键在 Preview 阶段被接管，避免焦点跳到相邻按钮。
+                            .arrowKeyCursorBehavior(question, { question = it }) { textLayout }
+                            .enterSendBehavior(submitQuestion),
+                        enabled = inputEnabled,
+                        maxLines = if (compact) 3 else 4,
+                        onTextLayout = { textLayout = it },
+                        textStyle = inputTextStyle.copy(
+                            color = if (inputEnabled) {
+                                MaterialTheme.colorScheme.onSurface
+                            } else {
+                                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+                            }
+                        ),
+                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                        decorationBox = { innerTextField ->
+                            Box(modifier = Modifier.fillMaxWidth()) {
+                                if (question.text.isEmpty()) {
+                                    Text(
+                                        text = currentPlaceholder,
+                                        style = inputTextStyle,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                                        maxLines = if (compact) 1 else Int.MAX_VALUE,
+                                        overflow = if (compact) TextOverflow.Ellipsis else TextOverflow.Clip
+                                    )
+                                }
+                                innerTextField()
+                            }
                         }
-                    ),
-                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                    decorationBox = { innerTextField ->
-                        Box(modifier = Modifier.fillMaxWidth()) {
-                            if (question.text.isEmpty()) {
-                                Text(
-                                    text = currentPlaceholder,
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f)
+                    )
+                    IconButton(
+                        onClick = submitQuestion,
+                        enabled = canSend,
+                        modifier = if (compact) Modifier.size(34.dp) else Modifier
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = if (canSend) MaterialTheme.colorScheme.primary.copy(alpha = 0.9f) else Color.Transparent,
+                            modifier = Modifier.size(if (compact) 30.dp else 40.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.Send,
+                                    contentDescription = stringResource(R.string.cd_send),
+                                    tint = if (canSend) {
+                                        MaterialTheme.colorScheme.onPrimary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                                    },
+                                    modifier = Modifier.size(if (compact) 18.dp else 20.dp)
                                 )
                             }
-                            innerTextField()
-                        }
-                    }
-                )
-                IconButton(
-                    onClick = submitQuestion,
-                    enabled = canSend
-                ) {
-                    Surface(
-                        shape = CircleShape,
-                        color = if (canSend) MaterialTheme.colorScheme.primary.copy(alpha = 0.9f) else Color.Transparent,
-                        modifier = Modifier.size(40.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.Send,
-                                contentDescription = stringResource(R.string.cd_send),
-                                tint = if (canSend) {
-                                    MaterialTheme.colorScheme.onPrimary
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
-                                },
-                                modifier = Modifier.size(20.dp)
-                            )
                         }
                     }
                 }
+            }
+
+            if (compact) {
+                // 紧凑形态要压低整行，必须解除 Material3 默认的 48dp 最小触摸靶，
+                // 否则单是发送按钮就把行高顶回 48dp。
+                CompositionLocalProvider(
+                    LocalMinimumInteractiveComponentSize provides Dp.Unspecified
+                ) {
+                    inputRow()
+                }
+            } else {
+                inputRow()
             }
         }
     }

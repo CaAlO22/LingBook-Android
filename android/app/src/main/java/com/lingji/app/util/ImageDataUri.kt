@@ -71,6 +71,31 @@ object ImageDataUri {
             }
         }.getOrNull()
 
+    /**
+     * 信息岛：把正文里的内联图片压进单行字节预算，聊天与笔记写入前共用这一道保护。
+     *
+     * 笔记侧默认不丢图也不截正文（只降画质）；聊天侧为了让坏会话重新可打开才允许丢图/截断。
+     */
+    fun compactInlineImages(
+        content: String,
+        maxRowBytes: Int = InlineContentBudget.SAFE_ROW_BYTES,
+        dropImagesWhenStillOver: Boolean = false,
+        truncateTextWhenStillOver: Boolean = false,
+        removedLabel: String = "[图片已移除以修复体积]"
+    ): String = InlineContentBudget.compactInlineImages(
+        content = content,
+        maxRowBytes = maxRowBytes,
+        removedLabel = removedLabel,
+        compress = { uri, imageBudget ->
+            // 单张再小也不能超过编码器自身的画质上限，整页预算只用于在图片多时继续收紧。
+            val budget = minOf(imageBudget, DEFAULT_MAX_BYTES)
+                .coerceAtLeast(InlineContentBudget.MIN_IMAGE_BYTES)
+            recompress(uri, budget)
+        },
+        dropImagesWhenStillOver = dropImagesWhenStillOver,
+        truncateTextWhenStillOver = truncateTextWhenStillOver
+    )
+
     /** 先尝试无损 PNG，超限再逐步降质的 JPEG；保证尽量贴近但不超过 maxBytes。 */
     private fun encode(bitmap: Bitmap, maxBytes: Int): String {
         val png = compress(bitmap, Bitmap.CompressFormat.PNG, 100)

@@ -8,6 +8,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -26,15 +28,22 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Redo
+import androidx.compose.material.icons.automirrored.filled.Toc
+import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.Book
 import androidx.compose.material.icons.filled.Brush
 import androidx.compose.material.icons.filled.CalendarToday
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -43,14 +52,14 @@ import com.lingji.app.ui.components.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -60,6 +69,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -67,6 +77,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
@@ -85,6 +97,7 @@ import com.lingji.app.ui.components.LingjiDialog
 import com.lingji.app.ui.components.LingjiDialogConfirmButton
 import com.lingji.app.ui.components.LingjiDialogDismissButton
 import com.lingji.app.ui.components.MarkdownView
+import com.lingji.app.ui.components.ModeChip
 import com.lingji.app.ui.components.NoteEditor
 import com.lingji.app.ui.components.NoteEditorHostState
 import com.lingji.app.ui.components.PageChatBar
@@ -211,27 +224,115 @@ fun FragmentSubjectScreen(
         // 信息岛：内容全屏绘制到系统导航栏之下，导航栏不再占据独立底栏。
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
-            TopAppBar(
-                modifier = Modifier.statusBarsPadding(),
-                title = {
+            // 信息岛（紧凑正文布局）：原来「返回+标题+更多」的 64dp TopAppBar 与
+            // 「重构/时间/保存」的 48dp 页面操作行合并成一行，高度收到 44dp。
+            // 时钟这类次要信息弱化成标题右侧小字，页面主操作变成一枚紧凑芯片。
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .statusBarsPadding(),
+                color = MaterialTheme.colorScheme.background
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 44.dp)
+                        .padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    IconButton(onClick = onBack, modifier = Modifier.size(36.dp)) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = stringResource(R.string.cd_back),
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                     Text(
                         text = liveSubject.title,
-                        style = MaterialTheme.typography.headlineSmall.copy(
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.titleMedium.copy(
                             fontFamily = NotoSerifCJKsc,
-                            letterSpacing = (-0.02).sp
+                            letterSpacing = (-0.01).sp
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(horizontal = 2.dp)
+                    )
+                    // 常驻时钟：不再独占一行，弱化成标题旁的小字；点击仍可切换 24h/12h。
+                    TimeDisplay(
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f)
                         )
                     )
-                },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.cd_back))
+                    when (pagerState.currentPage) {
+                        0 -> HeaderChip(
+                            label = stringResource(R.string.organize),
+                            icon = Icons.Default.AutoFixHigh,
+                            containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                            onClick = { viewModel.organize(liveSubject) }
+                        )
+                        1 -> HeaderChip(
+                            label = stringResource(R.string.refine),
+                            icon = Icons.Default.Brush,
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary,
+                            onClick = { showRefineDialog = true }
+                        )
+                        else -> HeaderChip(
+                            label = stringResource(R.string.plan),
+                            icon = Icons.Default.CalendarToday,
+                            containerColor = MaterialTheme.colorScheme.surface,
+                            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                            borderColor = MaterialTheme.colorScheme.outline,
+                            onClick = {
+                                planDialogDeadline = deadline
+                                showPlanDialog = true
+                            }
+                        )
                     }
-                },
-                actions = {
-                    IconButton(onClick = { showMenu = true }) {
-                        Icon(Icons.Default.MoreVert, contentDescription = stringResource(R.string.cd_more))
+                    // 保存只在笔记页出现，与原来的页面操作行一致。
+                    if (pagerState.currentPage == 1) {
+                        HeaderChip(
+                            label = stringResource(R.string.save),
+                            icon = Icons.Default.Save,
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                            onClick = {
+                                viewModel.updateAggregatedNote(noteText)
+                                Toast.makeText(context, R.string.note_saved, Toast.LENGTH_SHORT).show()
+                            }
+                        )
+                    }
+                    IconButton(onClick = { showMenu = true }, modifier = Modifier.size(36.dp)) {
+                        Icon(
+                            Icons.Default.MoreVert,
+                            contentDescription = stringResource(R.string.cd_more),
+                            modifier = Modifier.size(20.dp)
+                        )
                     }
                     DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+                        // 笔记页的工具：目录与全文搜索从编辑器工具栏收进溢出菜单，入口不丢。
+                        if (pagerState.currentPage == 1) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.note_toc)) },
+                                onClick = {
+                                    showMenu = false
+                                    noteEditorHostState.requestToc()
+                                },
+                                leadingIcon = { Icon(Icons.AutoMirrored.Filled.Toc, contentDescription = null) }
+                            )
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.note_search)) },
+                                onClick = {
+                                    showMenu = false
+                                    noteEditorHostState.requestSearch()
+                                },
+                                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) }
+                            )
+                        }
                         DropdownMenuItem(
                             text = { Text(stringResource(R.string.undo_edit)) },
                             onClick = {
@@ -293,11 +394,8 @@ fun FragmentSubjectScreen(
                             }
                         )
                     }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background
-                )
-            )
+                }
+            }
         }
     ) { padding ->
         Column(
@@ -305,23 +403,20 @@ fun FragmentSubjectScreen(
                 .fillMaxSize()
                 .padding(padding)
         ) {
-            FragmentPageToolbar(
-                currentPage = pagerState.currentPage,
-                onOrganize = { viewModel.organize(liveSubject) },
-                onRefine = { showRefineDialog = true },
-                onPlan = {
-                    planDialogDeadline = deadline
-                    showPlanDialog = true
-                },
-                onSaveNote = {
-                    viewModel.updateAggregatedNote(noteText)
-                    Toast.makeText(context, R.string.note_saved, Toast.LENGTH_SHORT).show()
-                }
+            // 信息岛（紧凑正文布局）：分段标签与笔记工具栏合并为一行 40dp。
+            // 编辑器不再自带工具栏，撤销/重做与编辑|预览通过 NoteEditorHostState 在这一行里渲染，
+            // 目录与搜索进标题行的溢出菜单；三页切换、重构、保存、AI 询问入口全部保留。
+            FragmentTabRow(
+                selectedIndex = pagerState.currentPage,
+                onSelect = { scope.launch { pagerState.animateScrollToPage(it) } },
+                hostState = noteEditorHostState
             )
             Box(modifier = Modifier.weight(1f)) {
                 FloatingInputContainer(
                     horizontalMargin = 24.dp,
-                    bottomOffset = 16.dp,
+                    // 信息岛（紧凑正文布局）：悬浮条压住正文的部分要靠内容底部留白让开，
+                    // 底距从 16dp 收到 8dp，配合更细的单行输入条，被遮高度由约 100dp 降到约 60dp。
+                    bottomOffset = 8.dp,
                     // 第 2 页（index 1）是「笔记 + AI 对话」：只有 AI 输入框自己拿着焦点才跟随键盘上浮，
                     // 焦点在笔记正文里时留在底部让出屏幕高度。其它页（碎片输入胶囊、学习计划）
                     // 的悬浮栏本身就是要输入的东西，保持跟随键盘的原有行为。
@@ -346,6 +441,9 @@ fun FragmentSubjectScreen(
                                     // 信息岛：聊天栏只需可用性标记，真正的整本内容由 ViewModel 在发送时拼接。
                                     noteContentAvailable = noteText.isNotBlank(),
                                     initialScope = ChatScope.NOTE,
+                                    // 信息岛（紧凑正文布局）：单行形态，模式/范围芯片与输入框同一行，
+                                    // 悬浮条由约 84dp 压到约 52dp，被它遮住的正文随之减少。
+                                    compact = true,
                                     conversationHistory = noteChatHistory,
                                     currentAnswer = noteChatAnswer,
                                     isLoading = isNoteChatLoading,
@@ -406,10 +504,8 @@ fun FragmentSubjectScreen(
                     },
                     content = {
                         Column(modifier = Modifier.fillMaxSize()) {
-                            PillTabSwitcher(
-                                selectedIndex = pagerState.currentPage,
-                                onSelect = { scope.launch { pagerState.animateScrollToPage(it) } }
-                            )
+                            // 信息岛（紧凑正文布局）：分段标签上移到页面工具行，编辑器也不再自带工具栏，
+                            // 这里只剩正文本身，于是正文占满悬浮栏后方的整块高度。
                         HorizontalPager(
                             state = pagerState,
                             modifier = Modifier.weight(1f)
@@ -423,14 +519,16 @@ fun FragmentSubjectScreen(
                                     onCopy = { context.copyPlainText(it.content) },
                                     modifier = Modifier.fillMaxSize(),
                                     // 预留底部悬浮输入胶囊的高度，使最后一条碎片可滚动到其上方。
-                                    bottomContentPadding = 100.dp
+                                    bottomContentPadding = fragmentBarReserve
                                 )
                                 1 -> {
                                     NoteEditor(
                                         value = noteText,
                                         onValueChange = { noteText = it },
                                         modifier = Modifier.fillMaxSize(),
-                                        bottomContentPadding = 100.dp,
+                                        // 信息岛（紧凑正文布局）：这里原来是写死的 160dp 滚动留白，
+                                        // 正文最后一屏因此常年是一片空白。现在只按悬浮条实际压住的高度留白。
+                                        bottomContentPadding = fragmentBarReserve,
                                         onCursorYChange = { debugCursorY = it },
                                         onDebugInfo = { debugScrollInfo = it },
                                         showNavigationTools = true,
@@ -627,78 +725,166 @@ fun FragmentSubjectScreen(
 
 private const val CLIPBOARD_SIZE_LIMIT = 100_000
 
+// 信息岛（紧凑正文布局）：悬浮条真正压住正文的高度 ≈
+// 单行输入条 52 + 底距 8 + 系统导航栏 ≤24，取 84dp 作为内容底部留白。
+// 原来正文用的是写死的 160dp，最后一屏全是空白。
+private val fragmentBarReserve = 84.dp
+
+/**
+ * 分段标签与笔记工具合并后的一行（40dp）。
+ *
+ * 左侧是三个页面标签，右侧只在笔记页出现撤销/重做与编辑|预览。
+ * 行高与左侧标签宽度都不随页面变化，横滑切页时正文边界不动，
+ * 避免出现新的纵向布局跳变。
+ */
 @Composable
-private fun PillTabSwitcher(
+private fun FragmentTabRow(
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
+    hostState: NoteEditorHostState,
     modifier: Modifier = Modifier
 ) {
     val tabs = listOf(
-        Triple(stringResource(R.string.fragments), Icons.Default.Star, 0),
-        Triple(stringResource(R.string.note), Icons.Default.Book, 1),
-        Triple(stringResource(R.string.study_plan), Icons.Default.CalendarToday, 2)
+        stringResource(R.string.fragments) to 0,
+        stringResource(R.string.note) to 1,
+        stringResource(R.string.study_plan) to 2
     )
 
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 2.dp),
-        horizontalArrangement = Arrangement.Center
+            .heightIn(min = 40.dp)
+            .padding(horizontal = 12.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
     ) {
         Surface(
             shape = RoundedCornerShape(percent = 50),
-            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
-            modifier = Modifier.padding(4.dp)
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
         ) {
             Row(
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                modifier = Modifier.padding(4.dp)
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                modifier = Modifier.padding(3.dp)
             ) {
-                tabs.forEach { (label, icon, index) ->
-                    val selected = selectedIndex == index
-                    Surface(
-                        shape = RoundedCornerShape(percent = 50),
-                        color = if (selected) {
-                            MaterialTheme.colorScheme.surface
-                        } else {
-                            androidx.compose.ui.graphics.Color.Transparent
-                        },
-                        tonalElevation = if (selected) 1.dp else 0.dp,
-                        shadowElevation = if (selected) 1.dp else 0.dp,
-                        onClick = { onSelect(index) },
+                tabs.forEach { (label, index) ->
+                    TabChip(
+                        label = label,
+                        selected = selectedIndex == index,
+                        onClick = { onSelect(index) }
+                    )
+                }
+            }
+        }
+        if (selectedIndex == 1) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                ToolIconButton(
+                    icon = Icons.AutoMirrored.Filled.Undo,
+                    contentDescription = stringResource(R.string.cd_undo),
+                    enabled = hostState.canUndo,
+                    onClick = { hostState.undo() }
+                )
+                ToolIconButton(
+                    icon = Icons.AutoMirrored.Filled.Redo,
+                    contentDescription = stringResource(R.string.cd_redo),
+                    enabled = hostState.canRedo,
+                    onClick = { hostState.redo() }
+                )
+                Surface(
+                    shape = RoundedCornerShape(percent = 50),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                    modifier = Modifier.padding(start = 2.dp)
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
                         modifier = Modifier.padding(2.dp)
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)
-                        ) {
-                            Icon(
-                                imageVector = icon,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                                tint = if (selected) {
-                                    MaterialTheme.colorScheme.onSurface
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                }
-                            )
-                            Text(
-                                text = label,
-                                style = MaterialTheme.typography.labelLarge.copy(
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
-                                ),
-                                color = if (selected) {
-                                    MaterialTheme.colorScheme.onSurface
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                },
-                                modifier = Modifier.padding(start = 6.dp)
-                            )
-                        }
+                        ModeChip(
+                            label = stringResource(R.string.mode_edit),
+                            selected = !hostState.isPreview,
+                            horizontalPadding = 8.dp,
+                            onClick = { hostState.setPreview(false) }
+                        )
+                        ModeChip(
+                            label = stringResource(R.string.mode_preview),
+                            selected = hostState.isPreview,
+                            horizontalPadding = 8.dp,
+                            onClick = { hostState.setPreview(true) }
+                        )
                     }
                 }
             }
         }
+    }
+}
+
+/** 纯文字分段标签：去掉图标与多余内边距，三个标签合计约 160dp，给右侧工具留出空间。 */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun TabChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    CompositionLocalProvider(
+        LocalMinimumInteractiveComponentSize provides Dp.Unspecified
+    ) {
+        Surface(
+            shape = RoundedCornerShape(percent = 50),
+            color = if (selected) {
+                MaterialTheme.colorScheme.surface
+            } else {
+                Color.Transparent
+            },
+            tonalElevation = if (selected) 1.dp else 0.dp,
+            shadowElevation = if (selected) 1.dp else 0.dp,
+            onClick = onClick
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                ),
+                color = if (selected) {
+                    MaterialTheme.colorScheme.onSurface
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+                maxLines = 1,
+                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+            )
+        }
+    }
+}
+
+/** 工具行里的紧凑图标按钮：30dp 见方，比默认 48dp 触摸靶省出整行高度。 */
+@Composable
+private fun ToolIconButton(
+    icon: ImageVector,
+    contentDescription: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true
+) {
+    Box(
+        modifier = modifier
+            .size(30.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            modifier = Modifier.size(18.dp),
+            tint = if (enabled) {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+            }
+        )
     }
 }
 
@@ -780,90 +966,50 @@ private fun PlanPage(
     }
 }
 
+/**
+ * 标题行里的紧凑操作芯片（约 30dp 高）。
+ *
+ * 取代原来独占一行的 40dp Button：整理/重构/计划与保存现在和标题同处一行，
+ * 图标 14dp + labelSmall，功能不变但纵向省掉一整行。
+ */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun FragmentPageToolbar(
-    currentPage: Int,
-    onOrganize: () -> Unit,
-    onRefine: () -> Unit,
-    onPlan: () -> Unit,
-    onSaveNote: () -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 2.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        when (currentPage) {
-            0 -> TopBarActionButton(
-                label = stringResource(R.string.organize),
-                icon = Icons.Default.AutoFixHigh,
-                containerColor = MaterialTheme.colorScheme.tertiaryContainer,
-                contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
-                onClick = onOrganize
-            )
-            1 -> TopBarActionButton(
-                label = stringResource(R.string.refine),
-                icon = Icons.Default.Brush,
-                containerColor = MaterialTheme.colorScheme.primary,
-                contentColor = MaterialTheme.colorScheme.onPrimary,
-                onClick = onRefine
-            )
-            2 -> TopBarActionButton(
-                label = stringResource(R.string.plan),
-                icon = Icons.Default.CalendarToday,
-                containerColor = MaterialTheme.colorScheme.surface,
-                contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                borderColor = MaterialTheme.colorScheme.outline,
-                onClick = onPlan
-            )
-        }
-
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            TimeDisplay()
-            if (currentPage == 1) {
-                TextButton(onClick = onSaveNote) {
-                    Text(stringResource(R.string.save))
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun TopBarActionButton(
+private fun HeaderChip(
     label: String,
     icon: ImageVector,
     containerColor: Color,
     contentColor: Color,
     borderColor: Color? = null,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    onClick: () -> Unit
 ) {
-    Button(
-        onClick = onClick,
-        modifier = modifier,
-        shape = RoundedCornerShape(8.dp),
-        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-        colors = ButtonDefaults.buttonColors(
-            containerColor = containerColor,
-            contentColor = contentColor
-        ),
-        border = borderColor?.let { BorderStroke(1.dp, it) }
+    CompositionLocalProvider(
+        LocalMinimumInteractiveComponentSize provides Dp.Unspecified
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            modifier = Modifier.size(16.dp)
-        )
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelLarge,
-            modifier = Modifier.padding(start = 6.dp)
-        )
+        Surface(
+            shape = RoundedCornerShape(9.dp),
+            color = containerColor,
+            contentColor = contentColor,
+            border = borderColor?.let { BorderStroke(1.dp, it) }
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(9.dp))
+                    .clickable(onClick = onClick)
+                    .padding(horizontal = 8.dp, vertical = 7.dp)
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    modifier = Modifier.size(14.dp)
+                )
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1,
+                    modifier = Modifier.padding(start = 4.dp)
+                )
+            }
+        }
     }
 }

@@ -279,6 +279,12 @@ adb shell am start -n com.lingji.app/.MainActivity
 - 数据库：Room。
 - 网络：OkHttp + Retrofit（LLM 调用直接使用 OkHttp）。
 - 字符串资源统一放在 `app/src/main/res/values/strings.xml`，按功能分组注释。
+- 位图释放：Compose 绘制路径里**不要**自己写 `bitmap.recycle()`。本地解码的图用
+  `rememberOwnedBitmapState` / `rememberDecodedBitmap`（见 `ui/components/BitmapRelease.kt`），
+  进入共享缓存（HTML 快照 LruCache、coil）的图调 `BitmapRelease.adoptShared` 登记后交给缓存管。
+  原因：`DisposableEffect.onDispose` 在 applyChanges 阶段执行，同帧回收会打掉正要绘制或还压在
+  RenderThread 里的位图，表现为 `Canvas: trying to use a recycled bitmap` 直接闪退。
+  数据层（截图、导入、压缩）里本地创建本地用完的 `recycle()` 不在此列。
 
 ## 下载与安装规范
 

@@ -2,8 +2,6 @@ package com.lingji.app.di
 
 import android.content.Context
 import androidx.room.Room
-import androidx.room.RoomDatabase
-import androidx.sqlite.db.SupportSQLiteDatabase
 import com.lingji.app.data.db.LingjiDatabase
 import com.lingji.app.data.db.dao.SubjectSummaryDao
 import dagger.Module
@@ -63,15 +61,10 @@ object AppModule {
                 LingjiDatabase.MIGRATION_35_36,
                 LingjiDatabase.migration36To37(context)
             )
-            .addCallback(
-                object : RoomDatabase.Callback() {
-                    override fun onOpen(db: SupportSQLiteDatabase) {
-                        db.execSQL(
-                            "UPDATE notebook_pages SET content = '', updatedAt = strftime('%s','now') * 1000, indexedAt = 0 WHERE length(content) > 1200000"
-                        )
-                    }
-                }
-            )
+            // 信息岛：这里原先挂了一个 onOpen 回调，把 length(content) > 1200000 的页面整行
+            // 置空来规避 CursorWindow 超限。那是静默删用户正文的做法（正文一旦超限，下次开库
+            // 就没了）。改由 NotebookContentRepair 在启动时按聊天侧同一套策略处理：先重压内联
+            // 图片，压不下去才丢图/截断，写入侧另有 InlineContentBudget 兜底。
             .build()
     }
 

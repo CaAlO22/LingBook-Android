@@ -36,6 +36,7 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import com.lingji.app.data.edit.EditBatch
 import com.lingji.app.data.reminder.TodoReminderScheduler
+import com.lingji.app.util.ImageDataUri
 import kotlin.coroutines.coroutineContext
 import java.util.UUID
 
@@ -193,6 +194,9 @@ class SubjectRepository @Inject constructor(
 
     companion object {
         private const val MAX_REVISIONS_PER_SUBJECT = 20
+
+        /** 同一页面两次修订的最小间隔：编辑是防抖连写的，逐条快照只会把整页图片重复入库。 */
+        private const val REVISION_COALESCE_MILLIS = 5_000L
     }
 
     suspend fun updateStudyPlan(id: String, content: String) = subjectDao.updateStudyPlan(id, content, System.currentTimeMillis())
@@ -400,7 +404,8 @@ class SubjectRepository @Inject constructor(
     }
 
     suspend fun addPage(subjectId: String, page: NotebookPage) {
-        val count = pageDao.getPagesBySubjectOnce(subjectId).size
+        // 只数行数：整本页面（含图片 Base64）读回来只为取个长度是不必要的。
+        val count = pageDao.countBySubject(subjectId)
         pageDao.insert(page.toEntity(subjectId, count))
     }
 
@@ -414,22 +419,31 @@ class SubjectRepository @Inject constructor(
     }
 
     suspend fun updatePage(subjectId: String, page: NotebookPage) {
-        val existing = pageDao.getPagesBySubjectOnce(subjectId).find { it.id == page.id } ?: return
+        // 只取目标行：原先按 subject 整本 SELECT * 会把所有页面的图片 Base64 一起读回内存。
+        val existing = pageDao.getById(page.id) ?: return
+        if (existing.content == page.content && existing.title == page.title) return
+        val content = safePageContent(page.content)
+        if (existing.content == content && existing.title == page.title) return
+        val now = System.currentTimeMillis()
         val batchId = coroutineContext[EditBatch]?.batchId
-        revisionDao.insert(
-            NoteRevisionEntity(
-                id = UUID.randomUUID().toString(),
-                subjectId = subjectId,
-                pageId = page.id,
-                field = "page",
-                prevContent = existing.content,
-                prevTitle = existing.title,
-                batchId = batchId,
-                createdAt = System.currentTimeMillis()
+        // 修订快照是整页正文（含图片 Base64）。连写只留一条，否则一次编辑就把整页复制几十遍。
+        val latestRevisionAt = revisionDao.getLatestCreatedAtForPage(page.id)
+        if (latestRevisionAt == null || now - latestRevisionAt >= REVISION_COALESCE_MILLIS) {
+            revisionDao.insert(
+                NoteRevisionEntity(
+                    id = UUID.randomUUID().toString(),
+                    subjectId = subjectId,
+                    pageId = page.id,
+                    field = "page",
+                    prevContent = existing.content,
+                    prevTitle = existing.title,
+                    batchId = batchId,
+                    createdAt = now
+                )
             )
-        )
-        trimRevisions(subjectId)
-        pageDao.update(page.id, page.title, page.content, page.updatedAt)
+            trimRevisions(subjectId)
+        }
+        pageDao.update(page.id, page.title, content, page.updatedAt)
     }
 
     suspend fun deletePage(subjectId: String, pageId: String) {
@@ -758,12 +772,19 @@ class SubjectRepository @Inject constructor(
         id = id,
         subjectId = subjectId,
         title = title,
-        content = content,
+        // 信息岛：新增、插页、导入、云端下行都经过这里，统一过一次体积保护
+        content = safePageContent(content),
         orderIndex = orderIndex,
         createdAt = createdAt,
         updatedAt = updatedAt,
         indexedAt = indexedAt
     )
+
+    /**
+     * 信息岛：把正文里的内联图片压进 SQLite 单行字节预算（与聊天侧共用 [com.lingji.app.util.InlineContentBudget]）。
+     * 写入只做重压缩，不丢图也不截正文；确实压不下的极端页面由 [com.lingji.app.data.db.NotebookContentRepair] 兜底。
+     */
+    private fun safePageContent(content: String): String = ImageDataUri.compactInlineImages(content)
 
     private fun NotebookPageEntity.toDomain() = NotebookPage(id, title, content, createdAt, updatedAt, indexedAt)
 

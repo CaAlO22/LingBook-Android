@@ -19,13 +19,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Redo
-import androidx.compose.material.icons.automirrored.filled.Toc
-import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -106,6 +102,15 @@ private fun findNoteMatches(text: String, query: String): List<IntRange> {
         .toList()
 }
 
+/**
+ * 笔记编辑器的宿主状态。
+ *
+ * 信息岛（紧凑正文布局）：编辑/预览、撤销/重做、目录、搜索这些控件原先固定在编辑器
+ * 自带的工具栏行里，竖屏小屏上单独占掉 64dp 正文高度。现在编辑器不再渲染那一行，
+ * 控件状态与动作上提到宿主：[NoteEditorHostState] 暴露 isPreview / canUndo / canRedo
+ * 与 undo() / redo() / requestToc() / requestSearch()，由页面把它们画进自己的工具行。
+ * 因此接入方必须传 hostState 并提供这些入口，否则功能不可达。
+ */
 class NoteEditorHostState internal constructor() {
     var scrollByOp by mutableStateOf<((Float) -> Unit)?>(null)
         internal set
@@ -113,6 +118,46 @@ class NoteEditorHostState internal constructor() {
         internal set
     var isScrollInProgress by mutableStateOf(false)
         internal set
+
+    /** 编辑 / 预览。上提到宿主后页面可直接渲染切换芯片。 */
+    var isPreview by mutableStateOf(false)
+        internal set
+
+    var canUndo by mutableStateOf(false)
+        internal set
+    var canRedo by mutableStateOf(false)
+        internal set
+
+    // 动作本身用普通字段保存（不进快照状态）：宿主只调用、不读取，
+    // 若把每次重组新建的 lambda 写进 mutableStateOf，会让宿主与编辑器互相触发重组。
+    internal var undoOp: (() -> Unit)? = null
+    internal var redoOp: (() -> Unit)? = null
+
+    /** 宿主发起的「打开目录 / 打开搜索」请求，编辑器消费后自动复位。 */
+    var tocRequest by mutableStateOf(false)
+        internal set
+    var searchRequest by mutableStateOf(false)
+        internal set
+
+    fun setPreview(value: Boolean) {
+        isPreview = value
+    }
+
+    fun undo() {
+        undoOp?.invoke()
+    }
+
+    fun redo() {
+        redoOp?.invoke()
+    }
+
+    fun requestToc() {
+        tocRequest = true
+    }
+
+    fun requestSearch() {
+        searchRequest = true
+    }
 
     fun scrollBy(delta: Float) {
         scrollByOp?.invoke(delta)
@@ -128,14 +173,14 @@ fun NoteEditor(
     onValueChange: (String) -> Unit,
     modifier: Modifier = Modifier,
     readOnly: Boolean = false,
-    label: String? = null,
     bottomContentPadding: Dp = 8.dp,
     onCursorYChange: ((Float) -> Unit)? = null,
     onDebugInfo: ((String) -> Unit)? = null,
     showNavigationTools: Boolean = false,
     hostState: NoteEditorHostState = remember { NoteEditorHostState() }
 ) {
-    var isPreview by remember { mutableStateOf(false) }
+    // 编辑/预览状态上提到宿主：页面可以把它渲染进合并后的工具行，而不必自带一行工具栏。
+    val isPreview = hostState.isPreview
     val undoManager = remember { UndoManager(value) }
 
     LaunchedEffect(value) {
@@ -164,6 +209,28 @@ fun NoteEditor(
     val searchableText = if (isPreview) previewText else value
     val searchMatches = remember(searchableText, searchQuery) {
         findNoteMatches(searchableText, searchQuery)
+    }
+
+    // 信息岛（紧凑正文布局）：把撤销/重做能力与动作交给宿主，页面合并工具行时由页面自己画按钮。
+    SideEffect {
+        hostState.canUndo = undoManager.canUndo
+        hostState.canRedo = undoManager.canRedo
+        hostState.undoOp = { undoManager.undo()?.let(onValueChange) }
+        hostState.redoOp = { undoManager.redo()?.let(onValueChange) }
+    }
+
+    LaunchedEffect(hostState.tocRequest) {
+        if (hostState.tocRequest) {
+            showToc = true
+            hostState.tocRequest = false
+        }
+    }
+
+    LaunchedEffect(hostState.searchRequest) {
+        if (hostState.searchRequest) {
+            showSearch = true
+            hostState.searchRequest = false
+        }
     }
 
     val scrollState = rememberScrollState()
@@ -230,116 +297,38 @@ fun NoteEditor(
     }
 
     Column(modifier = modifier.fillMaxSize()) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            label?.let {
-                Text(
-                    text = it,
-                    style = MaterialTheme.typography.titleSmall
-                )
-            }
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-                verticalAlignment = Alignment.CenterVertically
+        // 信息岛（紧凑正文布局）：目录、搜索、撤销、重做、编辑|预览不再自带一整行工具栏
+        // （那一行在 360dp 竖屏上固定吃掉 64dp 正文高度），改由页面合并进分段标签行，
+        // 控件状态与动作通过 NoteEditorHostState 双向传递。
+        // 这里只保留目录浮层的锚点：菜单位置与原先挂在工具栏图标下方时一致。
+        Box(modifier = Modifier.size(1.dp)) {
+            DropdownMenu(
+                expanded = showToc,
+                onDismissRequest = { showToc = false },
+                modifier = Modifier
+                    .widthIn(max = 280.dp)
+                    .heightIn(max = 360.dp)
             ) {
-                if (showNavigationTools) {
-                    Box {
-                        IconButton(onClick = { showToc = true }) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.Toc,
-                                contentDescription = stringResource(R.string.note_toc),
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                        DropdownMenu(
-                            expanded = showToc,
-                            onDismissRequest = { showToc = false },
-                            modifier = Modifier
-                                .widthIn(max = 280.dp)
-                                .heightIn(max = 360.dp)
-                        ) {
-                            if (headings.isEmpty()) {
-                                DropdownMenuItem(
-                                    text = { Text(stringResource(R.string.note_no_headings)) },
-                                    onClick = { showToc = false }
+                if (headings.isEmpty()) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.note_no_headings)) },
+                        onClick = { showToc = false }
+                    )
+                } else {
+                    headings.forEachIndexed { index, heading ->
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = heading.title,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(start = ((heading.level - 1) * 10).dp)
                                 )
-                            } else {
-                                headings.forEachIndexed { index, heading ->
-                                    DropdownMenuItem(
-                                        text = {
-                                            Text(
-                                                text = heading.title,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.padding(start = ((heading.level - 1) * 10).dp)
-                                            )
-                                        },
-                                        onClick = {
-                                            showToc = false
-                                            scrollToHeading(index)
-                                        }
-                                    )
-                                }
+                            },
+                            onClick = {
+                                showToc = false
+                                scrollToHeading(index)
                             }
-                        }
-                    }
-                    IconButton(
-                        onClick = {
-                            showSearch = !showSearch
-                            showToc = false
-                            if (!showSearch) searchQuery = ""
-                        }
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Search,
-                            contentDescription = stringResource(R.string.note_search),
-                            tint = if (showSearch) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                }
-                IconButton(
-                    onClick = { undoManager.undo()?.let(onValueChange) },
-                    enabled = undoManager.canUndo
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.Undo,
-                        contentDescription = stringResource(R.string.cd_undo),
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-                IconButton(
-                    onClick = { undoManager.redo()?.let(onValueChange) },
-                    enabled = undoManager.canRedo
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.Redo,
-                        contentDescription = stringResource(R.string.cd_redo),
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-                Surface(
-                    shape = RoundedCornerShape(percent = 50),
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
-                ) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.padding(2.dp)
-                    ) {
-                        ModeChip(
-                            label = stringResource(R.string.mode_edit),
-                            selected = !isPreview,
-                            onClick = { isPreview = false }
-                        )
-                        ModeChip(
-                            label = stringResource(R.string.mode_preview),
-                            selected = isPreview,
-                            onClick = { isPreview = true }
                         )
                     }
                 }
@@ -542,7 +531,9 @@ fun NoteEditor(
                 }
         }
 
-        // 滚动区域撑满剩余空间，底部 padding 确保文字可滚动到悬浮栏后方
+        // 滚动区域撑满剩余空间。底部留白交给调用方：悬浮栏改成占位式的固定细条后，
+        // 正文不再需要为「被压住的部分」预留 160dp 滚动空间（那个值原本还让最后一屏
+        // 出现大片空白）。这里只留一点滚动余量。
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -552,7 +543,7 @@ fun NoteEditor(
                     hostState.scrollViewportTop = coords.positionInRoot().y
                 }
                 .verticalScroll(scrollState)
-                .padding(bottom = 160.dp)
+                .padding(bottom = bottomContentPadding)
         ) {
             if (isPreview) {
                 Column(
@@ -635,7 +626,8 @@ fun NoteEditor(
 internal fun ModeChip(
     label: String,
     selected: Boolean,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    horizontalPadding: Dp = 12.dp
 ) {
     CompositionLocalProvider(
         LocalMinimumInteractiveComponentSize provides Dp.Unspecified
@@ -659,7 +651,7 @@ internal fun ModeChip(
                 } else {
                     MaterialTheme.colorScheme.onSurfaceVariant
                 },
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 1.dp)
+                modifier = Modifier.padding(horizontal = horizontalPadding, vertical = 1.dp)
             )
         }
     }

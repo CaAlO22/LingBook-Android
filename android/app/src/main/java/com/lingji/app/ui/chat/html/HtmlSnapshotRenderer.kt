@@ -12,6 +12,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
+import com.lingji.app.ui.components.BitmapRelease
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
@@ -34,6 +35,8 @@ object HtmlSnapshotRenderer {
     private const val FRAME_TIMEOUT_MS = 1_000L
     private const val MAX_HEIGHT_PX = 4096
 
+    // 故意**不**重写 entryRemoved 去 recycle：被淘汰的快照可能正被某个气泡的绘制帧引用，
+    // 而且 API 26+ 的位图像素在 native 内存、由 finalizer 释放。这里只丢引用，不碰位图本体。
     private val cache = object : LruCache<String, Bitmap>(MAX_CACHE_BYTES) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
@@ -162,6 +165,10 @@ object HtmlSnapshotRenderer {
     }
 
     fun put(key: String, bitmap: Bitmap) {
+        // 快照位图由 LruCache 长期持有，同一个 key 还可能被多个气泡同时绘制（同一条回复里重复的
+        // 图示、或历史消息与流式行同时出现）。这里登记为**共享**：任何界面的位图释放策略都不许
+        // 回收它，淘汰只交给缓存本身与 GC，避免 use-after-recycle。
+        BitmapRelease.adoptShared(bitmap)
         cache.put(key, bitmap)
         sizeCache.put(key, intArrayOf(bitmap.width, bitmap.height))
     }

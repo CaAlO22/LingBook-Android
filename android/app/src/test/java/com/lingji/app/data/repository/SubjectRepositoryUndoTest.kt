@@ -84,8 +84,9 @@ class SubjectRepositoryUndoTest {
             id = "p1", subjectId = "s2", title = "旧标题", content = "旧内容",
             orderIndex = 0, createdAt = 0L, updatedAt = 0L, indexedAt = 0L
         )
-        coEvery { pageDao.getPagesBySubjectOnce("s2") } returns listOf(pageEntity)
+        coEvery { pageDao.getById("p1") } returns pageEntity
         coEvery { pageDao.update("p1", "新标题", "新内容", any()) } returns Unit
+        coEvery { revisionDao.getLatestCreatedAtForPage("p1") } returns null
         val revisionSlot = slot<NoteRevisionEntity>()
         coEvery { revisionDao.insert(capture(revisionSlot)) } returns Unit
 

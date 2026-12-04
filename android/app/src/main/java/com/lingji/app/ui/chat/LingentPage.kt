@@ -1,9 +1,7 @@
 package com.lingji.app.ui.chat
 
 import android.content.Intent
-import android.graphics.BitmapFactory
 import android.net.Uri
-import android.util.Base64
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -108,6 +106,7 @@ import com.lingji.app.ui.components.LingjiDialogDismissButton
 import com.lingji.app.ui.components.MarkdownView
 import com.lingji.app.ui.components.arrowKeyCursorBehavior
 import com.lingji.app.ui.components.enterSendBehavior
+import com.lingji.app.ui.components.rememberDecodedBitmap
 import com.lingji.app.ui.components.uriToBase64
 import com.lingji.app.ui.viewmodel.HomeChatMessage
 import com.lingji.app.util.copyPlainText
@@ -220,6 +219,8 @@ fun LingentPage(
     var bubbleMenuAnchor by remember { mutableStateOf(Offset.Zero) }
     var selectingTextContent by remember { mutableStateOf<String?>(null) }
     val listState = rememberLazyListState()
+    // 条目高度锚定：LaTeX/图片/HTML 快照异步出图后重新排版，不再把用户正在看的内容顶走
+    val chatScrollAnchor = remember(currentConversationId) { ChatScrollAnchor() }
     val dateFormat = remember { SimpleDateFormat("MM/dd HH:mm", Locale.getDefault()) }
     // 气泡下方发送时间：当天只显示时分，跨天补上日期
     val bubbleTimeFormat = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
@@ -493,12 +494,18 @@ fun LingentPage(
                         }
                     }
                 }
-                itemsIndexed(messages, key = { index, msg -> msg.id ?: "tmp_$index" }) { _, msg ->
+                itemsIndexed(messages, key = { index, msg -> msg.id ?: "tmp_$index" }) { index, msg ->
                     val isUser = msg.role == "user"
                     val isTool = msg.role == "tool"
+                    val anchorModifier = Modifier.chatScrollAnchor(
+                        listState = listState,
+                        scrollAnchor = chatScrollAnchor,
+                        key = msg.id ?: "tmp_$index",
+                        contentId = msg.content.hashCode()
+                    )
                     if (isTool) {
                         Row(
-                            modifier = Modifier
+                            modifier = anchorModifier
                                 .fillMaxWidth()
                                 .padding(vertical = 2.dp, horizontal = 6.dp),
                             verticalAlignment = Alignment.CenterVertically
@@ -518,7 +525,7 @@ fun LingentPage(
                         }
                     } else {
                         Column(
-                            modifier = Modifier
+                            modifier = anchorModifier
                                 .fillMaxWidth()
                                 .padding(vertical = 4.dp),
                             horizontalAlignment = if (isUser) Alignment.End
@@ -529,6 +536,7 @@ fun LingentPage(
                                 "CHAT" -> stringResource(R.string.say_source_chat)
                                 "URGENT" -> stringResource(R.string.say_source_urgent)
                                 "NOTICE" -> stringResource(R.string.say_source_notice)
+                                "CONFIRM" -> stringResource(R.string.say_source_confirm)
                                 else -> null
                             }
                             Text(
@@ -733,9 +741,15 @@ fun LingentPage(
                 }
 
                 if (streamLine.isNotEmpty()) {
-                    item {
+                    item(key = "__stream__") {
                         Column(
                             modifier = Modifier
+                                .chatScrollAnchor(
+                                    listState = listState,
+                                    scrollAnchor = chatScrollAnchor,
+                                    key = "__stream__",
+                                    contentId = streamLine.hashCode()
+                                )
                                 .fillMaxWidth()
                                 .padding(vertical = 4.dp)
                         ) {
@@ -804,13 +818,9 @@ fun LingentPage(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 selectedImages.forEachIndexed { index, base64 ->
-                    val bitmap = remember(base64) {
-                        try {
-                            val bytes = Base64.decode(base64.substringAfter(","), Base64.NO_WRAP)
-                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                        } catch (e: Exception) { null }
-                    }
-                    if (bitmap != null) {
+                    // 缩略图只有 64dp，限边解码并交给统一策略管理所有权与释放（见 BitmapRelease）
+                    val bitmap = rememberDecodedBitmap(base64, maxDimension = 256)
+                    if (bitmap != null && !bitmap.isRecycled) {
                         Box(
                             modifier = Modifier
                                 .size(64.dp)

@@ -132,14 +132,9 @@ private fun ImageViewerContent(
     state: ImageViewerState,
     modifier: Modifier = Modifier
 ) {
-    val bitmapState = produceState<Bitmap?>(initialValue = null, imageUrl) {
-        value = null
-        value = withContext(Dispatchers.IO) { decodeBase64Image(imageUrl, maxDimension = 1920) }
-    }
-    val bitmap = bitmapState.value
-    DisposableEffect(bitmap) {
-        onDispose { bitmap?.takeIf { !it.isRecycled }?.recycle() }
-    }
+    // 解码与释放走统一的 [BitmapRelease] 策略：effect 建立时按不可变引用捕获那张位图，
+    // 并推迟到 dispose 之后的帧再回收，避免回收仍在绘制管线里的位图。
+    val bitmap = rememberDecodedBitmap(imageUrl, maxDimension = 1920)
 
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()

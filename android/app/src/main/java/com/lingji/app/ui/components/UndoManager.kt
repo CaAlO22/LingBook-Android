@@ -18,6 +18,7 @@ class UndoManager<T>(
 ) {
     private val undoStack = ArrayDeque<T>()
     private val redoStack = ArrayDeque<T>()
+    private var lastPushAt = 0L
 
     var value by mutableStateOf(initialValue)
         private set
@@ -40,11 +41,24 @@ class UndoManager<T>(
 
     /**
      * 记录新值。若与当前值相同则忽略；否则压入撤销栈并清空重做栈。
+     *
+     * @param coalesceMillis 距上次入栈不超过该时长时只更新当前值、不再压一份快照。
+     *   笔记本一页正文可能内联整页图片的 Base64，逐键存档会把同一份内容复制几十遍。
+     * @param nowMillis 时间注入点，便于单测。
      */
-    fun update(newValue: T) {
+    fun update(
+        newValue: T,
+        coalesceMillis: Long = 0L,
+        nowMillis: Long = System.currentTimeMillis()
+    ) {
         if (newValue == value) return
-        undoStack.addLast(value)
-        if (undoStack.size > maxHistory) undoStack.removeFirst()
+        val coalesced = coalesceMillis > 0L && undoStack.isNotEmpty() &&
+            nowMillis - lastPushAt < coalesceMillis
+        if (!coalesced) {
+            undoStack.addLast(value)
+            if (undoStack.size > maxHistory) undoStack.removeFirst()
+            lastPushAt = nowMillis
+        }
         redoStack.clear()
         value = newValue
         updateStates()

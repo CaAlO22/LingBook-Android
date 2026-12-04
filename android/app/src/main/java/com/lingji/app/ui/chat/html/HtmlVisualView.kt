@@ -49,6 +49,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.lingji.app.R
+import com.lingji.app.ui.components.takeIfUsable
 
 private fun Color.toCssHex(): String = String.format("#%06X", 0xFFFFFF and this.toArgb())
 
@@ -114,7 +115,9 @@ fun HtmlVisualView(
         }
     }
 
-    val bmp = bitmap
+    // 快照位归 HtmlSnapshotRenderer 的 LruCache 所有（已登记为共享，任何释放策略都不会回收它），
+    // 本组件只画不释放。这里的守卫用统一兜底：万一被别的持有者回收，宁可少画一帧也不要崩。
+    val bmp = bitmap.takeIfUsable()
     when {
         bmp != null -> {
             Box(

@@ -16,6 +16,10 @@ interface NotebookPageDao {
     @Query("SELECT * FROM notebook_pages WHERE subjectId = :subjectId ORDER BY orderIndex ASC")
     suspend fun getPagesBySubjectOnce(subjectId: String): List<NotebookPageEntity>
 
+    /** 信息岛：只需要页数时用 COUNT，避免把整本页面的图片 Base64 读进内存。 */
+    @Query("SELECT COUNT(*) FROM notebook_pages WHERE subjectId = :subjectId")
+    suspend fun countBySubject(subjectId: String): Int
+
     @Query("SELECT * FROM notebook_pages ORDER BY orderIndex ASC")
     fun getAllPages(): Flow<List<NotebookPageEntity>>
 
@@ -50,6 +54,21 @@ interface NotebookPageDao {
 
     @Query("UPDATE notebook_pages SET indexedAt = :indexedAt WHERE id = :id")
     suspend fun updateIndexedAt(id: String, indexedAt: Long)
+
+    // ── 体积保护与自愈（与聊天侧同一套策略）──
+
+    /** 正文超过阈值的页面 id；WHERE 里的 length() 在 SQLite 内部计算，不经过 CursorWindow。 */
+    @Query("SELECT id FROM notebook_pages WHERE length(CAST(content AS BLOB)) > :thresholdBytes")
+    suspend fun getOversizedPageIds(thresholdBytes: Int): List<String>
+
+    @Query("SELECT id FROM notebook_pages WHERE subjectId = :subjectId AND length(CAST(content AS BLOB)) > :thresholdBytes")
+    suspend fun getOversizedPageIdsInSubject(subjectId: String, thresholdBytes: Int): List<String>
+
+    @Query("SELECT substr(content, :start, :count) FROM notebook_pages WHERE id = :id")
+    suspend fun readContentChunk(id: String, start: Int, count: Int): String?
+
+    @Query("UPDATE notebook_pages SET content = :content, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun updateContent(id: String, content: String, updatedAt: Long)
 
     // ── 云同步 ──
 

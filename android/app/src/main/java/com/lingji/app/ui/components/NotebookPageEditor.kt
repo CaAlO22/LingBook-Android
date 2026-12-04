@@ -73,17 +73,21 @@ import kotlin.math.abs
 
 private data class PageEditState(val title: String, val content: String)
 
+/** 连续输入合并成一步撤销：整页正文可能内联几十万字节的图片 Base64，逐键存档会复制同一份内容几十遍。 */
+private const val UNDO_COALESCE_MILLIS = 800L
+
 /**
  * 将页面内容解析为可编辑的文本段与图片段，按原有顺序混排。
+ * internal 是为了让“大正文（整页图片 Base64）不会被当成纯文本反复复制”这一点能进单测。
  */
-private sealed class PageSegment {
+internal sealed class PageSegment {
     data class Text(val text: String) : PageSegment()
     data class Image(val url: String) : PageSegment()
 }
 
-private fun imageMarkdown(url: String): String = "![图片]($url)"
+internal fun imageMarkdown(url: String): String = "![图片]($url)"
 
-private fun parsePageContent(content: String): List<PageSegment> {
+internal fun parsePageContent(content: String): List<PageSegment> {
     if (content.isEmpty()) return listOf(PageSegment.Text(""))
     val result = mutableListOf<PageSegment>()
     var lastIndex = 0
@@ -102,7 +106,7 @@ private fun parsePageContent(content: String): List<PageSegment> {
     return result
 }
 
-private fun List<PageSegment>.toContent(): String = joinToString("") {
+internal fun List<PageSegment>.toContent(): String = joinToString("") {
     when (it) {
         is PageSegment.Text -> it.text
         is PageSegment.Image -> imageMarkdown(it.url)
@@ -400,7 +404,10 @@ fun NotebookPageEditor(
             UnderlinedTitleField(
                 value = title,
                 onValueChange = {
-                    undoManager.update(PageEditState(it, content))
+                    undoManager.update(
+                        PageEditState(it, content),
+                        coalesceMillis = UNDO_COALESCE_MILLIS
+                    )
                     val updated = undoManager.value
                     onUpdate(page.copy(title = updated.title, content = updated.content, updatedAt = System.currentTimeMillis()))
                 },
@@ -505,7 +512,10 @@ fun NotebookPageEditor(
                                             }
                                         }.joinToString("")
                                         if (newContent != content) {
-                                            undoManager.update(PageEditState(title, newContent))
+                                            undoManager.update(
+                                                PageEditState(title, newContent),
+                                                coalesceMillis = UNDO_COALESCE_MILLIS
+                                            )
                                             val updated = undoManager.value
                                             onUpdate(
                                                 page.copy(
@@ -672,20 +682,15 @@ private fun ImageCard(
     onRemove: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var bitmap by remember(imageUrl) { mutableStateOf<android.graphics.Bitmap?>(null) }
-    var loadFailed by remember(imageUrl) { mutableStateOf(false) }
-
-    LaunchedEffect(imageUrl) {
-        bitmap = null
-        loadFailed = false
-        bitmap = withContext(Dispatchers.IO) {
-            decodeBase64Image(imageUrl, maxDimension = 720)
-        }
-        loadFailed = bitmap == null
+    // 位图的解码、所有权、释放统一交给 [BitmapRelease]（笔记 / 聊天 / 工作流同一套策略）。
+    // 旧实现把解码与回收散在这里，onDispose 读的是被委托的 var：null→位图 在同一次 applyChanges
+    // 里完成，dispose 又早于绘制，于是回收了本帧正要画的那张图，表现为“插入图片即崩、
+    // 重开该笔记再崩”（Canvas: trying to use a recycled bitmap）。
+    val image = rememberOwnedBitmapState(imageUrl) {
+        decodeBase64Image(imageUrl, maxDimension = 720)
     }
-    DisposableEffect(bitmap) {
-        onDispose { bitmap?.takeIf { !it.isRecycled }?.recycle() }
-    }
+    val bitmap = (image as? OwnedBitmapState.Ready)?.bitmap
+    val loadFailed = image is OwnedBitmapState.Failed
 
     val targetSize = bitmap?.takeIf { !it.isRecycled }?.let { bmp ->
         computeInlineImageSize(
