@@ -37,7 +37,11 @@ object MemoryTools {
     private fun formatTime(millis: Long): String =
         SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(millis))
 
-    /** 中文无空格分词，用相邻二字组的重合度做轻量相关性打分。 */
+    /**
+     * 中文无空格分词，用相邻二字组的重合度做轻量相关性打分。
+     * 与 `domain/memory/MemorySimilarity` 用途不同：这里只要召回排序（保留原文二字组，命中越多越靠前），
+     * 那边要判「两段话是不是同一件事」，需要剥掉人称与疑问脚手架再归一，故不合并实现。
+     */
     private fun bigrams(text: String): Set<String> {
         val clean = text.filter { !it.isWhitespace() }
         if (clean.length < 2) return if (clean.isEmpty()) emptySet() else setOf(clean)

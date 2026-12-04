@@ -21,9 +21,11 @@ import com.lingji.app.data.db.entities.SayCandidateEntity
 import com.lingji.app.data.remote.LLMService
 import com.lingji.app.data.repository.SettingsRepository
 import com.lingji.app.domain.dream.DailyQuotaSampler
+import com.lingji.app.domain.dream.DreamConfirmationGate
 import com.lingji.app.domain.dream.DreamDiary
 import com.lingji.app.domain.dream.DreamInputBuilder
 import com.lingji.app.domain.dream.DreamInputItem
+import com.lingji.app.domain.dream.DreamMemoryContext
 import com.lingji.app.domain.dream.DreamOutput
 import com.lingji.app.domain.dream.DreamOutputParser
 import com.lingji.app.domain.dream.DreamPrompt
@@ -119,7 +121,9 @@ class DreamCoordinator @Inject constructor(
         val nextWatermark = pendingAt?.let { (it - 1).coerceAtLeast(since) } ?: snapshotAt
         val hasBacklog = nextWatermark < snapshotAt
         val input = batch.input
-        val context = if (dailyRun) buildDailyContext(today) else ""
+        // 轻量整理也注入记忆上下文（档案 + 现有可维护记忆），否则模型看不见已记住的信息，
+        // 会把同一件事再做成一条「要不要记住」。日记与习惯那几段仍只在每日整理注入。
+        val context = if (dailyRun) buildDailyContext(today) else buildMemoryContext()
         val prompt = DreamPrompt.user(
             input = input,
             nowText = timeFormat.format(Date(snapshotAt)),
@@ -218,9 +222,22 @@ class DreamCoordinator @Inject constructor(
                     MemoryPolicy.LIMITS[category]?.let { memoryDao.trimToLimit(category, it) }
                 }
             }
-            output.confirmations.forEach { question ->
+            // 提示词已要求「档案里有的不要再问」，但模型仍会照问，所以落库前再拦一道：
+            // 与 agent_memories 全文（含本轮刚写入的）做二字组重合比较，命中即丢弃；
+            // 冷却窗口内问过的同一件事也不再问第二遍；单次最多 5 条。
+            val confirmations = DreamConfirmationGate.gate(
+                questions = output.confirmations,
+                knownMemories = memoryDao.getAllOnce().map { it.content },
+                recentQuestions = contentDao.confirmContentsSince(
+                    since = snapshotAt - DreamConfirmationGate.COOLDOWN_MS,
+                    limit = DreamConfirmationGate.HISTORY_LIMIT
+                )
+            )
+            confirmations.forEach { question ->
+                // 待确认问句是灵记主动发问，不是用户设的提醒：单独用 CONFIRM 落库，
+                // 与 NoticeExecutionService 的定时提醒（NOTICE）在界面上区分开。
                 val key = "confirm:$today:${hash(question)}"
-                if (appendMessage("system", question, "NOTICE", "SYSTEM", key, snapshotAt)) confirmCount++
+                if (appendMessage("system", question, "CONFIRM", "SYSTEM", key, snapshotAt)) confirmCount++
             }
             if (deliverySettings.chatSayEnabled && quota > 0) {
                 output.chatCandidates.forEach { idea ->
@@ -316,12 +333,28 @@ class DreamCoordinator @Inject constructor(
             "- [${habit.key}] score=${"%.2f".format(habit.score)}；support_days=${habit.supportDays}；last_seen=${habit.lastSeen}；${habit.statement}；触发=${habit.triggerJson}"
         }.ifBlank { "（暂无）" })
 
-        append("\n\n【现有记忆（非 profile，可维护）】\n")
-        val memories = memoryDao.getAllOnce().filter { it.category in MemoryPolicy.MAINTAINABLE }
-        append(memories.joinToString("\n") { memory ->
-            "- [${memory.id}] (${memory.category} ${dateFormat.format(Date(memory.createdAt))}) ${memory.content}"
-        }.ifBlank { "（暂无）" })
+        append("\n\n").append(buildMemoryContext())
     }
+
+    /**
+     * 记忆上下文 = 只读档案 + 现有可维护记忆。
+     * 每日整理与轻量整理共用：这是 dream 唯一能看见「自己已经记住了什么」的途径，
+     * 缺了它，模型会照着新素材把早已确认过的信息再问一遍。
+     */
+    private suspend fun buildMemoryContext(): String {
+        val profiles = memoryDao.getByCategoryOnce(MemoryPolicy.PROFILE).map { it.toContextLine() }
+        val maintainable = memoryDao.getAllOnce()
+            .filter { it.category in MemoryPolicy.MAINTAINABLE }
+            .map { it.toContextLine() }
+        return DreamMemoryContext.render(profiles, maintainable)
+    }
+
+    private fun AgentMemoryEntity.toContextLine() = DreamMemoryContext.Line(
+        id = id,
+        category = category,
+        createdOn = dateFormat.format(Date(createdAt)),
+        content = content
+    )
 
     private suspend fun appendDiary(diary: DreamDiary, now: Long) {
         val existing = diaryDao.getByDate(diary.date)

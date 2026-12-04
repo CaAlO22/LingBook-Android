@@ -51,6 +51,15 @@ interface DreamContentDao {
 
     @Query("SELECT content AS text FROM home_messages WHERE updatedAt > :since AND role IN ('user','assistant') AND conversation_id != 'agent-notice-inbox' AND conversation_id NOT LIKE 'proactive:%'")
     suspend fun recentMessageText(since: Long): List<DreamTextOnlyRow>
+
+    /**
+     * 近期已写过的待确认问句，供 dream 跨天冷却去重（同一件事换个日期也会生成新的 event_key）。
+     * 按 `event_key LIKE 'confirm:%'` 取而不是按 proactive_type：早期问句与定时提醒共用过 `NOTICE`，
+     * 启动时的 HomeChatDao.retagLegacyConfirmations 才把它们改判成 `CONFIRM`，前缀从写入起就稳定。
+     */
+    @Query("SELECT content FROM home_messages WHERE event_key LIKE 'confirm:%' AND timestamp > :since " +
+        "ORDER BY timestamp DESC LIMIT :limit")
+    suspend fun confirmContentsSince(since: Long, limit: Int): List<String>
 }
 
 data class DreamSubjectRow(val id: String, val text: String, val updatedAt: Long)

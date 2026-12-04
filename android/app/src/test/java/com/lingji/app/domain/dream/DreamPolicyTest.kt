@@ -82,6 +82,63 @@ class DreamPolicyTest {
     }
 
     @Test
+    fun lightRunPromptStillCarriesMemoryContext() {
+        val context = DreamMemoryContext.render(
+            profiles = listOf(DreamMemoryContext.Line("p1", "profile", "2026-11-01", "用户养了一只叫团子的猫")),
+            maintainable = listOf(DreamMemoryContext.Line("m1", "preference", "2026-11-02", "用户偏好深色模式"))
+        )
+        val light = DreamPrompt.user(
+            input = "- 【碎片】今天买了两斤苹果",
+            nowText = "2026-12-04 21:00",
+            diaryDate = "2026-12-04",
+            quota = 1,
+            daily = false,
+            context = context
+        )
+        assertTrue(light.contains(DreamMemoryContext.PROFILE_TITLE))
+        assertTrue(light.contains("用户养了一只叫团子的猫"))
+        assertTrue(light.contains("用户偏好深色模式"))
+
+        val withoutContext = DreamPrompt.user(
+            input = "- 【碎片】今天买了两斤苹果",
+            nowText = "2026-12-04 21:00",
+            diaryDate = "2026-12-04",
+            quota = 1,
+            daily = false
+        )
+        assertFalse(withoutContext.contains(DreamMemoryContext.PROFILE_TITLE))
+    }
+
+    @Test
+    fun memoryContextHidesProfileIdsAndOrdersProfileFirst() {
+        val context = DreamMemoryContext.render(
+            profiles = listOf(DreamMemoryContext.Line("p1", "profile", "2026-11-01", "用户叫小林")),
+            maintainable = listOf(DreamMemoryContext.Line("m1", "preference", "2026-11-02", "用户偏好深色模式"))
+        )
+        // 档案段不给 id，模型就无法把 profile 写进 memory_maintenance 候选。
+        assertFalse(context.contains("p1"))
+        assertTrue(context.contains("[m1]"))
+        assertTrue(
+            context.indexOf(DreamMemoryContext.PROFILE_TITLE) < context.indexOf(DreamMemoryContext.MEMORY_TITLE)
+        )
+    }
+
+    @Test
+    fun memoryContextRendersEmptySectionsAsPlaceholder() {
+        val context = DreamMemoryContext.render(emptyList(), emptyList())
+        assertTrue(context.contains(DreamMemoryContext.PROFILE_TITLE))
+        assertTrue(context.contains(DreamMemoryContext.MEMORY_TITLE))
+        assertEquals(2, context.split("（暂无）").size - 1)
+    }
+
+    @Test
+    fun systemPromptForbidsReaskingWhatIsAlreadyRemembered() {
+        assertTrue(DreamPrompt.system.contains(DreamMemoryContext.PROFILE_TITLE))
+        assertTrue(DreamPrompt.system.contains("同一件事只是换了说法，也算已覆盖"))
+        assertTrue(DreamPrompt.system.contains("confirmations 每次最多 5 条"))
+    }
+
+    @Test
     fun inputBuilder_prioritizesNotesAndRespectsBudget() {
         val items = listOf(
             DreamInputItem("对话", "chat", 10, "聊".repeat(10_000)),
