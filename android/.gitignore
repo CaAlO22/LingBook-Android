@@ -54,3 +54,6 @@ release_v*.json
 
 # Node dependencies for icon generation scripts
 scripts/node_modules/
+
+# 证据目录里的 uiautomator 层级 dump 属于调试产物，入库只留截图与报告
+docs/evidence/**/*.xml
