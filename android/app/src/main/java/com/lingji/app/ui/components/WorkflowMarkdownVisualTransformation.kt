@@ -14,8 +14,11 @@ import androidx.compose.ui.text.input.VisualTransformation
  */
 object WorkflowMarkdownImages {
 
-    /** 完整的图示语法（data URI 必须闭合）。 */
-    val COMPLETE_REGEX = Regex("""!\[[^\]]*]\((data:image/[^)]+)\)""", RegexOption.IGNORE_CASE)
+    /** 完整的图示语法（旧 data URI 或 lingji 资产引用，必须闭合）。 */
+    val COMPLETE_REGEX = Regex(
+        """!\[[^\]]*]\(((?:data:image/[^)]+)|(?:lingji://img/[^)\s]+))\)""",
+        RegexOption.IGNORE_CASE
+    )
 
     private const val DATA_URI = "data:image/"
 

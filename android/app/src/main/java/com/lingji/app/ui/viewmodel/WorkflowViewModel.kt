@@ -2,12 +2,16 @@ package com.lingji.app.ui.viewmodel
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import android.net.Uri
 import com.lingji.app.data.db.dao.WorkflowDao
 import com.lingji.app.data.db.dao.WorkflowRunDao
 import com.lingji.app.data.db.entities.AgentWorkflowEntity
 import com.lingji.app.data.db.entities.WorkflowNodeEntity
 import com.lingji.app.data.db.entities.WorkflowRunEntity
 import com.lingji.app.data.db.entities.WorkflowRunMessageEntity
+import com.lingji.app.data.workflow.WorkflowArchiveManager
+import com.lingji.app.data.workflow.WorkflowAssets
+import com.lingji.app.data.workflow.WorkflowImportResult
 import com.lingji.app.domain.workflow.WorkflowRunner
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -20,7 +24,9 @@ import javax.inject.Inject
 class WorkflowViewModel @Inject constructor(
     private val workflowDao: WorkflowDao,
     private val runDao: WorkflowRunDao,
-    private val runner: WorkflowRunner
+    private val runner: WorkflowRunner,
+    private val assets: WorkflowAssets,
+    private val archiveManager: WorkflowArchiveManager
 ) : ViewModel() {
 
     data class NodeDraft(
@@ -64,9 +70,13 @@ class WorkflowViewModel @Inject constructor(
     private val _history = MutableStateFlow<List<HistoryItem>>(emptyList())
     val history: StateFlow<List<HistoryItem>> = _history
 
-    /** 执行页轮询次数：续聊后自增，让页面重新进入轮询。 */
+    /** 执行页轮询次数：开始对话后自增，让页面重新进入轮询。 */
     private val _runPollTick = MutableStateFlow(0)
     val runPollTick: StateFlow<Int> = _runPollTick
+
+    /** 结束/中断后的对话进行中；页面据此继续轮询并禁用发送。 */
+    private val _chatting = MutableStateFlow(false)
+    val chatting: StateFlow<Boolean> = _chatting
 
     private val _message = MutableStateFlow<String?>(null)
     val message: StateFlow<String?> = _message
@@ -108,6 +118,12 @@ class WorkflowViewModel @Inject constructor(
 
     fun updateEditor(transform: (EditorState) -> EditorState) {
         _editor.value = _editor.value?.let(transform)
+    }
+
+    /** 预览时把 `lingji://img/...` 解析回 data URI；文件缺失退化为文本。 */
+    fun resolvePreview(markdown: String): String {
+        val workflowId = _editor.value?.workflowId ?: return markdown
+        return assets.resolveForDisplay(workflowId, markdown)
     }
 
     fun closeEditor() {
@@ -152,7 +168,8 @@ class WorkflowViewModel @Inject constructor(
                         workflowId = workflowId,
                         orderIndex = i,
                         name = draft.name.trim(),
-                        markdown = draft.markdown.trim(),
+                        // 编辑器新插入的图片（data URI）在落库时转成资产引用，失败自动保留 base64
+                        markdown = assets.migrateInlineImages(workflowId, draft.markdown.trim()),
                         createdAt = now,
                         updatedAt = now
                     )
@@ -172,6 +189,7 @@ class WorkflowViewModel @Inject constructor(
             }
             workflowDao.deleteNodesByWorkflow(id)
             workflowDao.deleteById(id)
+            assets.deleteWorkflow(id)
             loadWorkflows()
         }
     }
@@ -220,19 +238,58 @@ class WorkflowViewModel @Inject constructor(
         }
     }
 
-    /** 历史记录里打开一条已结束的运行继续对话。 */
-    fun continueChat(runId: String, text: String) {
-        if (text.isBlank()) return
+    /**
+     * 已结束/被中断的运行里发消息：按普通对话处理，不自动续跑。
+     * 是否恢复由 agent 看到中断上下文后显式调用 resume_workflow 决定。
+     */
+    fun chat(runId: String, text: String) {
+        if (text.isBlank() || _chatting.value) return
+        _chatting.value = true
+        _runPollTick.value += 1
         viewModelScope.launch {
-            if (!runner.resumeConversation(runId, text.trim())) {
-                _message.value = "当前运行不可继续（可能仍在执行）"
-            } else {
-                _runPollTick.value += 1
+            try {
+                if (!runner.chat(runId, text.trim())) {
+                    _message.value = "当前运行不可对话（可能仍在执行或已暂停）"
+                }
+            } finally {
+                _chatting.value = false
+                loadRun(runId)
+                loadWorkflows()
             }
-            loadRun(runId)
-            loadWorkflows()
         }
     }
+
+    /** 导入 zip：始终新建工作流（id 重新生成），同名自动加序号，不覆盖本机已有数据。 */
+    fun importWorkflow(uri: Uri) {
+        viewModelScope.launch {
+            when (val result = archiveManager.importFrom(uri)) {
+                is WorkflowImportResult.Success -> {
+                    _message.value = if (result.missingAssets.isEmpty()) {
+                        "已导入工作流「${result.name}」（${result.nodeCount} 个节点）"
+                    } else {
+                        "已导入「${result.name}」，${result.missingAssets.size} 张图示缺失，" +
+                            "将随同步补齐或降级显示"
+                    }
+                    loadWorkflows()
+                }
+                is WorkflowImportResult.Failure -> _message.value = result.message
+            }
+        }
+    }
+
+    /** 导出到用户选定的 Uri；完成后通过 message 提示。 */
+    fun exportWorkflow(workflowId: String, uri: Uri) {
+        viewModelScope.launch {
+            try {
+                val name = archiveManager.exportTo(workflowId, uri)
+                _message.value = if (name != null) "已导出工作流「$name」" else "工作流不存在"
+            } catch (t: Throwable) {
+                _message.value = t.message ?: "导出失败"
+            }
+        }
+    }
+
+    fun exportFileName(name: String): String = archiveManager.exportFileName(name)
 
     private companion object {
         const val HISTORY_LIMIT = 200

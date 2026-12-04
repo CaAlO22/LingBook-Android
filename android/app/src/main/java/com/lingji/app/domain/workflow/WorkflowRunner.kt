@@ -2,14 +2,18 @@ package com.lingji.app.domain.workflow
 
 import android.content.Context
 import com.lingji.agent.port.SettingsSource
+import com.lingji.agent.workflow.WorkflowRunOrigin
+import com.lingji.app.data.agent.AgentConversation
 import com.lingji.app.data.agent.AndroidAgentLlm
 import com.lingji.app.data.agent.AndroidNoticeSink
 import com.lingji.app.data.agent.AndroidPhoneProfile
 import com.lingji.app.data.agent.AndroidRunLogSink
 import com.lingji.app.data.agent.AndroidRunStatusSink
 import com.lingji.app.data.agent.AndroidToolProvider
+import com.lingji.app.data.agent.AndroidWorkflowCompletionSink
 import com.lingji.app.data.agent.RoomWorkflowRunStore
 import com.lingji.app.data.agent.RoomWorkflowStore
+import com.lingji.app.data.db.dao.HomeChatDao
 import com.lingji.app.data.db.dao.WorkflowDao
 import com.lingji.app.data.db.dao.WorkflowRunDao
 import com.lingji.app.data.phone.AccessibilitySelfHealer
@@ -21,6 +25,7 @@ import com.lingji.app.domain.tool.ToolRegistry
 import com.lingji.app.domain.tool.image.ConversationImageStore
 import com.lingji.app.data.agent.AgentRunStatusStore
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.SharedFlow
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -38,9 +43,11 @@ class WorkflowRunner @Inject constructor(
     toolRegistry: ToolRegistry,
     workflowDao: WorkflowDao,
     runDao: WorkflowRunDao,
+    homeChatDao: HomeChatDao,
     noticeScheduler: NoticeScheduler,
     agentRunStatusStore: AgentRunStatusStore,
     imageStore: ConversationImageStore,
+    workflowAssets: com.lingji.app.data.workflow.WorkflowAssets,
     screenCaptureManager: ScreenCaptureManager,
     @ApplicationContext context: Context
 ) {
@@ -61,6 +68,8 @@ class WorkflowRunner @Inject constructor(
         notices = AndroidNoticeSink(noticeScheduler),
         status = AndroidRunStatusSink(agentRunStatusStore),
         images = imageStore,
+        assets = workflowAssets,
+        completions = AndroidWorkflowCompletionSink(homeChatDao),
         device = AndroidPhoneProfile {
             // 信息岛：系统强停清空无障碍开关后，工作流启动前自动写回
             AccessibilitySelfHealer.ensureEnabled(context)
@@ -80,8 +89,18 @@ class WorkflowRunner @Inject constructor(
         workflowId: String,
         input: String = "",
         inputImages: List<String> = emptyList(),
-        announce: Boolean = true
-    ): String = shared.start(workflowId, input, inputImages, announce)
+        announce: Boolean = true,
+        origin: WorkflowRunOrigin = WorkflowRunOrigin.UI,
+        originRef: String? = null
+    ): String {
+        // agent 发起的运行：优先使用调用方显式传入的定位，否则从当前 agent 协程上下文取会话 id
+        val resolvedRef = originRef ?: if (origin == WorkflowRunOrigin.AGENT) {
+            currentCoroutineContext()[AgentConversation]?.conversationId
+        } else {
+            null
+        }
+        return shared.start(workflowId, input, inputImages, announce, origin, resolvedRef)
+    }
 
     suspend fun resume(runId: String, answer: String): Boolean = shared.resume(runId, answer)
 
@@ -89,6 +108,9 @@ class WorkflowRunner @Inject constructor(
 
     suspend fun resumeConversation(runId: String, text: String): Boolean =
         shared.resumeConversation(runId, text)
+
+    /** 运行结束/中断后的普通对话；恢复只能由模型显式调用 resume_workflow 触发。 */
+    suspend fun chat(runId: String, text: String): Boolean = shared.chat(runId, text)
 
     suspend fun cancelAll() = shared.cancelAll()
 

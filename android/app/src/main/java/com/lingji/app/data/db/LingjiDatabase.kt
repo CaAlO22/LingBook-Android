@@ -1,6 +1,7 @@
 package com.lingji.app.data.db
 
 import android.content.ContentValues
+import android.content.Context
 import androidx.room.Database
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
@@ -58,6 +59,8 @@ import com.lingji.app.data.db.entities.SubjectEntity
 import com.lingji.app.data.db.entities.SubjectSummaryEntity
 import com.lingji.app.data.db.entities.SyncTombstoneEntity
 import com.lingji.app.data.db.entities.TodoItemEntity
+import com.lingji.app.data.workflow.WorkflowAssetFiles
+import java.io.File
 import com.lingji.app.domain.model.APIProvider
 import com.lingji.app.domain.provider.ProviderRegistry
 import org.json.JSONObject
@@ -94,7 +97,7 @@ import org.json.JSONObject
         ProfileClueEntity::class
     ],
     // 23→24、24→25 已在 v2.4.0/v2.5.0 发布，3.0 的新表从 25 之后继续编号
-    version = 36,
+    version = 37,
     exportSchema = false
 )
 abstract class LingjiDatabase : RoomDatabase() {
@@ -950,6 +953,55 @@ abstract class LingjiDatabase : RoomDatabase() {
             override fun migrate(db: SupportSQLiteDatabase) {
                 // 信息岛：重要通知默认使用 Android 16 灵动岛（实时动态）。
                 db.execSQL("ALTER TABLE settings ADD COLUMN liveUpdateEnabled INTEGER NOT NULL DEFAULT 1")
+            }
+        }
+
+        /**
+         * 工作流图示由 Markdown 内嵌 base64 迁移为资产引用。
+         *
+         * - 迁移前把原始 markdown 备份到 `<filesDir>/workflows/_migration_backup/` 下的 jsonl 文件
+         * - 单张图片写盘失败时保留原 data URI，不丢数据
+         * - 幂等：没有 data:image 的节点不会被改写
+         */
+        fun migration36To37(context: Context): Migration = object : Migration(36, 37) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                val rows = mutableListOf<Triple<String, String, String>>()
+                db.query("SELECT id, workflowId, markdown FROM workflow_nodes").use { cursor ->
+                    while (cursor.moveToNext()) {
+                        rows += Triple(cursor.getString(0), cursor.getString(1), cursor.getString(2))
+                    }
+                }
+                if (rows.isEmpty()) return
+
+                val root = File(context.filesDir, WorkflowAssetFiles.ROOT_FOLDER)
+                val backupDir = File(root, "_migration_backup").apply { mkdirs() }
+                runCatching {
+                    File(backupDir, "v36_to_v37_${System.currentTimeMillis()}.jsonl")
+                        .bufferedWriter()
+                        .use { writer ->
+                            rows.forEach { (id, workflowId, markdown) ->
+                                writer.write(
+                                    "{\"id\":${JSONObject.quote(id)}," +
+                                        "\"workflowId\":${JSONObject.quote(workflowId)}," +
+                                        "\"markdown\":${JSONObject.quote(markdown)}}"
+                                )
+                                writer.newLine()
+                            }
+                        }
+                }
+
+                val assets = WorkflowAssetFiles(root)
+                rows.forEach { (id, workflowId, markdown) ->
+                    if (!markdown.contains("data:image", ignoreCase = true)) return@forEach
+                    val migrated = runCatching { assets.migrateMarkdown(workflowId, markdown) }
+                        .getOrDefault(markdown)
+                    if (migrated != markdown) {
+                        db.execSQL(
+                            "UPDATE workflow_nodes SET markdown = ? WHERE id = ?",
+                            arrayOf(migrated, id)
+                        )
+                    }
+                }
             }
         }
     }

@@ -9,6 +9,8 @@ import com.google.gson.JsonObject
 import com.lingji.app.data.db.ChatContentRepair
 import com.lingji.app.data.db.dao.HomeChatDao
 import com.lingji.app.data.db.dao.SyncTombstoneDao
+import com.lingji.agent.workflow.WorkflowCompletionReport
+import com.lingji.app.data.agent.AgentConversation
 import com.lingji.app.data.agent.AgentRunStatusStore
 import com.lingji.app.data.db.entities.HomeConversationEntity
 import com.lingji.app.data.db.entities.HomeFragmentEntity
@@ -61,6 +63,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
@@ -1327,8 +1330,24 @@ class SubjectViewModel @Inject constructor(
             // 信息岛：旧版超大图片消息会让整行读取抛 CursorWindow 异常，先修复再订阅
             chatContentRepair.repairConversation(id)
             activeLeafId = homeChatDao.getConversationById(id)?.active_leaf_id
-            homeChatDao.getMessages(id).collect { entities ->
+            // Room 只要 home_messages 表有任何写入就会重新发一次全量列表；内容没变也发。
+            // 不去重会让 LingentPage 拿到新列表实例、可见气泡全部重组，进而重跑 setMarkdown
+            // 造成高度抖动与滑动跳变。
+            homeChatDao.getMessages(id).distinctUntilChanged().collect { entities ->
                 currentEntities = entities
+                // 工作流回执由后台直接落库并推进 leaf；本地 leaf 必须跟随，
+                // 否则回执不可见，下一句消息也会挂到回执之前的兄弟分支上。
+                val persistedLeaf = runCatching { homeChatDao.getConversationById(id)?.active_leaf_id }.getOrNull()
+                if (persistedLeaf != null && persistedLeaf != activeLeafId) {
+                    val leafMessage = entities.find { it.id == persistedLeaf }
+                    val isReport = leafMessage?.role == "system" &&
+                        leafMessage.content.startsWith(WorkflowCompletionReport.HEADER)
+                    if (isReport && (activeLeafId == null ||
+                            resolvePath(entities, persistedLeaf).any { it.id == activeLeafId })
+                    ) {
+                        activeLeafId = persistedLeaf
+                    }
+                }
                 val messages = buildUiMessages(entities)
                 homeMessageCache[id] = messages
                 _uiState.update { it.copy(homeMessages = messages) }
@@ -1426,13 +1445,18 @@ class SubjectViewModel @Inject constructor(
     private fun rebuildAgentContext(entities: List<HomeMessageEntity>, path: List<HomeMessageEntity>) {
         val pathIds = path.map { it.id }.toSet()
         homeAgentMessageCache["_current"] = entities
-            .filter { it.id in pathIds && it.role != "tool" && it.role != "system" && it.role != "note" }
+            .filter {
+                it.id in pathIds && it.role != "tool" && it.role != "note" &&
+                    // 工作流结束回执以 system 落库供界面展示，但必须作为用户输入进入下一轮上下文
+                    (it.role != "system" || it.content.startsWith(WorkflowCompletionReport.HEADER))
+            }
             .map { e ->
+                val role = if (e.role == "system") "user" else e.role
                 if (e.tool_calls_json != null) {
                     val tc = Gson().fromJson(e.tool_calls_json, Array<ToolCall>::class.java)
-                    ChatMessage(role = e.role, content = historyContent(e.content, e.role), tool_calls = tc?.toList())
+                    ChatMessage(role = role, content = historyContent(e.content, role), tool_calls = tc?.toList())
                 } else {
-                    ChatMessage(role = e.role, content = historyContent(e.content, e.role))
+                    ChatMessage(role = role, content = historyContent(e.content, role))
                 }
             }
     }
@@ -1962,7 +1986,7 @@ class SubjectViewModel @Inject constructor(
             }
         }
         try {
-            withContext(EditBatch(UUID.randomUUID().toString())) {
+            withContext(EditBatch(UUID.randomUUID().toString()) + AgentConversation(convId)) {
                 homeAgentService.runHomeAgentLoop(
                     question = question,
                     priorMessages = priorMessages,
@@ -2013,20 +2037,29 @@ class SubjectViewModel @Inject constructor(
                         // 即使已切走，回答仍归属原会话，照常落库
                         // 保存用户可见的消息：工具调用描述 + 中途发言 + 最终回答（跳过原始 tool 结果和空内容消息）
                         // 消息树：回合内行沿 parent 线性链（用户消息 → tool₁ → note₁ → … → assistant）
-                        var chainParent = turnParentId
-                        val visibleEntities = visibleMessages.map { msg ->
-                            val eid = UUID.randomUUID().toString()
-                            val e = HomeMessageEntity(id = eid, conversation_id = convId, role = msg.role, content = msg.content, tool_calls_json = null, timestamp = msg.timestamp, parent_id = chainParent)
-                            chainParent = eid
-                            e
-                        }
                         val assistantId = UUID.randomUUID().toString()
-                        val turnEntities = visibleEntities + listOf(HomeMessageEntity(id = assistantId, conversation_id = convId, role = "assistant", content = answer, tool_calls_json = null, timestamp = System.currentTimeMillis(), parent_id = chainParent))
-                        // 先推进活动 leaf 再落库：消息 Flow 重发射时路径解析必须已指向新回合，
-                        // 否则 UI 会短暂（甚至持续）停留在旧路径上。
-                        if (isActiveConversation(convId)) activeLeafId = assistantId
+                        val assistantTimestamp = System.currentTimeMillis()
                         viewModelScope.launch {
                             try {
+                                // 工作流回执可能在生成期间先落库并推进 leaf；若活动路径仍包含本回合父节点，
+                                // 就把回答接在回执之后，避免回执成为兄弟分支而从活动路径消失。
+                                var chainParent = turnParentId
+                                val persistedLeaf = homeChatDao.getConversationById(convId)?.active_leaf_id
+                                if (persistedLeaf != null && persistedLeaf != turnParentId) {
+                                    val entities = homeChatDao.getMessagesOnce(convId)
+                                    val chain = resolvePath(entities, persistedLeaf).map { it.id }
+                                    if (turnParentId != null && turnParentId in chain) chainParent = persistedLeaf
+                                }
+                                val visibleEntities = visibleMessages.map { msg ->
+                                    val eid = UUID.randomUUID().toString()
+                                    val e = HomeMessageEntity(id = eid, conversation_id = convId, role = msg.role, content = msg.content, tool_calls_json = null, timestamp = msg.timestamp, parent_id = chainParent)
+                                    chainParent = eid
+                                    e
+                                }
+                                val turnEntities = visibleEntities + listOf(HomeMessageEntity(id = assistantId, conversation_id = convId, role = "assistant", content = answer, tool_calls_json = null, timestamp = assistantTimestamp, parent_id = chainParent))
+                                // 先推进活动 leaf 再落库：消息 Flow 重发射时路径解析必须已指向新回合，
+                                // 否则 UI 会短暂（甚至持续）停留在旧路径上。
+                                if (isActiveConversation(convId)) activeLeafId = assistantId
                                 homeChatDao.insertMessagesAndAdvanceLeaf(
                                     messages = turnEntities,
                                     conversationId = convId,
@@ -2119,8 +2152,9 @@ class SubjectViewModel @Inject constructor(
             "share_text" -> "分享文本：${(p("text") ?: "").take(20)}"
             "open_settings" -> "打开系统设置：${p("page") ?: ""}"
             "get_screen" -> "读取当前屏幕"
-            "tap" -> p("index")?.let { "点击界面元素 #$it" }
+            "click" -> p("index")?.let { "点击界面元素 #$it" }
                 ?: "点击坐标（${p("x") ?: "?"}, ${p("y") ?: "?"}）"
+            "pre_click" -> "预检点击位置"
             "type_text" -> "输入文字：${(p("text") ?: "").take(20)}"
             "swipe" -> {
                 val fromX = p("x1")

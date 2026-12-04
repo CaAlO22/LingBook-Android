@@ -10,6 +10,7 @@ import com.lingji.agent.model.WorkflowNode
 import com.lingji.agent.model.WorkflowRun
 import com.lingji.agent.model.WorkflowRunMessage
 import com.lingji.agent.tool.Tool
+import com.lingji.agent.workflow.WorkflowRunOrigin
 
 /** 平台设备能力与提示词差异都收敛在这里；共享循环不感知 Android/Windows。 */
 interface DeviceProfile {
@@ -47,11 +48,31 @@ interface WorkflowStore {
     suspend fun byId(id: String): Workflow?
     suspend fun byName(name: String): Workflow?
     suspend fun nodes(workflowId: String): List<WorkflowNode>
+    suspend fun nodeById(nodeId: String): WorkflowNode?
     suspend fun insert(workflow: Workflow)
     suspend fun update(id: String, name: String, description: String, updatedAt: Long)
     suspend fun delete(id: String)
     suspend fun insertNode(node: WorkflowNode)
+    suspend fun updateNode(node: WorkflowNode)
     suspend fun deleteNodes(workflowId: String)
+}
+
+/**
+ * 工作流图片资产（工作流 = 一个目录包）。共享层只认引用 `lingji://img/<assetId>.<ext>`，
+ * 落盘细节由平台实现；失败时返回 null，调用方保留原 data URI 兜底。
+ */
+interface WorkflowAssetStore {
+    /** 把 data URI 存为该工作流的资产，返回 lingji 引用；失败返回 null。 */
+    suspend fun save(workflowId: String, dataUri: String): String?
+
+    /** 读取引用对应的 data URI；文件缺失或非资产引用返回 null。 */
+    suspend fun read(workflowId: String, ref: String): String?
+
+    /** 删除该工作流的整个资产目录。 */
+    suspend fun deleteWorkflow(workflowId: String)
+
+    /** 删除单个资产文件（仅 lingji 引用生效）。 */
+    suspend fun delete(workflowId: String, ref: String)
 }
 
 interface WorkflowRunStore {
@@ -72,13 +93,20 @@ interface RunLogSink {
     suspend fun log(message: WorkflowRunMessage)
 }
 
-/** 执行 run_workflow 时的启动入口（安卓转给 WorkflowRunner 适配器）。 */
+/**
+ * 执行 run_workflow 时的启动入口（平台转给 WorkflowRunner 适配器）。
+ *
+ * [origin] 区分 UI 手动启动与 agent 工具启动；agent 发起的运行结束后会通过
+ * WorkflowCompletionSink 回传结果。[originRef] 是平台可选的定位信息（如会话 id）。
+ */
 interface WorkflowLauncher {
     suspend fun start(
         workflowId: String,
         input: String = "",
         inputImages: List<String> = emptyList(),
-        announce: Boolean = true
+        announce: Boolean = true,
+        origin: WorkflowRunOrigin = WorkflowRunOrigin.UI,
+        originRef: String? = null
     ): String
 }
 

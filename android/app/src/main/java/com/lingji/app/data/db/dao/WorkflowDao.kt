@@ -33,8 +33,17 @@ interface WorkflowDao {
     @Query("SELECT * FROM workflow_nodes WHERE workflowId = :workflowId ORDER BY orderIndex ASC")
     suspend fun getNodesOnce(workflowId: String): List<WorkflowNodeEntity>
 
+    @Query("SELECT * FROM workflow_nodes WHERE id = :id")
+    suspend fun getNodeByIdOnce(id: String): WorkflowNodeEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertNode(node: WorkflowNodeEntity)
+
+    @Query(
+        "UPDATE workflow_nodes SET name = :name, orderIndex = :orderIndex, " +
+            "markdown = :markdown, updatedAt = :updatedAt WHERE id = :id"
+    )
+    suspend fun updateNode(id: String, name: String, orderIndex: Int, markdown: String, updatedAt: Long)
 
     @Query("DELETE FROM workflow_nodes WHERE workflowId = :workflowId")
     suspend fun deleteNodesByWorkflow(workflowId: String)

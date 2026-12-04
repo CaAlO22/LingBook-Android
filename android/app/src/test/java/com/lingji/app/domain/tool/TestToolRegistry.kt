@@ -32,6 +32,7 @@ internal fun createTestToolRegistry(repo: SubjectRepository): ToolRegistry {
         workflowDao = mockk(relaxed = true),
         workflowRunDao = mockk(relaxed = true),
         workflowRunner = dagger.Lazy { mockk(relaxed = true) },
+        workflowAssets = mockk(relaxed = true),
         homeChatDao = mockk(relaxed = true),
         mcpManager = mcpManager,
         context = mockk<Context>(relaxed = true)

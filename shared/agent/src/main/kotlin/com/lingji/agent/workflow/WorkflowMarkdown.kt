@@ -26,7 +26,16 @@ object WorkflowMarkdown {
 #下个节点名称
 结束""".trimIndent()
 
-    private val IMAGE_REGEX = Regex("""!\[[^\]]*]\((data:[^)]+)\)""")
+    /** 资产引用前缀：`lingji://img/<assetId>.<ext>`。 */
+    const val ASSET_SCHEME = "lingji://img/"
+
+    /** 图示语法：兼容旧 data URI 与新的资产引用。group(1) 为原始引用/URI。 */
+    private val IMAGE_REGEX = Regex(
+        """!\[[^\]]*]\(((?:data:[^)]+)|(?:lingji://img/[^)\s]+))\)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    fun isAssetRef(value: String): Boolean = value.startsWith(ASSET_SCHEME, ignoreCase = true)
 
     data class Parsed(
         val description: String,
@@ -121,7 +130,7 @@ object WorkflowAgents {
     val known: Map<String, List<String>> = mapOf(
         PHONE to listOf(
             "open_app", "dial", "share_text", "open_settings",
-            "get_screen", "tap", "type_text", "swipe", "global_action", "screenshot"
+            "get_screen", "click", "pre_click", "type_text", "swipe", "global_action", "screenshot"
         )
     )
 

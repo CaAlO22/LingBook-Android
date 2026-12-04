@@ -20,12 +20,17 @@ import com.lingji.agent.port.SettingsSource
 import com.lingji.agent.port.ToolProvider
 import com.lingji.agent.port.WorkflowRunStore
 import com.lingji.agent.port.WorkflowStore
+import com.lingji.agent.workflow.WorkflowCompletionReport
+import com.lingji.agent.workflow.WorkflowCompletionSink
+import com.lingji.agent.workflow.WorkflowRunOrigin
 import com.lingji.app.data.db.dao.AgentMemoryDao
 import com.lingji.app.data.db.dao.DiaryDao
 import com.lingji.app.data.db.dao.HabitDao
+import com.lingji.app.data.db.dao.HomeChatDao
 import com.lingji.app.data.db.dao.WorkflowDao
 import com.lingji.app.data.db.dao.WorkflowRunDao
 import com.lingji.app.data.db.entities.AgentWorkflowEntity
+import com.lingji.app.data.db.entities.HomeMessageEntity
 import com.lingji.app.data.db.entities.WorkflowNodeEntity
 import com.lingji.app.data.db.entities.WorkflowRunEntity
 import com.lingji.app.data.db.entities.WorkflowRunMessageEntity
@@ -41,6 +46,8 @@ import com.lingji.app.domain.tool.ScopedToolRegistry
 import com.lingji.app.domain.tool.ToolRegistry
 import com.lingji.app.domain.tool.memory.MemoryTools
 import java.util.UUID
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 
 /**
  * 安卓侧对共享 agent 内核（com.lingji.agent）的端口实现。
@@ -133,6 +140,9 @@ class RoomWorkflowStore(private val dao: WorkflowDao) : WorkflowStore {
     override suspend fun nodes(workflowId: String): List<WorkflowNode> =
         dao.getNodesOnce(workflowId).map { it.toModel() }
 
+    override suspend fun nodeById(nodeId: String): WorkflowNode? =
+        dao.getNodeByIdOnce(nodeId)?.toModel()
+
     override suspend fun insert(workflow: Workflow) = dao.insert(
         AgentWorkflowEntity(
             id = workflow.id,
@@ -149,6 +159,9 @@ class RoomWorkflowStore(private val dao: WorkflowDao) : WorkflowStore {
     override suspend fun delete(id: String) = dao.deleteById(id)
 
     override suspend fun insertNode(node: WorkflowNode) = dao.insertNode(node.toEntity())
+
+    override suspend fun updateNode(node: WorkflowNode) =
+        dao.updateNode(node.id, node.name, node.orderIndex, node.markdown, node.updatedAt)
 
     override suspend fun deleteNodes(workflowId: String) = dao.deleteNodesByWorkflow(workflowId)
 }
@@ -223,6 +236,49 @@ class AndroidRunStatusSink(private val store: AgentRunStatusStore) : RunStatusSi
 
 class AndroidNoticeSink(private val scheduler: NoticeScheduler) : NoticeSink {
     override suspend fun notifyResult(title: String, text: String) = scheduler.notifyResult(title, text)
+}
+
+/**
+ * 首页 agent 运行所在会话。run_workflow 工具在执行时通过协程上下文带回会话 id，
+ * 工作流结束时据此把回执写回发起它的那次对话（而不是当前碰巧打开的会话）。
+ */
+class AgentConversation(val conversationId: String) :
+    AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<AgentConversation>
+}
+
+/**
+ * 工作流结束回执写入发起方对话。
+ *
+ * 共享层只对 agent 发起的运行调用；这里再校验 origin 与 originRef，
+ * 会话已被删除或缺少定位信息时安全跳过，不影响运行收尾。
+ * 写入 system 角色：在会话里作为「灵记」回执展示，并在下一轮 agent 上下文里按用户输入注入。
+ */
+class AndroidWorkflowCompletionSink(
+    private val homeChatDao: HomeChatDao
+) : WorkflowCompletionSink {
+
+    override suspend fun onWorkflowCompleted(report: WorkflowCompletionReport) {
+        if (report.origin != WorkflowRunOrigin.AGENT) return
+        val conversationId = report.originRef?.takeIf { it.isNotBlank() } ?: return
+        val conversation = runCatching { homeChatDao.getConversationById(conversationId) }
+            .getOrNull() ?: return
+        val now = System.currentTimeMillis()
+        runCatching {
+            homeChatDao.insertMessageAndAdvanceLeaf(
+                HomeMessageEntity(
+                    id = UUID.randomUUID().toString(),
+                    conversation_id = conversationId,
+                    role = "system",
+                    content = report.toAgentMessage(),
+                    tool_calls_json = null,
+                    timestamp = now,
+                    updatedAt = now,
+                    parent_id = conversation.active_leaf_id
+                )
+            )
+        }
+    }
 }
 
 class AndroidSettingsSource(
@@ -350,6 +406,7 @@ class AndroidPhoneProfile(
 
         private const val PHONE_RULES = """【手机操控】
 - 手机操作前需要先开启屏幕共享：工具返回 SCREEN_CAPTURE_DISABLED 时已弹授权窗，等用户允许后再重试，授权前不要盲操作。
+- 默认直接 click 点击；怀疑坐标没点中，或点击后页面明显不是预期页面时，先用 pre_click 确认或微调坐标，再 click。
 - 点击、滑动、返回都可能触发界面切换或加载：需要确认跳转结果时，截图必须带 wait_ms=1000~2000 延时，等界面稳定后再看。
 - 若截图仍是旧画面，加大 wait_ms 重拍，直到确认画面确实变化或稳定；确认画面未变化之前不要补点同一位置。
 - 应用启动、页面加载、提交表单优先等待，不要连续空点；每次操作后用 get_screen / screenshot 核对结果。

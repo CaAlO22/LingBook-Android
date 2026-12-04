@@ -38,6 +38,7 @@ import com.lingji.app.domain.tool.todo.TodoTools
 import com.lingji.app.data.agent.RoomWorkflowRunStore
 import com.lingji.app.data.agent.RoomWorkflowStore
 import com.lingji.agent.port.WorkflowLauncher
+import com.lingji.agent.workflow.WorkflowRunOrigin
 import com.lingji.agent.workflow.WorkflowTools
 import com.lingji.app.domain.workflow.WorkflowRunner
 import dagger.Lazy
@@ -62,6 +63,7 @@ class ToolRegistry @Inject constructor(
     workflowDao: WorkflowDao,
     workflowRunDao: WorkflowRunDao,
     workflowRunner: Lazy<WorkflowRunner>,
+    workflowAssets: com.lingji.app.data.workflow.WorkflowAssets,
     homeChatDao: HomeChatDao,
     private val mcpManager: McpManager,
     private val diaryDao: DiaryDao,
@@ -91,10 +93,15 @@ class ToolRegistry @Inject constructor(
                         workflowId: String,
                         input: String,
                         inputImages: List<String>,
-                        announce: Boolean
-                    ): String = workflowRunner.get().start(workflowId, input, inputImages, announce)
+                        announce: Boolean,
+                        origin: WorkflowRunOrigin,
+                        originRef: String?
+                    ): String = workflowRunner.get().start(
+                        workflowId, input, inputImages, announce, origin, originRef
+                    )
                 },
-                imageStore = conversationImageStore
+                imageStore = conversationImageStore,
+                assets = workflowAssets
             )
         )
         addAll(ConversationTools.create(homeChatDao))

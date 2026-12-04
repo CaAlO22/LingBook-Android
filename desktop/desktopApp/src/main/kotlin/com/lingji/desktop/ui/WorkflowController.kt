@@ -1,0 +1,332 @@
+package com.lingji.desktop.ui
+
+import com.lingji.agent.image.InMemoryImageStore
+import com.lingji.agent.model.Workflow
+import com.lingji.agent.model.WorkflowNode
+import com.lingji.agent.model.WorkflowRun
+import com.lingji.agent.model.WorkflowRunMessage
+import com.lingji.agent.port.NoticeSink
+import com.lingji.agent.port.RunLogSink
+import com.lingji.agent.port.RunStatusSink
+import com.lingji.agent.port.SettingsSource
+import com.lingji.agent.tool.Tool
+import com.lingji.agent.workflow.WorkflowCompletionReport
+import com.lingji.agent.workflow.WorkflowCompletionSink
+import com.lingji.agent.workflow.WorkflowMarkdown
+import com.lingji.agent.workflow.WorkflowRunOrigin
+import com.lingji.agent.workflow.WorkflowRunner
+import com.lingji.core.agent.desktop.DesktopAgentLlm
+import com.lingji.core.agent.desktop.SimpleToolRegistry
+import com.lingji.core.agent.desktop.WindowsDeviceProfile
+import com.lingji.core.agent.windows.WindowsExecutor
+import com.lingji.core.agent.windows.WindowsTools
+import com.lingji.core.llm.ApiKeyEnv
+import com.lingji.core.llm.LLMService
+import com.lingji.core.model.AISettings
+import com.lingji.desktop.data.repository.DesktopWorkflowRunStore
+import com.lingji.desktop.data.repository.WorkflowRepository
+import com.lingji.desktop.data.workflow.DesktopWorkflowAssets
+import com.lingji.desktop.data.workflow.WorkflowPackageContent
+import com.lingji.desktop.data.workflow.WorkflowPackageFiles
+import com.lingji.desktop.data.workflow.WorkflowPackageNode
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+
+class WorkflowController(
+    val repository: WorkflowRepository,
+    val runs: DesktopWorkflowRunStore,
+    val assets: DesktopWorkflowAssets,
+    private val packages: WorkflowPackageFiles,
+    private val settings: () -> AISettings,
+    private val scope: CoroutineScope,
+) {
+    data class NodeDraft(val id: String = UUID.randomUUID().toString(), val name: String = "", val markdown: String = WorkflowMarkdown.TEMPLATE)
+    data class Editor(val id: String = UUID.randomUUID().toString(), val existing: Boolean = false,
+        val name: String = "", val description: String = "", val nodes: List<NodeDraft> = listOf(NodeDraft()))
+    data class State(
+        val open: Boolean = false, val workflows: List<Workflow> = emptyList(), val selectedId: String? = null,
+        val nodes: List<WorkflowNode> = emptyList(), val editor: Editor? = null,
+        val recentRuns: List<WorkflowRun> = emptyList(), val selectedRun: WorkflowRun? = null,
+        val messages: List<WorkflowRunMessage> = emptyList(), val input: String = "", val images: List<String> = emptyList(),
+        val answer: String = "", val busy: Boolean = false, val error: String? = null, val notice: String? = null,
+        val streams: Map<String, Pair<String, String>> = emptyMap(),
+    )
+    private val mutableState = MutableStateFlow(State())
+    val state = mutableState.asStateFlow()
+    private val runners = ConcurrentHashMap<String, WorkflowRunner>()
+    /** agent 发起的工作流结束回执；由 Main 接到 Lingent 会话。 */
+    @Volatile var onAgentRunFinished: (suspend (WorkflowCompletionReport) -> Unit)? = null
+    private val refreshLock = Mutex()
+    private var operation: Job? = null
+    private var refreshJob: Job? = null
+    private var initialized = false
+    @Volatile private var closing = false
+
+    fun open() {
+        mutableState.update { it.copy(open = true) }
+        if (refreshJob?.isActive == true) return
+        refreshJob = scope.launch {
+            try {
+                if (!initialized) {
+                    // 只回收上次进程遗留的运行；本进程内 agent 已启动的 run 有 runner 在跑，不能误判。
+                    runs.active().filter { it.status == "running" && !runners.containsKey(it.id) }.forEach { run ->
+                        runs.finish(run.id, "failed", System.currentTimeMillis())
+                        runs.insertMessage(WorkflowRunMessage(UUID.randomUUID().toString(), run.id, run.currentNodeIndex,
+                            "system", "应用曾退出，本次执行已中断；不会自动重新执行。", null, System.currentTimeMillis()))
+                    }
+                    initialized = true
+                }
+                while (!closing && mutableState.value.open) { reload(); delay(400) }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { reportError(e.message ?: "工作流读取失败") }
+        }
+    }
+    fun close() { mutableState.update { it.copy(open = false) }; refreshJob?.cancel() }
+    fun reportError(message: String?) { mutableState.update { it.copy(error = message) } }
+    fun setInput(text: String) { mutableState.update { it.copy(input = text) } }
+    fun setAnswer(text: String) { mutableState.update { it.copy(answer = text) } }
+    fun editDraft(editor: Editor) { mutableState.update { if (it.busy) it else it.copy(editor = editor) } }
+    fun newWorkflow() { mutableState.update { it.copy(editor = Editor(), error = null) } }
+    fun cancelEditor() { mutableState.update { it.copy(editor = null) } }
+    fun select(id: String) {
+        mutableState.update { it.copy(selectedId = id, selectedRun = null, nodes = emptyList(), messages = emptyList(), input = "", images = emptyList(), answer = "", error = null) }
+        action { reload() }
+    }
+    fun selectRun(run: WorkflowRun) {
+        mutableState.update { it.copy(selectedId = run.workflowId, selectedRun = run, messages = emptyList(), answer = "", error = null) }
+        action { reload() }
+    }
+    fun showDefinition() { mutableState.update { it.copy(selectedRun = null, messages = emptyList(), answer = "") } }
+    fun attach(image: String) {
+        if (mutableState.value.images.size >= 9) reportError("最多附带 9 张图片")
+        else mutableState.update { it.copy(images = it.images + image) }
+    }
+    fun removeImage(index: Int) { mutableState.update { it.copy(images = it.images.filterIndexed { i, _ -> i != index }) } }
+    fun beginEdit() {
+        val current = mutableState.value
+        val workflow = current.workflows.find { it.id == current.selectedId } ?: return
+        mutableState.update { it.copy(editor = Editor(workflow.id, true, workflow.name, workflow.description,
+            current.nodes.map { node -> NodeDraft(node.id, node.name, node.markdown) })) }
+    }
+    fun save() {
+        val editor = mutableState.value.editor ?: return
+        action {
+            require(editor.name.isNotBlank()) { "请输入工作流名称" }
+            val errors = WorkflowMarkdown.validate(editor.nodes.map { it.name to it.markdown })
+            require(errors.isEmpty()) { errors.joinToString("；") }
+            val existing = repository.byId(editor.id)
+            check(!editor.existing || existing != null) { "工作流已被删除，请重新打开" }
+            val now = System.currentTimeMillis()
+            val nodes = editor.nodes.mapIndexed { index, node -> WorkflowNode(node.id, editor.id, index, node.name.trim(),
+                assets.migrateInlineImages(editor.id, node.markdown.trim()), now, now) }
+            repository.save(Workflow(editor.id, editor.name.trim(), editor.description.trim(), existing?.createdAt ?: now, now), nodes)
+            mutableState.update { it.copy(editor = null, selectedId = editor.id, selectedRun = null, notice = "工作流已保存") }
+            reload()
+        }
+    }
+    fun delete(id: String) = action {
+        repository.delete(id)
+        assets.deleteWorkflow(id)
+        mutableState.update { if (it.selectedId == id) it.copy(selectedId = null, selectedRun = null, nodes = emptyList(), messages = emptyList()) else it }
+        reload()
+    }
+    fun importZip(file: File) = action {
+        require(file.length() <= 72L * 1024 * 1024) { "压缩包不能超过 72 MiB" }
+        val id = UUID.randomUUID().toString()
+        var saved = false
+        try {
+            val content = withContext(Dispatchers.IO) { packages.import(file.inputStream(), id) }
+            var name = content.name
+            var suffix = 2
+            while (repository.byName(name) != null) name = "${content.name} (${suffix++})"
+            val now = System.currentTimeMillis()
+            val nodes = content.nodes.sortedBy { it.order }.mapIndexed { index, node ->
+                WorkflowNode(UUID.randomUUID().toString(), id, index, node.name, assets.migrateInlineImages(id, node.markdown), now, now)
+            }
+            repository.save(Workflow(id, name, content.description, now, now), nodes)
+            saved = true
+            mutableState.update { it.copy(selectedId = id, selectedRun = null,
+                notice = if (content.missingAssets.isEmpty()) "已导入为新工作流「$name」" else "已导入；缺失图示：${content.missingAssets.joinToString()}") }
+            reload()
+        } finally {
+            if (!saved) withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) { assets.deleteWorkflow(id) }
+        }
+    }
+    fun exportZip(file: File) {
+        val id = mutableState.value.selectedId ?: return
+        action {
+            val workflow = requireNotNull(repository.byId(id)) { "工作流不存在" }
+            val nodes = repository.nodes(id)
+            withContext(Dispatchers.IO) {
+                val bytes = packages.export(id, WorkflowPackageContent(workflow.name, workflow.description,
+                    nodes.map { WorkflowPackageNode(it.name, it.orderIndex, it.markdown) }))
+                file.outputStream().use { it.write(bytes) }
+            }
+            mutableState.update { it.copy(notice = "已导出 ${file.name}") }
+        }
+    }
+    fun start() {
+        val current = mutableState.value
+        val id = current.selectedId ?: return
+        action {
+            val runner = createRunner()
+            val runId = runner.start(id, current.input, current.images, announce = false)
+            runners[runId] = runner
+            val run = runs.run(runId)
+            mutableState.update { it.copy(selectedRun = run, input = "", images = emptyList(), answer = "") }
+            reload()
+        }
+    }
+
+    /**
+     * agent 工具调用启动工作流：不占用编辑页的 busy 状态，直接返回 runId；
+     * origin=AGENT 让共享层在运行结束后把回执送回发起方会话。
+     */
+    suspend fun startFromAgent(
+        workflowId: String,
+        input: String,
+        images: List<String>,
+        originRef: String?
+    ): String {
+        val runner = createRunner()
+        val runId = runner.start(
+            workflowId,
+            input,
+            images,
+            announce = false,
+            origin = WorkflowRunOrigin.AGENT,
+            originRef = originRef
+        )
+        runners[runId] = runner
+        reload()
+        return runId
+    }
+    fun stop() {
+        val run = mutableState.value.selectedRun ?: return
+        action {
+            val active = runners[run.id]
+            if (active != null) active.cancel(run.id)
+            else if (runs.run(run.id)?.status in listOf("running", "paused")) {
+                runs.finish(run.id, "aborted", System.currentTimeMillis())
+                runs.insertMessage(WorkflowRunMessage(UUID.randomUUID().toString(), run.id, run.currentNodeIndex,
+                    "system", "用户终止了执行", null, System.currentTimeMillis()))
+            }
+            reload()
+        }
+    }
+    fun sendAnswer(resume: Boolean = false) {
+        val current = mutableState.value
+        val run = current.selectedRun ?: return
+        if (current.answer.isBlank()) return
+        action {
+            val runner = runner(run.id)
+            val success = when {
+                run.status == "paused" -> runner.resume(run.id, current.answer)
+                resume -> runner.resumeConversation(run.id, current.answer)
+                else -> runner.chat(run.id, current.answer)
+            }
+            check(success) { "当前状态无法执行该操作，请刷新后重试" }
+            mutableState.update { it.copy(answer = "") }
+            reload()
+        }
+    }
+    private suspend fun runner(id: String): WorkflowRunner = runners[id] ?: createRunner(id).also { runners[id] = it }
+    private suspend fun createRunner(runId: String = ""): WorkflowRunner {
+        val config = settings()
+        require(ApiKeyEnv.resolve(config.apiKey).isNotBlank() && config.modelName.isNotBlank() && config.baseUrl.isNotBlank()) { "请先配置主模型与 API Key" }
+        val images = InMemoryImageStore()
+        val currentRunId = java.util.concurrent.atomic.AtomicReference(runId)
+        suspend fun logEvent(role: String, text: String) {
+            val id = currentRunId.get()
+            val run = runs.run(id) ?: return
+            runs.insertMessage(WorkflowRunMessage(UUID.randomUUID().toString(), id, run.currentNodeIndex, role, text, null, System.currentTimeMillis()))
+        }
+        val gateway = DesktopAgentLlm(LLMService(), config)
+        val llm = object : com.lingji.agent.port.AgentLlm by gateway {
+            override suspend fun streamChat(messages: List<com.lingji.agent.llm.ChatMessage>, tools: com.google.gson.JsonArray,
+                onToken: (String) -> Unit, onReasoning: (String) -> Unit): com.lingji.agent.llm.ChatResponse {
+                val reasoning = StringBuilder()
+                val output = StringBuilder()
+                fun publish() {
+                    val id = currentRunId.get()
+                    mutableState.update { it.copy(streams = it.streams + (id to (reasoning.toString() to output.toString()))) }
+                }
+                try {
+                    return gateway.streamChat(messages, tools, { output.append(it); publish(); onToken(it) },
+                        { reasoning.append(it); publish(); onReasoning(it) })
+                } finally {
+                    if (reasoning.isNotEmpty()) withContext(kotlinx.coroutines.NonCancellable) { logEvent("reasoning", reasoning.toString()) }
+                }
+            }
+        }
+        val tools = withContext(Dispatchers.IO) { WindowsTools.create(WindowsExecutor(), images, config) }.map { tool -> object : Tool by tool {
+            override suspend fun execute(params: com.google.gson.JsonObject): String {
+                currentCoroutineContext().ensureActive()
+                val result = tool.execute(params)
+                currentCoroutineContext().ensureActive()
+                logEvent("tool", "${tool.name}\n参数：$params\n$result")
+                return result
+            }
+        } }
+        return WorkflowRunner(llm, object : SettingsSource {
+            override suspend fun isConfigured() = true
+        }, SimpleToolRegistry(tools), repository, runs, object : RunLogSink {
+            override suspend fun log(message: WorkflowRunMessage) { runs.insertMessage(message) }
+        }, object : NoticeSink {
+            override suspend fun notifyResult(title: String, text: String) { mutableState.update { it.copy(notice = "$title：$text") } }
+        }, object : RunStatusSink {
+            override fun syncWorkflow(runId: String, running: Boolean, taskName: String, nodeName: String, detail: String) { currentRunId.set(runId) }
+            override fun syncWorkflowStream(runId: String, reasoningLine: String, outputLine: String) = Unit
+        }, images, WindowsDeviceProfile(), assets, completions = object : WorkflowCompletionSink {
+            override suspend fun onWorkflowCompleted(report: WorkflowCompletionReport) {
+                if (report.origin == WorkflowRunOrigin.AGENT) onAgentRunFinished?.invoke(report)
+            }
+        })
+    }
+    private fun action(block: suspend () -> Unit) {
+        if (closing || mutableState.value.busy) return
+        mutableState.update { it.copy(busy = true, error = null, notice = null) }
+        operation = scope.launch {
+            try { block() }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) { reportError(e.message ?: "操作失败") }
+            finally { mutableState.update { it.copy(busy = false) } }
+        }
+    }
+    suspend fun reload() = refreshLock.withLock {
+        val selected = mutableState.value.selectedId
+        val runId = mutableState.value.selectedRun?.id
+        val workflows = repository.all()
+        val nodes = selected?.let { repository.nodes(it) }.orEmpty()
+        val recent = runs.recent(100)
+        val run = runId?.let { runs.run(it) }
+        val messages = runId?.let { runs.messages(it) }.orEmpty()
+        mutableState.update {
+            if (it.selectedId == selected && it.selectedRun?.id == runId)
+                it.copy(workflows = workflows, nodes = nodes, recentRuns = recent, selectedRun = run, messages = messages)
+            else it.copy(workflows = workflows, recentRuns = recent)
+        }
+    }
+    suspend fun shutdown() {
+        closing = true
+        refreshJob?.cancelAndJoin()
+        operation?.cancelAndJoin()
+        runners.values.toSet().forEach { it.cancelAll() }
+    }
+}

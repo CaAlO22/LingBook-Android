@@ -5,6 +5,7 @@ import com.google.gson.JsonObject
 import com.lingji.agent.image.ImageStore
 import com.lingji.agent.model.Workflow
 import com.lingji.agent.model.WorkflowNode
+import com.lingji.agent.port.WorkflowAssetStore
 import com.lingji.agent.port.WorkflowLauncher
 import com.lingji.agent.port.WorkflowRunStore
 import com.lingji.agent.port.WorkflowStore
@@ -13,6 +14,7 @@ import com.lingji.agent.tool.ToolErrorCode
 import com.lingji.agent.tool.buildJsonArray
 import com.lingji.agent.tool.buildJsonObject
 import com.lingji.agent.tool.missingParameter
+import com.lingji.agent.tool.paramBoolean
 import com.lingji.agent.tool.paramString
 import com.lingji.agent.tool.toolError
 import java.util.UUID
@@ -33,13 +35,14 @@ object WorkflowTools {
         runs: WorkflowRunStore,
         launcher: WorkflowLauncher,
         imageStore: ImageStore,
+        assets: WorkflowAssetStore? = null,
         agentName: String = WorkflowAgents.PHONE
     ): List<Tool> = listOf(
         ListWorkflows(store),
         LoadWorkflow(store),
-        SaveWorkflow(store, imageStore, agentName),
-        UpdateWorkflow(store, imageStore),
-        DeleteWorkflow(store, runs),
+        SaveWorkflow(store, imageStore, assets, agentName),
+        UpdateWorkflow(store, imageStore, assets),
+        DeleteWorkflow(store, runs, assets),
         RunWorkflow(store, launcher, imageStore)
     )
 
@@ -55,10 +58,42 @@ object WorkflowTools {
         "suggestion" to "用 list_workflows 查看已有工作流的 id 与 name"
     )
 
-    /** 解析 save/update 传入的 nodes 数组为模型；image_numbers 引用的截图内嵌进 Markdown。 */
-    private fun parseNodes(
+    /** load_workflow 回填用的图片 token：`节点id#序号`，update_workflow 原样放进 image_refs 即可复用原图。 */
+    private fun imageRef(nodeId: String, index: Int): String = "$nodeId#$index"
+
+    private fun parseImageRef(token: String): Pair<String, Int>? {
+        val sep = token.lastIndexOf('#')
+        if (sep <= 0 || sep == token.length - 1) return null
+        val index = token.substring(sep + 1).toIntOrNull() ?: return null
+        val id = token.substring(0, sep)
+        if (id.isEmpty() || index < 0) return null
+        return id to index
+    }
+
+    /** old 中有、new 中不再出现（按多重集）的图片引用，用于删文件。 */
+    private fun removedImages(old: List<String>, new: List<String>): List<String> {
+        val remaining = new.groupingBy { it }.eachCount().toMutableMap()
+        return old.filter { ref ->
+            val count = remaining[ref] ?: 0
+            if (count > 0) {
+                remaining[ref] = count - 1
+                false
+            } else {
+                true
+            }
+        }
+    }
+
+    /**
+     * 解析 save 传入的 nodes 数组为模型。
+     * image_numbers 引用的对话截图先落盘为工作流资产，Markdown 只写 `lingji://img/...` 引用；
+     * 资产保存失败时回退原始 data URI，不丢图。
+     */
+    private suspend fun parseNodes(
         arr: JsonArray?,
-        imageStore: ImageStore
+        imageStore: ImageStore,
+        assets: WorkflowAssetStore?,
+        workflowId: String
     ): Pair<List<WorkflowNode>, String?> {
         if (arr == null || arr.size() == 0) return emptyList<WorkflowNode>() to "nodes 不能为空"
         val now = System.currentTimeMillis()
@@ -71,14 +106,15 @@ object WorkflowTools {
                 return emptyList<WorkflowNode>() to "第 ${i + 1} 个节点缺少 name 或 markdown"
             }
             obj.getAsJsonArray("image_numbers")?.forEach { num ->
-                runCatching { imageStore.getImage(num.asInt) }.getOrNull()?.let {
-                    markdown += "\n![图示]($it)"
+                runCatching { imageStore.getImage(num.asInt) }.getOrNull()?.let { dataUri ->
+                    val ref = assets?.save(workflowId, dataUri) ?: dataUri
+                    markdown += "\n![图示]($ref)"
                 }
             }
             nodes.add(
                 WorkflowNode(
                     id = UUID.randomUUID().toString(),
-                    workflowId = "",
+                    workflowId = workflowId,
                     orderIndex = i,
                     name = name,
                     markdown = markdown,
@@ -124,7 +160,8 @@ object WorkflowTools {
 
     private class LoadWorkflow(private val store: WorkflowStore) : Tool {
         override val name = "load_workflow"
-        override val description = "读取工作流的完整节点 Markdown（图示以占位符表示，另报数量）。id 与 name 二选一。"
+        override val description = "读取工作流的完整节点 Markdown。每个节点带 id 与 image_refs（图示回填 token），" +
+            "Markdown 中图示以「〔图示〕」占位并另报数量。id 与 name 二选一。"
         override val parameters: JsonObject = buildJsonObject {
             "type" to "object"
             "properties" to buildJsonObject {
@@ -144,9 +181,17 @@ object WorkflowTools {
                     nodes.forEach { n ->
                         val parsed = WorkflowMarkdown.parse(n.markdown)
                         +buildJsonObject {
+                            "id" to n.id
+                            "order_index" to n.orderIndex
                             "name" to n.name
                             "markdown" to parsed.plainMarkdown
                             "image_count" to parsed.images.size
+                            "image_refs" to buildJsonArray {
+                                parsed.images.forEachIndexed { index, image ->
+                                    // 资产引用本身即回填 token；旧 data URI 继续用 节点id#序号 兼容
+                                    +if (WorkflowMarkdown.isAssetRef(image)) image else imageRef(n.id, index)
+                                }
+                            }
                         }
                     }
                 }
@@ -157,6 +202,7 @@ object WorkflowTools {
     private class SaveWorkflow(
         private val store: WorkflowStore,
         private val imageStore: ImageStore,
+        private val assets: WorkflowAssetStore?,
         private val agentName: String
     ) : Tool {
         override val name = "save_workflow"
@@ -196,10 +242,6 @@ object WorkflowTools {
                 )
             }
             val description = params.paramString("description") ?: ""
-            val (nodes, error) = parseNodes(params.getAsJsonArray("nodes"), imageStore)
-            if (error != null) {
-                return toolError(ToolErrorCode.INVALID_PARAMETER, error, "suggestion" to "按错误提示修正节点 Markdown 后重试")
-            }
             val now = System.currentTimeMillis()
             val workflow = Workflow(
                 id = UUID.randomUUID().toString(),
@@ -208,8 +250,12 @@ object WorkflowTools {
                 createdAt = now,
                 updatedAt = now
             )
+            val (nodes, error) = parseNodes(params.getAsJsonArray("nodes"), imageStore, assets, workflow.id)
+            if (error != null) {
+                return toolError(ToolErrorCode.INVALID_PARAMETER, error, "suggestion" to "按错误提示修正节点 Markdown 后重试")
+            }
             store.insert(workflow)
-            nodes.forEach { store.insertNode(it.copy(workflowId = workflow.id)) }
+            nodes.forEach { store.insertNode(it) }
             return buildJsonObject {
                 "id" to workflow.id
                 "name" to name
@@ -218,10 +264,17 @@ object WorkflowTools {
         }
     }
 
-    private class UpdateWorkflow(private val store: WorkflowStore, private val imageStore: ImageStore) : Tool {
+    private class UpdateWorkflow(
+        private val store: WorkflowStore,
+        private val imageStore: ImageStore,
+        private val assets: WorkflowAssetStore?
+    ) : Tool {
         override val name = "update_workflow"
-        override val description = "更新工作流。id 与 name 二选一定位；可改 new_name / description；" +
-            "传 nodes 则整体替换节点（结构同 save_workflow）。运行中发现步骤过时时，结束后应建议用户更新。"
+        override val description = "更新工作流。优先按节点 id 增量 patch：nodes 每项传 id 时只更新传入字段，" +
+            "未传的 name / markdown 原样保留（markdown 里已有的图示不会丢）；不带 id 的项作为新节点创建；" +
+            "全部不带 id 时为兼容旧用法整体替换节点。image_refs 回填 load_workflow 返回的图片 token 可复用原图，" +
+            "image_numbers 引用本次对话截图。若更新后图示数量少于原值，必须显式传 allow_image_removal=true，" +
+            "否则报错且不保存。运行中发现步骤过时时，结束后应建议用户更新。"
         override val parameters: JsonObject = buildJsonObject {
             "type" to "object"
             "properties" to buildJsonObject {
@@ -229,7 +282,34 @@ object WorkflowTools {
                 "name" to buildJsonObject { "type" to "string"; "description" to "按名称定位（与 id 二选一）" }
                 "new_name" to buildJsonObject { "type" to "string"; "description" to "新名称（可选）" }
                 "description" to buildJsonObject { "type" to "string"; "description" to "新描述（可选）" }
-                "nodes" to buildJsonObject { "type" to "array"; "description" to "整体替换的节点数组（可选，结构同 save_workflow）" }
+                "allow_image_removal" to buildJsonObject {
+                    "type" to "boolean"
+                    "description" to "显式允许减少/删除节点图示（默认 false，图示变少会报错且不保存）"
+                }
+                "nodes" to buildJsonObject {
+                    "type" to "array"
+                    "description" to "节点数组；带 id 的项按节点 patch，不带 id 的项为新节点"
+                    "items" to buildJsonObject {
+                        "type" to "object"
+                        "properties" to buildJsonObject {
+                            "id" to buildJsonObject { "type" to "string"; "description" to "已有节点 id（来自 load_workflow）" }
+                            "name" to buildJsonObject { "type" to "string"; "description" to "节点名称（patch 时可省略）" }
+                            "markdown" to buildJsonObject {
+                                "type" to "string"
+                                "description" to "节点 Markdown，含四个强制字段（patch 时省略则保留原内容与图示）"
+                            }
+                            "image_numbers" to buildJsonObject {
+                                "type" to "array"
+                                "items" to buildJsonObject { "type" to "integer" }
+                            }
+                            "image_refs" to buildJsonObject {
+                                "type" to "array"
+                                "description" to "load_workflow 返回的图片 token（节点id#序号），原样回填以复用原图"
+                                "items" to buildJsonObject { "type" to "string" }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -237,20 +317,166 @@ object WorkflowTools {
             val workflow = resolve(store, params) ?: return resolveError()
             val newName = params.paramString("new_name") ?: workflow.name
             val newDescription = params.paramString("description") ?: workflow.description
+            val allowImageRemoval = params.paramBoolean("allow_image_removal") == true
             val now = System.currentTimeMillis()
             val nodesArr = params.getAsJsonArray("nodes")
-            var replacement: List<WorkflowNode>? = null
-            if (nodesArr != null) {
-                val (nodes, error) = parseNodes(nodesArr, imageStore)
-                if (error != null) {
-                    return toolError(ToolErrorCode.INVALID_PARAMETER, error, "suggestion" to "按错误提示修正节点 Markdown 后重试")
-                }
-                replacement = nodes.map { it.copy(workflowId = workflow.id) }
+            if (nodesArr == null) {
+                store.update(workflow.id, newName, newDescription, now)
+                val unchangedCount = store.nodes(workflow.id).size
+                return buildJsonObject {
+                    "success" to true
+                    "id" to workflow.id
+                    "name" to newName
+                    "node_count" to unchangedCount
+                }.toString()
             }
+            if (nodesArr.size() == 0) {
+                return toolError(
+                    ToolErrorCode.INVALID_PARAMETER,
+                    "nodes 不能为空",
+                    "suggestion" to "省略 nodes 只改名称/描述，或提供节点数组"
+                )
+            }
+
+            val existing = store.nodes(workflow.id)
+            val existingById = existing.associateBy { it.id }
+            val patchMode = nodesArr.any { it.asJsonObject.paramString("id") != null }
+            val finalNodes = if (patchMode) existing.associateBy { it.id }.toMutableMap() else mutableMapOf<String, WorkflowNode>()
+            val persistNodes = mutableListOf<WorkflowNode>()
+            val imageLossErrors = mutableListOf<String>()
+            val assetsToDelete = mutableListOf<String>()
+            var nextOrder = (existing.maxOfOrNull { it.orderIndex } ?: -1) + 1
+
+            nodesArr.forEachIndexed { i, element ->
+                val obj = element.asJsonObject
+                val itemId = obj.paramString("id")
+                val name = obj.paramString("name")
+                val markdown = obj.paramString("markdown")
+
+                // image_numbers：本次对话截图（落盘为资产）；image_refs：load_workflow 回填的原图 token
+                val appended = StringBuilder()
+                obj.getAsJsonArray("image_numbers")?.forEach { num ->
+                    runCatching { imageStore.getImage(num.asInt) }.getOrNull()?.let { dataUri ->
+                        val ref = assets?.save(workflow.id, dataUri) ?: dataUri
+                        appended.append("\n![图示]($ref)")
+                    }
+                }
+                obj.getAsJsonArray("image_refs")?.forEach { refElement ->
+                    val token = runCatching { refElement.asString }.getOrNull()
+                        ?: return toolError(
+                            ToolErrorCode.INVALID_PARAMETER,
+                            "图片引用格式错误",
+                            "suggestion" to "原样回填 load_workflow 返回的 image_refs"
+                        )
+                    if (WorkflowMarkdown.isAssetRef(token)) {
+                        appended.append("\n![图示]($token)")
+                    } else {
+                        val (refId, index) = parseImageRef(token)
+                            ?: return toolError(
+                                ToolErrorCode.INVALID_PARAMETER,
+                                "图片引用格式错误：$token",
+                                "suggestion" to "原样回填 load_workflow 返回的 image_refs"
+                            )
+                        val source = existingById[refId] ?: store.nodeById(refId)
+                        val image = source?.let { WorkflowMarkdown.parse(it.markdown).images.getOrNull(index) }
+                            ?: return toolError(
+                                ToolErrorCode.INVALID_PARAMETER,
+                                "图片引用不存在：$token",
+                                "suggestion" to "重新调用 load_workflow 获取最新 image_refs"
+                            )
+                        appended.append("\n![图示]($image)")
+                    }
+                }
+
+                if (itemId != null) {
+                    val old = existingById[itemId] ?: return toolError(
+                        ToolErrorCode.OBJECT_NOT_FOUND,
+                        "节点 id 不存在：$itemId",
+                        "suggestion" to "用 load_workflow 查看最新节点 id；新建节点请省略 id"
+                    )
+                    if (markdown == null && appended.isNotEmpty()) {
+                        return toolError(
+                            ToolErrorCode.INVALID_PARAMETER,
+                            "节点「${old.name}」未传 markdown，图示已原样保留，无需再传 image_refs/image_numbers",
+                            "suggestion" to "省略 image_refs/image_numbers，或同时传新的 markdown"
+                        )
+                    }
+                    val finalMarkdown = if (markdown != null) markdown + appended.toString() else old.markdown
+                    if (markdown != null) {
+                        val oldImages = WorkflowMarkdown.parse(old.markdown).images
+                        val newImages = WorkflowMarkdown.parse(finalMarkdown).images
+                        if (newImages.size < oldImages.size && !allowImageRemoval) {
+                            imageLossErrors.add("节点「${old.name}」图示将从 ${oldImages.size} 张减为 ${newImages.size} 张")
+                        }
+                        if (allowImageRemoval) {
+                            assetsToDelete += removedImages(oldImages, newImages)
+                        }
+                    }
+                    val node = old.copy(name = name ?: old.name, markdown = finalMarkdown, updatedAt = now)
+                    finalNodes[node.id] = node
+                    persistNodes.add(node)
+                } else {
+                    if (name == null || markdown == null) {
+                        return toolError(
+                            ToolErrorCode.INVALID_PARAMETER,
+                            "第 ${i + 1} 个新节点缺少 name 或 markdown",
+                            "suggestion" to "新建节点需同时提供 name 与 markdown"
+                        )
+                    }
+                    val orderIndex = if (patchMode) nextOrder else i
+                    if (patchMode) nextOrder += 1
+                    val node = WorkflowNode(
+                        id = UUID.randomUUID().toString(),
+                        workflowId = workflow.id,
+                        orderIndex = orderIndex,
+                        name = name,
+                        markdown = markdown + appended.toString(),
+                        createdAt = now,
+                        updatedAt = now
+                    )
+                    finalNodes[node.id] = node
+                    persistNodes.add(node)
+                }
+            }
+
+            if (!patchMode) {
+                val oldImages = existing.flatMap { WorkflowMarkdown.parse(it.markdown).images }
+                val newImages = persistNodes.flatMap { WorkflowMarkdown.parse(it.markdown).images }
+                if (newImages.size < oldImages.size && !allowImageRemoval) {
+                    imageLossErrors.add("整组替换后图示将从 ${oldImages.size} 张减为 ${newImages.size} 张")
+                }
+                if (allowImageRemoval) {
+                    assetsToDelete += removedImages(oldImages, newImages)
+                }
+            }
+
+            val orderedFinal = finalNodes.values.sortedBy { it.orderIndex }
+            val errors = WorkflowMarkdown.validate(orderedFinal.map { it.name to it.markdown })
+            if (imageLossErrors.isNotEmpty()) {
+                return toolError(
+                    ToolErrorCode.INVALID_PARAMETER,
+                    "更新会丢失图示：" + imageLossErrors.joinToString("；"),
+                    "suggestion" to "保留原图示；确需删除请显式传 allow_image_removal=true"
+                )
+            }
+            if (errors.isNotEmpty()) {
+                return toolError(ToolErrorCode.INVALID_PARAMETER, errors.joinToString("；"), "suggestion" to "按错误提示修正节点 Markdown 后重试")
+            }
+
             store.update(workflow.id, newName, newDescription, now)
-            if (replacement != null) {
+            if (patchMode) {
+                persistNodes.forEach { node ->
+                    if (existingById.containsKey(node.id)) store.updateNode(node) else store.insertNode(node)
+                }
+            } else {
                 store.deleteNodes(workflow.id)
-                replacement.forEach { store.insertNode(it) }
+                persistNodes.forEach { store.insertNode(it) }
+            }
+            // 显式允许删图后，清理已不再被任何节点引用的资产文件
+            if (allowImageRemoval) {
+                assetsToDelete.filter { WorkflowMarkdown.isAssetRef(it) }
+                    .distinct()
+                    .forEach { assets?.delete(workflow.id, it) }
             }
             val nodeCount = store.nodes(workflow.id).size
             return buildJsonObject {
@@ -262,7 +488,11 @@ object WorkflowTools {
         }
     }
 
-    private class DeleteWorkflow(private val store: WorkflowStore, private val runs: WorkflowRunStore) : Tool {
+    private class DeleteWorkflow(
+        private val store: WorkflowStore,
+        private val runs: WorkflowRunStore,
+        private val assets: WorkflowAssetStore?
+    ) : Tool {
         override val name = "delete_workflow"
         override val description = "删除工作流及其节点。id 与 name 二选一。删除前向用户确认。"
         override val parameters: JsonObject = buildJsonObject {
@@ -285,6 +515,7 @@ object WorkflowTools {
             }
             store.deleteNodes(workflow.id)
             store.delete(workflow.id)
+            assets?.deleteWorkflow(workflow.id)
             return buildJsonObject { "deleted" to true; "name" to workflow.name }.toString()
         }
     }
@@ -326,7 +557,13 @@ object WorkflowTools {
                     ?.take(MAX_WORKFLOW_INPUT_IMAGES)
                     ?.mapNotNull { imageStore.getImage(it) }
                     .orEmpty()
-                val runId = launcher.start(workflow.id, input = input, inputImages = images)
+                // 明确标记为 agent 发起：运行结束后共享层会把结果回传给发起方 agent
+                val runId = launcher.start(
+                    workflow.id,
+                    input = input,
+                    inputImages = images,
+                    origin = WorkflowRunOrigin.AGENT
+                )
                 buildJsonObject {
                     "run_id" to runId
                     "workflow" to workflow.name

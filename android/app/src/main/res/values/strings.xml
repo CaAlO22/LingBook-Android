@@ -294,7 +294,7 @@
     <string name="agent_guide_description">灵记的助理在 Lingent 首页与笔记内两处对话中工作：它能读到你的笔记、待办、记忆和提醒，并用工具直接替你动手；开启无障碍权限后还能代你操作手机。配置辅助模型后，两处助理都会额外获得 subagent 能力。</string>
     <string name="agent_guide_home_title">Lingent（首页助理）</string>
     <string name="agent_guide_home_entry">位置：首页顶部胶囊切到「Lingent」，直接在底部输入框对话。</string>
-    <string name="agent_guide_home_tools">可用工具：笔记 list_subjects / get_subject / create_subject / rename_subject / delete_subject；页面 list_pages / get_page / create_page / update_page / delete_page；碎片 list_fragments / add_fragment / update_fragment / delete_fragment / search_fragments；待办 list_todos / add_todo / update_todo / delete_todo / set_todo_list_reminder；记忆 remember / search_memory / forget_memory；日记与习惯 query_diary / search_habits / revise_habit / retire_habit；提醒 notice / list_notices / cancel_notice；检索与摘要 get_page_index / search_pages / summarize_all_notes；内容读取与编辑 get_aggregated_note / update_aggregated_note / edit_replace / insert_img；学习计划 get_study_plan / update_study_plan；对话回看 list_conversations / get_conversation；工作流 list_workflows / load_workflow / save_workflow / update_workflow / delete_workflow / run_workflow；手机操控 open_app / dial / share_text / open_settings / screenshot / get_screen / tap / type_text / swipe / global_action。</string>
+    <string name="agent_guide_home_tools">可用工具：笔记 list_subjects / get_subject / create_subject / rename_subject / delete_subject；页面 list_pages / get_page / create_page / update_page / delete_page；碎片 list_fragments / add_fragment / update_fragment / delete_fragment / search_fragments；待办 list_todos / add_todo / update_todo / delete_todo / set_todo_list_reminder；记忆 remember / search_memory / forget_memory；日记与习惯 query_diary / search_habits / revise_habit / retire_habit；提醒 notice / list_notices / cancel_notice；检索与摘要 get_page_index / search_pages / summarize_all_notes；内容读取与编辑 get_aggregated_note / update_aggregated_note / edit_replace / insert_img；学习计划 get_study_plan / update_study_plan；对话回看 list_conversations / get_conversation；工作流 list_workflows / load_workflow / save_workflow / update_workflow / delete_workflow / run_workflow；手机操控 open_app / dial / share_text / open_settings / screenshot / get_screen / click / pre_click / type_text / swipe / global_action。</string>
     <string name="agent_guide_home_tasks">可完成任务：跨笔记创建、重命名、删除与摘要；读写页面与碎片；管理待办与列表提醒；记住或忘掉你的信息、需要时按记忆检索；查日记与习惯；替你设定时提醒；代你打开应用、填写内容、点击滑动；把重复的多步手机操作存成工作流；在回复里直接画出可交互的图示。</string>
     <string name="agent_guide_note_title">笔记内助理</string>
     <string name="agent_guide_note_entry">位置：打开笔记本或碎片笔记，在底部对话栏切到「Agent」。</string>
@@ -503,7 +503,11 @@
     <string name="sync_settings">云同步</string>
     <string name="sync_description">配置自建同步服务器后，按下方开关选择要同步的内容。服务器不可用时不影响本地使用；模型配置含 API Key、访问令牌属敏感信息，请确保服务器由你本人掌控。</string>
     <string name="sync_enable_notes">云同步笔记</string>
-    <string name="sync_enable_notes_hint">笔记、碎片、页面、会话、摘要与待办</string>
+    <string name="sync_enable_notes_hint">笔记、碎片、页面、摘要与待办</string>
+    <string name="sync_enable_workflows">云同步工作流</string>
+    <string name="sync_enable_workflows_hint">工作流、节点与图片资产（默认跟随笔记）</string>
+    <string name="sync_enable_chat">云同步对话记录</string>
+    <string name="sync_enable_chat_hint">lingent 对话会话与消息（默认跟随笔记）</string>
     <string name="sync_enable_models">云同步模型配置</string>
     <string name="sync_enable_models_hint">模型列表、接口地址与 API Key</string>
     <string name="sync_enable_tokens">云同步访问令牌</string>
@@ -665,12 +669,15 @@
     <string name="workflow_run">运行</string>
     <string name="workflow_edit">编辑</string>
     <string name="workflow_delete">删除</string>
+    <string name="workflow_export">导出</string>
+    <string name="workflow_import">导入工作流包</string>
     <string name="workflow_delete_confirm">删除工作流「%1$s」及其全部节点？</string>
     <string name="workflow_active_runs">进行中的运行</string>
     <string name="workflow_view">查看</string>
     <string name="workflow_history">历史记录</string>
     <string name="workflow_history_empty">还没有运行记录。运行一次工作流后会在这里留下会话，可随时打开继续对话。</string>
-    <string name="workflow_continue_hint">继续对话，执行器会从当前节点接着推进…</string>
+    <string name="workflow_continue_hint">和助手聊聊这次运行…</string>
+    <string name="workflow_chat_note">这是普通对话，不会自动继续工作流；需要恢复时直接告诉助手。</string>
     <string name="workflow_name_hint">名称（如「XX应用签到」）</string>
     <string name="workflow_desc_hint">一句话说明何时使用</string>
     <string name="workflow_nodes">节点</string>
@@ -681,6 +688,8 @@
     <string name="workflow_mode_edit">编辑</string>
     <string name="workflow_mode_preview">预览</string>
     <string name="workflow_image_placeholder">〔图示〕</string>
+    <string name="workflow_run_image_empty">截图数据为空</string>
+    <string name="workflow_run_image_unsupported">不支持的图片格式</string>
     <string name="workflow_insert_template">插入模板</string>
     <string name="workflow_markdown_help">四个强制字段：#描述 / #代理者（手机操作）/ #操作与结束条件 / #下个节点名称（多个用英文分号隔开；「结束」表示完成；目标必须是已有节点名）。图示用「添加图示」插入。</string>
     <string name="workflow_add_image">添加图示</string>

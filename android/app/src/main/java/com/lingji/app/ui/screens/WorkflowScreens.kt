@@ -7,7 +7,9 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.StringRes
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.consumeWindowInsets
@@ -31,10 +33,13 @@ import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.FileDownload
+import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -48,16 +53,19 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -65,12 +73,12 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
-import coil.compose.AsyncImage
 import com.lingji.app.R
 import com.lingji.app.ui.components.MarkdownView
 import com.lingji.app.ui.components.ModeChip
 import com.lingji.app.ui.components.WorkflowMarkdownImages
 import com.lingji.app.ui.components.WorkflowMarkdownVisualTransformation
+import com.lingji.app.ui.components.decodeBase64Image
 import com.lingji.app.ui.viewmodel.WorkflowViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -96,6 +104,20 @@ fun WorkflowListScreen(
     val message by viewModel.message.collectAsState()
     val context = LocalContext.current
     var deleting by remember { mutableStateOf<com.lingji.app.data.db.entities.AgentWorkflowEntity?>(null) }
+    var exportTarget by remember { mutableStateOf<com.lingji.app.data.db.entities.AgentWorkflowEntity?>(null) }
+
+    // 导入：任意 zip（部分文件管理器给 octet-stream，故带兜底 MIME）
+    val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let { viewModel.importWorkflow(it) }
+    }
+    // 导出：用户选择保存位置后写入
+    val exportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri ->
+        val target = exportTarget
+        exportTarget = null
+        if (target != null && uri != null) viewModel.exportWorkflow(target.id, uri)
+    }
 
     LaunchedEffect(Unit) { viewModel.loadWorkflows() }
     LaunchedEffect(message) {
@@ -115,6 +137,13 @@ fun WorkflowListScreen(
                     }
                 },
                 actions = {
+                    IconButton(onClick = {
+                        importLauncher.launch(
+                            arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream", "*/*")
+                        )
+                    }) {
+                        Icon(Icons.Default.FileUpload, contentDescription = stringResource(R.string.workflow_import))
+                    }
                     IconButton(onClick = onOpenHistory) {
                         Icon(Icons.Default.History, contentDescription = stringResource(R.string.workflow_history))
                     }
@@ -199,6 +228,20 @@ fun WorkflowListScreen(
                             TextButton(onClick = { onEdit(workflow.id) }) {
                                 Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Text(stringResource(R.string.workflow_edit), modifier = Modifier.padding(start = 4.dp))
+                            }
+                            TextButton(onClick = {
+                                exportTarget = workflow
+                                exportLauncher.launch(viewModel.exportFileName(workflow.name))
+                            }) {
+                                Icon(
+                                    Icons.Default.FileDownload,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    stringResource(R.string.workflow_export),
+                                    modifier = Modifier.padding(start = 4.dp)
+                                )
                             }
                             TextButton(onClick = { deleting = workflow }) {
                                 Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -592,7 +635,9 @@ fun WorkflowEditScreen(
                                     .padding(12.dp)
                             ) {
                                 MarkdownView(
-                                    markdown = nodeDraft.markdown,
+                                    markdown = remember(nodeDraft.markdown, editor?.workflowId) {
+                                        viewModel.resolvePreview(nodeDraft.markdown)
+                                    },
                                     textColor = MaterialTheme.colorScheme.onSurface,
                                     modifier = Modifier.fillMaxWidth()
                                 )
@@ -650,16 +695,17 @@ fun WorkflowRunScreen(
     val view by viewModel.runView.collectAsState()
     val message by viewModel.message.collectAsState()
     val pollTick by viewModel.runPollTick.collectAsState()
+    val chatting by viewModel.chatting.collectAsState()
     val context = LocalContext.current
     var answer by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
 
-    // 续聊会把已结束的运行重新置为 running，pollTick 变化时重新进入轮询
-    LaunchedEffect(runId, pollTick) {
+    // 对话进行中（状态仍是终态）也保持轮询，等回复落库后再停
+    LaunchedEffect(runId, pollTick, chatting) {
         while (isActive) {
             viewModel.loadRun(runId)
             val status = viewModel.runView.value?.run?.status
-            if (status == "done" || status == "failed" || status == "aborted") break
+            if (!chatting && (status == "done" || status == "failed" || status == "aborted")) break
             delay(1500)
         }
     }
@@ -740,10 +786,8 @@ fun WorkflowRunScreen(
                         ) {
                             Column(modifier = Modifier.padding(10.dp)) {
                                 if (msg.imageUri != null) {
-                                    AsyncImage(
-                                        model = msg.imageUri,
-                                        contentDescription = null,
-                                        contentScale = ContentScale.Fit,
+                                    RunLogImage(
+                                        image = msg.imageUri,
                                         modifier = Modifier.fillMaxWidth().heightIn(max = 320.dp)
                                     )
                                 }
@@ -766,10 +810,8 @@ fun WorkflowRunScreen(
                             Text(it, style = MaterialTheme.typography.bodyMedium)
                         }
                         if (run.pendingImage != null) {
-                            AsyncImage(
-                                model = run.pendingImage,
-                                contentDescription = null,
-                                contentScale = ContentScale.Fit,
+                            RunLogImage(
+                                image = run.pendingImage,
                                 modifier = Modifier.fillMaxWidth().heightIn(max = 280.dp).padding(top = 8.dp)
                             )
                         }
@@ -801,33 +843,111 @@ fun WorkflowRunScreen(
                     Text(stringResource(R.string.workflow_abort))
                 }
             } else if (run != null) {
-                // 已结束的运行：历史记录里可以继续对话，从当前节点接着推进
+                // 已结束/被中断：发消息是普通对话，不自动续跑；恢复由助手显式调用 resume_workflow
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
                     modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        OutlinedTextField(
-                            value = answer,
-                            onValueChange = { answer = it },
-                            placeholder = { Text(stringResource(R.string.workflow_continue_hint)) },
-                            maxLines = 4,
-                            modifier = Modifier.weight(1f)
+                    Column(modifier = Modifier.fillMaxWidth().padding(10.dp)) {
+                        Text(
+                            stringResource(R.string.workflow_chat_note),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        TextButton(
-                            onClick = {
-                                viewModel.continueChat(runId, answer)
-                                answer = ""
-                            },
-                            enabled = answer.isNotBlank()
-                        ) { Text(stringResource(R.string.workflow_send)) }
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedTextField(
+                                value = answer,
+                                onValueChange = { answer = it },
+                                placeholder = { Text(stringResource(R.string.workflow_continue_hint)) },
+                                maxLines = 4,
+                                modifier = Modifier.weight(1f),
+                                enabled = !chatting
+                            )
+                            if (chatting) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(22.dp).padding(start = 8.dp)
+                                )
+                            } else {
+                                TextButton(
+                                    onClick = {
+                                        viewModel.chat(runId, answer)
+                                        answer = ""
+                                    },
+                                    enabled = answer.isNotBlank()
+                                ) { Text(stringResource(R.string.workflow_send)) }
+                            }
+                        }
                     }
                 }
             }
+        }
+    }
+}
+/** 运行记录附图的解码状态：异步解码，失败时给出可读原因。 */
+private sealed interface RunLogImageState {
+    data object Loading : RunLogImageState
+    data class Ready(val bitmap: Bitmap) : RunLogImageState
+    data class Failed(@StringRes val reason: Int) : RunLogImageState
+}
+
+/**
+ * 运行记录里的截图/附图。
+ *
+ * Coil 2.6 没有 data: 协议的 Fetcher，直接给 AsyncImage 只会静默空白；
+ * 截图和数据 URI 统一走项目已有的 [decodeBase64Image] 在 IO 线程解码后再渲染。
+ */
+@Composable
+private fun RunLogImage(image: String, modifier: Modifier = Modifier) {
+    val state by produceState<RunLogImageState>(RunLogImageState.Loading, image) {
+        value = when {
+            image.isBlank() -> RunLogImageState.Failed(R.string.workflow_run_image_empty)
+            !image.startsWith("data:image/", ignoreCase = true) ->
+                RunLogImageState.Failed(R.string.workflow_run_image_unsupported)
+            else -> {
+                val bitmap = withContext(Dispatchers.IO) { decodeBase64Image(image) }
+                if (bitmap != null) RunLogImageState.Ready(bitmap)
+                else RunLogImageState.Failed(R.string.image_load_failed)
+            }
+        }
+    }
+    when (val current = state) {
+        is RunLogImageState.Ready -> Image(
+            bitmap = current.bitmap.asImageBitmap(),
+            contentDescription = null,
+            contentScale = ContentScale.Fit,
+            modifier = modifier
+        )
+        RunLogImageState.Loading -> RunLogImagePlaceholder(R.string.processing_image, modifier)
+        is RunLogImageState.Failed -> RunLogImagePlaceholder(current.reason, modifier)
+    }
+    // 列表滚出屏幕后释放解码出的位图，避免多张截图同时常驻内存
+    val bitmap = (state as? RunLogImageState.Ready)?.bitmap
+    DisposableEffect(bitmap) {
+        onDispose { bitmap?.takeIf { !it.isRecycled }?.recycle() }
+    }
+}
+
+@Composable
+private fun RunLogImagePlaceholder(@StringRes textRes: Int, modifier: Modifier = Modifier) {
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = MaterialTheme.colorScheme.surface,
+        modifier = modifier
+    ) {
+        Box(
+            modifier = Modifier.fillMaxWidth().heightIn(min = 72.dp).padding(12.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = stringResource(textRes),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center
+            )
         }
     }
 }
