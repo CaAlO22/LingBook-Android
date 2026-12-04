@@ -9,9 +9,12 @@ import com.google.gson.JsonObject
 import com.lingji.app.data.db.ChatContentRepair
 import com.lingji.app.data.db.dao.HomeChatDao
 import com.lingji.app.data.db.dao.SyncTombstoneDao
+import com.lingji.agent.conversation.ChatContextPolicy
 import com.lingji.agent.workflow.WorkflowCompletionReport
 import com.lingji.app.data.agent.AgentConversation
 import com.lingji.app.data.agent.AgentRunStatusStore
+import com.lingji.app.data.agent.WorkflowReportEvent
+import com.lingji.app.data.agent.WorkflowReportNotifier
 import com.lingji.app.data.db.entities.HomeConversationEntity
 import com.lingji.app.data.db.entities.HomeFragmentEntity
 import com.lingji.app.data.db.entities.HomeMessageEntity
@@ -55,6 +58,8 @@ import com.lingji.app.domain.tool.image.ConversationImageStore
 import com.lingji.app.ui.components.ChatMode
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -63,12 +68,15 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 import javax.inject.Inject
 
@@ -88,10 +96,12 @@ class SubjectViewModel @Inject constructor(
     private val fileManager: FileManager,
     private val homeChatDao: HomeChatDao,
     private val chatContentRepair: ChatContentRepair,
+    private val notebookContentRepair: com.lingji.app.data.db.NotebookContentRepair,
     private val conversationImageStore: ConversationImageStore,
     private val syncTombstoneDao: SyncTombstoneDao,
     private val agentRunStatusStore: AgentRunStatusStore,
     private val workflowRunner: com.lingji.app.domain.workflow.WorkflowRunner,
+    private val workflowReportNotifier: WorkflowReportNotifier,
     private val dreamScheduler: DreamScheduler,
     private val sayDeliveryCoordinator: SayDeliveryCoordinator
 ) : ViewModel() {
@@ -116,6 +126,8 @@ class SubjectViewModel @Inject constructor(
     private var conversationsCollectJob: Job? = null
     private var fragmentsCollectJob: Job? = null
     private var processingJob: Job? = null
+    /** 工作流回执自动汇报：与普通生成共用 processingJob 槽位，保证串行。 */
+    private var workflowReportJob: Job? = null
 
     init {
         combine(
@@ -177,6 +189,12 @@ class SubjectViewModel @Inject constructor(
                 stopAiProcessing()
             }
         }
+        // 工作流回执落库后，在会话空闲时自动开启一轮汇报；生成中则等当前轮结束。
+        viewModelScope.launch {
+            workflowReportNotifier.signal.collect {
+                drainWorkflowReports()
+            }
+        }
     }
 
     fun openSettings() = _uiState.update { it.copy(isSettingsOpen = true) }
@@ -191,6 +209,83 @@ class SubjectViewModel @Inject constructor(
         _uiState.update { it.copy(homeIsLoading = false, homeStreamLine = "") }
         // 通知栏停止同时覆盖工作流运行，否则只有 home Agent 会被取消
         viewModelScope.launch { workflowRunner.cancelAll() }
+    }
+
+    /**
+     * 尝试启动一条待汇报回执：只处理当前打开的会话，且必须没有正在进行的生成。
+     * 生成中只挂完成回调，不打断、不并发；同一 runId 的入队去重在 [WorkflowReportNotifier]。
+     */
+    private fun drainWorkflowReports() {
+        if (workflowReportJob?.isActive == true) return
+        val conversationId = _uiState.value.homeCurrentConversationId ?: return
+        val busy = processingJob?.isActive == true || _uiState.value.homeIsLoading
+        if (busy) {
+            processingJob?.invokeOnCompletion {
+                viewModelScope.launch { drainWorkflowReports() }
+            }
+            return
+        }
+        val event = workflowReportNotifier.poll(conversationId, idle = true) ?: return
+        startWorkflowReport(event)
+    }
+
+    private fun startWorkflowReport(event: WorkflowReportEvent) {
+        val conversationId = event.conversationId
+        val active = isActiveConversation(conversationId)
+        if (active) {
+            setProcessing(true, "正在汇报工作流结果…")
+            _uiState.update {
+                it.copy(homeIsLoading = true, homeStreamLine = "", aiErrorMessage = null)
+            }
+        }
+        lateinit var job: Job
+        job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                runWorkflowReport(event)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("HomeChat", "workflow report FAILED: ${e.message}", e)
+                if (isActiveConversation(conversationId)) {
+                    _uiState.update {
+                        it.copy(aiErrorMessage = "工作流结果汇报失败：${e.message ?: "未知错误"}")
+                    }
+                }
+            } finally {
+                if (processingJob === job) processingJob = null
+                if (workflowReportJob === job) workflowReportJob = null
+                if (isActiveConversation(conversationId)) {
+                    setProcessing(false)
+                    _uiState.update { it.copy(homeIsLoading = false, homeStreamLine = "") }
+                }
+                viewModelScope.launch { drainWorkflowReports() }
+            }
+        }
+        workflowReportJob = job
+        processingJob = job
+        job.start()
+    }
+
+    /**
+     * 回执只作上下文，不额外写入用户气泡；本轮回答沿当前 leaf 继续落库。
+     * 回执已不在活动分支（用户切了版本）时跳过，避免把汇报写到用户看不到的分支。
+     */
+    private suspend fun runWorkflowReport(event: WorkflowReportEvent) {
+        val conversation = homeChatDao.getConversationById(event.conversationId) ?: return
+        val entities = homeChatDao.getMessagesOnce(event.conversationId)
+        val receipt = entities.find { it.id == event.receiptId } ?: return
+        val leaf = conversation.active_leaf_id ?: receipt.id
+        if (resolvePath(entities, leaf).none { it.id == receipt.id }) {
+            Log.w("HomeChat", "workflow report skipped: receipt not on active branch")
+            return
+        }
+        runHomeAgent(
+            question = WorkflowCompletionReport.FOLLOW_UP_PROMPT,
+            convId = event.conversationId,
+            conversationTitle = conversation.title.ifBlank { "对话" },
+            turnParentId = leaf,
+            keepTurnParentInContext = true
+        )
     }
 
     /** 把当前首页对话导出为 Markdown，写入用户在系统文件选择器中指定的位置。 */
@@ -241,8 +336,15 @@ class SubjectViewModel @Inject constructor(
     /**
      * 信息岛：笔记详情页需要完整页面正文。首页列表为了省内存只订阅页面摘要，
      * 这里按 id 单独订阅当前笔记（含正文）的完整数据。
+     *
+     * 读取超大正文行会抛 "Row too big to fit into CursorWindow"，而这条 Flow 直接交给界面订阅，
+     * 异常会顺着 Recomposer 杀掉进程（表现为点开笔记即闪退）。这里先定向自愈再重订阅一次。
      */
-    fun watchSubject(id: String): Flow<Subject?> = subjectRepository.getSubjectById(id)
+    fun watchSubject(id: String): Flow<Subject?> =
+        subjectRepository.getSubjectById(id).catch {
+            runCatching { notebookContentRepair.repairSubject(id) }
+            emitAll(subjectRepository.getSubjectById(id).catch { emit(null) })
+        }
 
     fun saveLastOpenedPageId(subjectId: String, pageId: String?) {
         viewModelScope.launch {
@@ -1316,6 +1418,8 @@ class SubjectViewModel @Inject constructor(
             aiErrorMessage = null
         ) }
         startMessagesCollector(id)
+        // 切换到有待汇报回执的会话时，补上因切走而未执行的自动汇报。
+        drainWorkflowReports()
     }
 
     /**
@@ -1335,18 +1439,18 @@ class SubjectViewModel @Inject constructor(
             // 造成高度抖动与滑动跳变。
             homeChatDao.getMessages(id).distinctUntilChanged().collect { entities ->
                 currentEntities = entities
-                // 工作流回执由后台直接落库并推进 leaf；本地 leaf 必须跟随，
-                // 否则回执不可见，下一句消息也会挂到回执之前的兄弟分支上。
+                // 后台消息（工作流回执、定时提醒/主动消息）直接落库并推进 leaf。
+                // 只要新 leaf 接在本分支后面，本地 leaf 就必须跟随：否则它会变成兄弟分支，
+                // 既从界面上消失，也让下一句回复挂到它之前的节点上——模型就「接不上」了。
+                // 分支已被用户切到别处时保持不动，后台写入不抢 leaf。
                 val persistedLeaf = runCatching { homeChatDao.getConversationById(id)?.active_leaf_id }.getOrNull()
-                if (persistedLeaf != null && persistedLeaf != activeLeafId) {
-                    val leafMessage = entities.find { it.id == persistedLeaf }
-                    val isReport = leafMessage?.role == "system" &&
-                        leafMessage.content.startsWith(WorkflowCompletionReport.HEADER)
-                    if (isReport && (activeLeafId == null ||
-                            resolvePath(entities, persistedLeaf).any { it.id == activeLeafId })
-                    ) {
-                        activeLeafId = persistedLeaf
-                    }
+                if (ChatContextPolicy.followsBackgroundLeaf(
+                        currentLeaf = activeLeafId,
+                        persistedLeaf = persistedLeaf,
+                        pathFromPersistedLeaf = resolvePath(entities, persistedLeaf).map { it.id }
+                    )
+                ) {
+                    activeLeafId = persistedLeaf
                 }
                 val messages = buildUiMessages(entities)
                 homeMessageCache[id] = messages
@@ -1373,24 +1477,65 @@ class SubjectViewModel @Inject constructor(
         return path.asReversed()
     }
 
+    /**
+     * 用户回复的挂载点：必须挂在界面正在显示的那条分支末端。
+     *
+     * 后台写入（定时提醒/主动消息/工作流回执）可能已经落库并推进 leaf：
+     * - 接在本分支后面的，跟随，避免回复挤到它之前形成兄弟分支（那样它就既不可见也不进上下文）；
+     * - 属于别的分支的，保持用户当前分支，后台写入不抢 leaf；
+     * - 内存里还没有 leaf（刚进会话）时按路径末端兜底，绝不写成孤立根节点。
+     */
+    private suspend fun replyParentFor(convId: String): String? {
+        val persistedLeaf = runCatching { homeChatDao.getConversationById(convId)?.active_leaf_id }.getOrNull()
+        val entities = runCatching { homeChatDao.getMessagesOnce(convId) }.getOrNull()
+            ?: return activeLeafId
+        currentEntities = entities
+        return ChatContextPolicy.replyParent(
+            currentLeaf = activeLeafId,
+            persistedLeaf = persistedLeaf,
+            pathFromPersistedLeaf = resolvePath(entities, persistedLeaf).map { it.id },
+            visibleTailId = resolvePath(entities, activeLeafId).lastOrNull()?.id
+        )
+    }
+
+    /** 工作流回执等只进上下文的消息：不参与界面渲染与版本导航。 */
+    private fun isContextOnly(e: HomeMessageEntity): Boolean =
+        WorkflowCompletionReport.isContextMessage(e.role, e.content)
+
+    /** 折叠上下文节点后的父 id：回执之后的用户消息仍归属到原分支层级。 */
+    private fun uiParentId(e: HomeMessageEntity, byId: Map<String, HomeMessageEntity>): String? {
+        var parentId = e.parent_id
+        val seen = mutableSetOf<String>()
+        while (parentId != null && seen.add(parentId)) {
+            val parent = byId[parentId] ?: return parentId
+            if (!isContextOnly(parent)) return parentId
+            parentId = parent.parent_id
+        }
+        return parentId
+    }
+
+    /** 回合首行：沿 parent 上溯到「父行是用户消息」为止；中间的回执节点直接跳过。 */
+    private fun uiTurnStart(e: HomeMessageEntity, byId: Map<String, HomeMessageEntity>): HomeMessageEntity {
+        var cur = e
+        var start = e
+        val seen = mutableSetOf<String>()
+        while (seen.add(cur.id)) {
+            val p = cur.parent_id?.let { byId[it] } ?: break
+            if (p.role == "user") break
+            if (!isContextOnly(p)) start = p
+            cur = p
+        }
+        return start
+    }
+
     /** 活动路径 → UI 消息，附版本导航元数据（用户消息按兄弟用户消息计，agent 消息按整回合计）。 */
     private fun buildUiMessages(entities: List<HomeMessageEntity>): List<HomeChatMessage> {
-        val path = resolvePath(entities, activeLeafId)
-        if (path.isEmpty()) return emptyList()
+        // 工作流回执只进上下文，不渲染；路径仍保留节点，版本/分支元数据需跳过它。
         val byId = entities.associateBy { it.id }
-        val children = entities.groupBy { it.parent_id }
-
-        // 回合首行：沿 parent 上溯到「父行是用户消息」为止
-        fun turnStart(e: HomeMessageEntity): HomeMessageEntity {
-            var cur = e
-            val seen = mutableSetOf<String>()
-            while (seen.add(cur.id)) {
-                val p = cur.parent_id?.let { byId[it] } ?: break
-                if (p.role == "user") break
-                cur = p
-            }
-            return cur
-        }
+        val path = resolvePath(entities, activeLeafId)
+            .filter { WorkflowCompletionReport.isVisibleMessage(it.role, it.content) }
+        if (path.isEmpty()) return emptyList()
+        val children = entities.groupBy { uiParentId(it, byId) }
 
         fun isProactiveMessage(e: HomeMessageEntity): Boolean {
             if (e.proactive_type.isNotEmpty()) return true
@@ -1404,24 +1549,25 @@ class SubjectViewModel @Inject constructor(
             return false
         }
 
-        val turnStarts = entities.filter { it.role != "user" }.map { turnStart(it) }.distinctBy { it.id }
-        val turnSiblings = turnStarts.groupBy { it.parent_id }
+        val turnStarts = entities.filter { it.role != "user" && !isContextOnly(it) }
+            .map { uiTurnStart(it, byId) }.distinctBy { it.id }
+        val turnSiblings = turnStarts.groupBy { uiParentId(it, byId) }
         val turnToolFlags = entities.filter { it.role == "tool" }
-            .map { turnStart(it).id }.toSet()
+            .map { uiTurnStart(it, byId).id }.toSet()
 
         return path.mapIndexed { index, e ->
             val idx: Int
             val count: Int
             val hasTools: Boolean
             if (e.role == "user") {
-                val sibs = (children[e.parent_id] ?: emptyList())
+                val sibs = (children[uiParentId(e, byId)] ?: emptyList())
                     .filter { it.role == "user" }.sortedBy { it.timestamp }
                 idx = sibs.indexOfFirst { it.id == e.id }.coerceAtLeast(0)
                 count = sibs.size.coerceAtLeast(1)
                 hasTools = false
             } else {
-                val ts = turnStart(e)
-                val sibs = (turnSiblings[ts.parent_id] ?: emptyList()).sortedBy { it.timestamp }
+                val ts = uiTurnStart(e, byId)
+                val sibs = (turnSiblings[uiParentId(ts, byId)] ?: emptyList()).sortedBy { it.timestamp }
                 // 整回合导航只挂在末条 assistant 气泡，避免同一版本在回合中间重复显示。
                 val isTurnEnd = e.role == "assistant" &&
                     (index == path.lastIndex || path.getOrNull(index + 1)?.role == "user")
@@ -1441,17 +1587,14 @@ class SubjectViewModel @Inject constructor(
         }
     }
 
-    /** 由活动路径重建回传模型的上下文（与落库读回同一规则：跳过 tool/system/note 行）。 */
-    private fun rebuildAgentContext(entities: List<HomeMessageEntity>, path: List<HomeMessageEntity>) {
-        val pathIds = path.map { it.id }.toSet()
-        homeAgentMessageCache["_current"] = entities
-            .filter {
-                it.id in pathIds && it.role != "tool" && it.role != "note" &&
-                    // 工作流结束回执以 system 落库供界面展示，但必须作为用户输入进入下一轮上下文
-                    (it.role != "system" || it.content.startsWith(WorkflowCompletionReport.HEADER))
-            }
-            .map { e ->
-                val role = if (e.role == "system") "user" else e.role
+    /** 由活动路径重建回传模型的上下文：跳过 tool/note，工作流回执按用户输入注入。 */
+    private fun rebuildAgentContext(entities: List<HomeMessageEntity>, path: List<HomeMessageEntity>): List<ChatMessage> {
+        // 按活动路径顺序取行（不是表里的自然顺序）：同步/分支回插后行插入顺序与树顺序可能不一致。
+        val history = path.mapNotNull { e ->
+            ChatContextPolicy.modelRole(
+                e.role, e.proactive_type,
+                WorkflowCompletionReport.isContextMessage(e.role, e.content)
+            )?.let { role ->
                 if (e.tool_calls_json != null) {
                     val tc = Gson().fromJson(e.tool_calls_json, Array<ToolCall>::class.java)
                     ChatMessage(role = role, content = historyContent(e.content, role), tool_calls = tc?.toList())
@@ -1459,6 +1602,9 @@ class SubjectViewModel @Inject constructor(
                     ChatMessage(role = role, content = historyContent(e.content, role))
                 }
             }
+        }
+        homeAgentMessageCache["_current"] = history
+        return history
     }
 
     /** 沿最新（timestamp 最大）子行下探到子树 leaf，用于版本切换与删除后的路径回退。 */
@@ -1601,29 +1747,20 @@ class SubjectViewModel @Inject constructor(
         val entities = currentEntities
         val byId = entities.associateBy { it.id }
         val entity = byId[messageId] ?: return
-        val children = entities.groupBy { it.parent_id }
-
-        fun turnStart(e: HomeMessageEntity): HomeMessageEntity {
-            var cur = e
-            val seen = mutableSetOf<String>()
-            while (seen.add(cur.id)) {
-                val p = cur.parent_id?.let { byId[it] } ?: break
-                if (p.role == "user") break
-                cur = p
-            }
-            return cur
-        }
+        val children = entities.groupBy { uiParentId(it, byId) }
 
         val target: HomeMessageEntity
         if (entity.role == "user") {
-            val sibs = (children[entity.parent_id] ?: emptyList())
+            val sibs = (children[uiParentId(entity, byId)] ?: emptyList())
                 .filter { it.role == "user" }.sortedBy { it.timestamp }
             val idx = sibs.indexOfFirst { it.id == entity.id }
             target = sibs.getOrNull(idx + delta) ?: return
         } else {
-            val ts = turnStart(entity)
-            val sibs = (children[ts.parent_id] ?: emptyList())
-                .filter { it.role != "user" && turnStart(it).id == it.id }.sortedBy { it.timestamp }
+            val turnStarts = entities.filter { it.role != "user" && !isContextOnly(it) }
+                .map { uiTurnStart(it, byId) }.distinctBy { it.id }
+            val ts = uiTurnStart(entity, byId)
+            val sibs = (turnStarts.groupBy { uiParentId(it, byId) }[uiParentId(ts, byId)] ?: emptyList())
+                .sortedBy { it.timestamp }
             val idx = sibs.indexOfFirst { it.id == ts.id }
             target = sibs.getOrNull(idx + delta) ?: return
         }
@@ -1910,7 +2047,7 @@ class SubjectViewModel @Inject constructor(
                         tool_calls_json = null,
                         timestamp = timestamp,
                         updatedAt = timestamp,
-                        parent_id = activeLeafId
+                        parent_id = replyParentFor(convId)
                     )
                 )
                 activeLeafId = userMsgId
@@ -1943,17 +2080,21 @@ class SubjectViewModel @Inject constructor(
         conversationTitle: String = question,
         // 消息树：本回合的根父行（正常发送/编辑=用户消息 id，重试=原用户消息 id）
         turnParentId: String? = null,
+        /** 工作流回执自动汇报没有新的用户气泡，父行本身就是需要注入的上下文。 */
+        keepTurnParentInContext: Boolean = false,
         /** 重试失败/取消时恢复的旧活动 leaf；正常发送与编辑保留新用户分支。 */
         failureFallbackLeafId: String? = null,
         failureFallbackFromLeafId: String? = null
     ) {
         // 当前用户消息已由调用方落库；模型上下文只取它之前的路径，避免 question/images 重复追加。
+        // 直接用本次解析出的列表，不回读全局缓存：缓存可能被别的会话的订阅覆写，会把上下文串到别的分支。
         val priorMessages = if (turnParentId != null) {
             val entities = homeChatDao.getMessagesOnce(convId)
             val path = resolvePath(entities, turnParentId)
-            val contextPath = if (path.lastOrNull()?.id == turnParentId) path.dropLast(1) else path
+            val contextPath = if (!keepTurnParentInContext && path.lastOrNull()?.id == turnParentId) {
+                path.dropLast(1)
+            } else path
             rebuildAgentContext(entities, contextPath)
-            homeAgentMessageCache["_current"] ?: emptyList()
         } else {
             homeAgentMessageCache["_current"] ?: emptyList()
         }
@@ -1961,6 +2102,10 @@ class SubjectViewModel @Inject constructor(
         // 本回合用户可见的中间过程（工具调用 + 中途发言），按发生顺序落库，
         // 避免「任务完成就只剩最后一句」。
         val visibleMessages = mutableListOf<HomeChatMessage>()
+        // 回复落库是 onComplete 里另起的协程；等它结束再返回，工作流回执汇报的排队
+        // 才能严格接在本轮回答之后，避免两者并发抢 active leaf。
+        val persistenceDone = CompletableDeferred<Unit>()
+        var persistenceStarted = false
         suspend fun restoreFailureLeaf() {
             val from = failureFallbackFromLeafId ?: return
             val fallback = failureFallbackLeafId
@@ -2039,16 +2184,21 @@ class SubjectViewModel @Inject constructor(
                         // 消息树：回合内行沿 parent 线性链（用户消息 → tool₁ → note₁ → … → assistant）
                         val assistantId = UUID.randomUUID().toString()
                         val assistantTimestamp = System.currentTimeMillis()
+                        persistenceStarted = true
                         viewModelScope.launch {
                             try {
-                                // 工作流回执可能在生成期间先落库并推进 leaf；若活动路径仍包含本回合父节点，
-                                // 就把回答接在回执之后，避免回执成为兄弟分支而从活动路径消失。
+                                // 后台消息（工作流回执、定时提醒等）可能在生成期间先落库并推进 leaf；
+                                // 只要它接在本回合父节点后面，就把回答接在其后，避免本回合落到兄弟分支。
                                 var chainParent = turnParentId
                                 val persistedLeaf = homeChatDao.getConversationById(convId)?.active_leaf_id
                                 if (persistedLeaf != null && persistedLeaf != turnParentId) {
                                     val entities = homeChatDao.getMessagesOnce(convId)
-                                    val chain = resolvePath(entities, persistedLeaf).map { it.id }
-                                    if (turnParentId != null && turnParentId in chain) chainParent = persistedLeaf
+                                    chainParent = ChatContextPolicy.replyParent(
+                                        currentLeaf = turnParentId,
+                                        persistedLeaf = persistedLeaf,
+                                        pathFromPersistedLeaf = resolvePath(entities, persistedLeaf).map { it.id },
+                                        visibleTailId = turnParentId
+                                    )
                                 }
                                 val visibleEntities = visibleMessages.map { msg ->
                                     val eid = UUID.randomUUID().toString()
@@ -2083,6 +2233,8 @@ class SubjectViewModel @Inject constructor(
                                 if (isActiveConversation(convId)) {
                                     _uiState.update { it.copy(aiErrorMessage = "回复保存失败，请重试") }
                                 }
+                            } finally {
+                                persistenceDone.complete(Unit)
                             }
                         }
                     },
@@ -2104,6 +2256,10 @@ class SubjectViewModel @Inject constructor(
                         _uiState.update { it.copy(homeMessages = it.homeMessages + assessMsg) }
                     }
                 )
+            }
+            if (persistenceStarted) {
+                // 落库失败/超时也不能把整轮运行卡死；汇报队列会在超时后继续。
+                withTimeoutOrNull(15_000) { persistenceDone.await() }
             }
         } catch (e: CancellationException) {
             restoreFailureLeaf()

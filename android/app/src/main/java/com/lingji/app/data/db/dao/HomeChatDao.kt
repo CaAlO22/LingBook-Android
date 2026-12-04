@@ -57,6 +57,20 @@ interface HomeChatDao {
     @Query("UPDATE home_messages SET read_at = :now WHERE conversation_id != 'agent-notice-inbox' AND proactive_type != '' AND read_at = 0")
     suspend fun markProactiveRead(now: Long): Int
 
+    /**
+     * 历史数据收口：dream 的待确认问句早期与真·定时提醒共用 `NOTICE`，界面把它标成「灵记 · 定时提醒」，
+     * 用户误以为自己设过提醒。这里按各自写入时唯一使用的 `event_key` 前缀精确改判为 `CONFIRM`：
+     * 待确认问句是 `confirm:日期:哈希`，定时提醒是 `notice:通知id:due|answer|failed`，互不重叠。
+     *
+     * 只按来源键改，绝不按内容批量刷 `NOTICE`——`NOTICE` 行里既有真提醒也有其汇报/失败行，
+     * 误伤代价远大于收益。`event_key` 为空的更早期行无法区分，保留 `NOTICE` 不动。
+     * 条件收敛后本句幂等（改完的行不再满足 `proactive_type = 'NOTICE'`），可每次启动执行。
+     * 一并抬高 `updatedAt`，让改好的标签经云同步覆盖其它设备上的旧副本。返回受影响行数。
+     */
+    @Query("UPDATE home_messages SET proactive_type = 'CONFIRM', updatedAt = :now " +
+        "WHERE proactive_type = 'NOTICE' AND event_key LIKE 'confirm:%'")
+    suspend fun retagLegacyConfirmations(now: Long): Int
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertMessage(message: HomeMessageEntity)
 

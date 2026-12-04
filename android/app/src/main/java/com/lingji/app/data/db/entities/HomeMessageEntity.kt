@@ -26,7 +26,7 @@ data class HomeMessageEntity(
     @ColumnInfo(defaultValue = "0") val updatedAt: Long = System.currentTimeMillis(),
     /** 消息树：父消息 id。用户消息指向上一回合末条 assistant；回合内行线性链；首条为 null。 */
     val parent_id: String? = null,
-    /** 主动来源：PASSIVE / CHAT / URGENT / NOTICE；普通消息为空。 */
+    /** 主动来源：PASSIVE / CHAT / URGENT / NOTICE（真·定时提醒） / CONFIRM（dream 待确认问句）；普通消息为空。 */
     @ColumnInfo(defaultValue = "''") val proactive_type: String = "",
     /** 主动级别：CHAT / URGENT / SYSTEM。 */
     @ColumnInfo(defaultValue = "''") val proactive_level: String = "",
