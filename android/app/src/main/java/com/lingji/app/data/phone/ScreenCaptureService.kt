@@ -187,6 +187,19 @@ class ScreenCaptureService : Service() {
             )
         }
 
+        /**
+         * 录制用只读入口：把当前会话的投影与输入空间交给 [ScreenRecorder]。
+         *
+         * 这里**刻意不加 captureLock**：取到的引用可能下一瞬就被释放，录制侧必须自己兜住异常
+         * （它本来就全靠 runCatching）。加锁反而会让设置页拨开关这条用户路径去抢截图的锁。
+         */
+        internal fun recordingSource(): Pair<MediaProjection, InputDisplaySpace>? {
+            val proj = projection ?: return null
+            if (projectionStopped) return null
+            val space = activeSpace ?: return null
+            return proj to space
+        }
+
         fun start(context: Context, resultCode: Int, data: Intent) {
             val intent = Intent(context, ScreenCaptureService::class.java)
                 .putExtra(EXTRA_RESULT_CODE, resultCode)
@@ -478,6 +491,9 @@ class ScreenCaptureService : Service() {
             registerDisplayListener()
             // 采集启动与监听注册之间可能刚好发生旋转，补一次校验。
             rebuildForDisplayChange("start-verify")
+            // 「设备操作录制」总开关开着才起录：录制生命周期 = 采集会话生命周期，
+            // 工作流不参与启停。开关关着时这里直接返回，一条虚拟屏都不建、不占编码器。
+            activeSpace?.let { ScreenRecorder.startForSession(this, proj, it) }
             START_NOT_STICKY
         } catch (t: Throwable) {
             Log.w(TAG, "start capture failed", t)
@@ -505,6 +521,11 @@ class ScreenCaptureService : Service() {
      */
     private fun releaseSessionLocked(reason: String) {
         val hadResources = reader != null || virtualDisplay != null || activeSpace != null || projection != null
+        // 录制必须赶在 projection.stop() 之前收到停止指令：投影一停，录制那条虚拟屏立刻断流，
+        // 编码器再也吐不出 EOS 之前的帧。stopForSession 只置标志位、不等收尾，
+        // 文件由 ScreenRecorder 的工作线程异步 finalize——在这里等会把 captureLock 占住几秒，
+        // 连带把正在进行的截图一起堵死。
+        ScreenRecorder.stopForSession(reason)
         reader?.close()
         reader = null
         virtualDisplay?.release()
@@ -550,6 +571,10 @@ class ScreenCaptureService : Service() {
                 // Android 14+ 对 MediaProjection 的 VirtualDisplay 生命周期更严格，
                 // 避免反复 release/create 触发限制。
                 installVirtualDisplayLocked(proj, latest, reason)
+                // 录制那条虚拟屏**不跟随**上面的换绑（换 surface 等于切段，规格禁止），
+                // 但真实尺寸/旋转已经变了，只给它 resize 一次：Surface 与编码器配置都不动，
+                // 文件继续连着写。见 ScreenRecordingPolicy.shouldFollowCaptureRebuild。
+                ScreenRecorder.onDisplaySpaceChanged(latest)
             } catch (t: Throwable) {
                 Log.w(TAG, "rebuild capture failed", t)
                 // 重建失败后旧 ImageReader 仍指向 setSurface 已失败的 VirtualDisplay，

@@ -73,6 +73,8 @@ import com.lingji.app.R
 import com.lingji.app.data.file.SubjectImportResult
 import com.lingji.app.data.permissions.StartupPermissionGuide
 import com.lingji.app.data.phone.AccessibilitySelfHealer
+import com.lingji.app.data.phone.ScreenRecordSettings
+import com.lingji.app.data.phone.ScreenRecorder
 import com.lingji.app.data.remote.UpdateSource
 import com.lingji.app.data.repository.ChangelogRepository
 import com.lingji.app.domain.model.AISettings
@@ -644,6 +646,30 @@ fun SettingsScreen(
                             }
                             Text(
                                 text = stringResource(R.string.settings_accessibility_hint),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                                modifier = Modifier.padding(top = 8.dp)
+                            )
+                        }
+
+                        // 设备操作录制：设备级总开关，默认关；起停只跟采集会话，不与工作流绑定
+                        SettingsCard(title = stringResource(R.string.screen_record_settings_title)) {
+                            var recordEnabled by remember {
+                                mutableStateOf(ScreenRecordSettings.isEnabled(context))
+                            }
+                            DreamSwitchRow(
+                                title = stringResource(R.string.screen_record_switch_title),
+                                subtitle = stringResource(R.string.screen_record_switch_desc),
+                                checked = recordEnabled,
+                                onCheckedChange = {
+                                    recordEnabled = it
+                                    // 关掉要立刻收尾当前这一段，开着且已有可用采集会话要马上起录，
+                                    // 否则会出现「拨了开关却整场没录/没停」。
+                                    ScreenRecorder.applyMasterSwitch(context, it)
+                                }
+                            )
+                            Text(
+                                text = stringResource(R.string.screen_record_settings_hint),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
                                 modifier = Modifier.padding(top = 8.dp)
