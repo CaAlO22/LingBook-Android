@@ -61,6 +61,20 @@ class AgentRunStatusStore @Inject constructor() {
     private val _stopRequests = Channel<Unit>(Channel.CONFLATED)
     val stopRequests: Flow<Unit> = _stopRequests.receiveAsFlow()
 
+    /**
+     * 工作流取消回调，由 [com.lingji.app.domain.workflow.WorkflowRunner] 注册。
+     *
+     * 悬浮岛的「停止」不能只依赖 ViewModel：应用切到后台后 Activity 可能被销毁，
+     * ViewModel 一起没了，而工作流跑在 runner 自己的作用域里仍在继续。
+     * 这里直接留一条取消通道，保证后台点岛也能停得下来。
+     */
+    @Volatile
+    private var workflowCanceller: (() -> Unit)? = null
+
+    fun setWorkflowCanceller(canceller: (() -> Unit)?) {
+        workflowCanceller = canceller
+    }
+
     /** 按 runId 维护活动工作流，避免一个运行结束就清空其它运行的状态。 */
     private data class ActiveWorkflow(
         val taskName: String,
@@ -201,7 +215,15 @@ class AgentRunStatusStore @Inject constructor() {
         )
     }
 
+    /**
+     * 用户点了「停止」（通知栏或悬浮岛）：
+     * 1. 通知 ViewModel 取消 home agent 的运行；
+     * 2. 同时直接取消工作流运行，ViewModel 已销毁也不会停不下来。
+     * 两条路可能都执行到 [com.lingji.agent.workflow.WorkflowRunner.cancelAll]，
+     * 共享层按 runId 原子摘除活动协程，重复取消是幂等的。
+     */
     fun requestStop() {
         _stopRequests.trySend(Unit)
+        workflowCanceller?.invoke()
     }
 }

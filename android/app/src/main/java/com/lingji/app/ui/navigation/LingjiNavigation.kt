@@ -617,7 +617,8 @@ fun LingjiNavigation(
                 }
             },
             onStop = { viewModel.stopAiProcessing() },
-            showStop = uiState.isProcessing,
+            // 停止入口统一在 AI 岛上：工作流单独跑（没有 home agent 生成）时也要能停
+            showStop = uiState.isProcessing || showWorkflow,
             modifier = Modifier.align(Alignment.TopCenter)
         )
     }

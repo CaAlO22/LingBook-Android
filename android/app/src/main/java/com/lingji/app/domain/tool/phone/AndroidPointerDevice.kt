@@ -161,8 +161,9 @@ internal class AndroidPointerDevice(
         }
         return ScreenTools.performGesture(
             service,
+            overlayController,
             ScreenTools.tapPath(screenX.toFloat(), screenY.toFloat()),
-            50
+            TAP_GESTURE_MS
         )
     }
 
@@ -204,6 +205,9 @@ internal class AndroidPointerDevice(
     private companion object {
         const val PAGE_TEXT_LIMIT = 6
         const val PAGE_TEXT_CHARS = 40
+
+        /** 手势兜底的点按时长：足够被识别为 tap，又不至于拖慢一轮操作。 */
+        const val TAP_GESTURE_MS = 50L
     }
 }
 

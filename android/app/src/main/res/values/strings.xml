@@ -662,9 +662,10 @@
     <string name="agent_overlay_channel_desc">助理在后台运行或操作手机时的状态与停止入口</string>
     <string name="agent_overlay_notification_title">灵记正在操作手机</string>
     <string name="agent_overlay_stop">停止</string>
+    <string name="agent_overlay_stopping">正在停止…</string>
     <string name="agent_overlay_running">AI 运行中…</string>
     <string name="agent_overlay_waiting">等待模型响应…</string>
-    <string name="agent_overlay_stuck">可能卡住 · 可在通知栏停止</string>
+    <string name="agent_overlay_stuck">可能卡住 · 点右侧「停止」</string>
 
     <!-- 3.0 助理：工作流 -->
     <string name="workflow_title">工作流</string>

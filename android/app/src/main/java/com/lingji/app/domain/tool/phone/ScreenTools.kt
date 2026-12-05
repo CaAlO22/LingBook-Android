@@ -9,6 +9,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import com.google.gson.JsonObject
 import com.lingji.app.data.phone.AccessibilityBridge
 import com.lingji.app.data.phone.AgentOverlayController
+import com.lingji.app.data.phone.GestureStroke
 import com.lingji.app.data.phone.InputDisplaySpaceReader
 import com.lingji.app.data.phone.LingjiAccessibilityService
 import com.lingji.app.data.phone.ScreenCaptureManager
@@ -102,26 +103,58 @@ object ScreenTools {
     internal fun isEditable(node: AccessibilityNodeInfo): Boolean =
         node.isEditable || node.className?.toString()?.contains("EditText") == true
 
-    internal suspend fun performGesture(service: LingjiAccessibilityService, path: Path, durationMs: Long): Boolean =
-        suspendCancellableCoroutine { cont ->
-            val gesture = GestureDescription.Builder()
-                .addStroke(GestureDescription.StrokeDescription(path, 0, durationMs))
-                .build()
-            val dispatched = service.dispatchGesture(
-                gesture,
-                object : AccessibilityService.GestureResultCallback() {
-                    override fun onCompleted(gestureDescription: GestureDescription?) {
-                        if (cont.isActive) cont.resume(true)
-                    }
+    /**
+     * 注入一段无障碍手势，并在**整段手势期间**收起悬浮岛。
+     *
+     * 悬浮岛自己接收点击，若不收起：落在岛内的坐标会被岛挡住，滑动路径经过岛时也会被抢走事件。
+     * 恢复时机是 dispatchGesture 的 onCompleted/onCancelled（block 返回），不是固定短延时；
+     * [strokes] 只用于计算兜底看门狗预算，多段笔画按最晚抬起的那一段计时。
+     */
+    internal suspend fun performGestures(
+        service: LingjiAccessibilityService,
+        overlayController: AgentOverlayController,
+        strokes: List<PathStroke>
+    ): Boolean {
+        val spans = strokes.map { GestureStroke(it.startDelayMs, it.durationMs) }
+        return overlayController.withGestureHidden(spans) {
+            suspendCancellableCoroutine { cont ->
+                val builder = GestureDescription.Builder()
+                strokes.forEach {
+                    builder.addStroke(
+                        GestureDescription.StrokeDescription(it.path, it.startDelayMs, it.durationMs)
+                    )
+                }
+                val dispatched = service.dispatchGesture(
+                    builder.build(),
+                    object : AccessibilityService.GestureResultCallback() {
+                        override fun onCompleted(gestureDescription: GestureDescription?) {
+                            if (cont.isActive) cont.resume(true)
+                        }
 
-                    override fun onCancelled(gestureDescription: GestureDescription?) {
-                        if (cont.isActive) cont.resume(false)
-                    }
-                },
-                null
-            )
-            if (!dispatched && cont.isActive) cont.resume(false)
+                        override fun onCancelled(gestureDescription: GestureDescription?) {
+                            if (cont.isActive) cont.resume(false)
+                        }
+                    },
+                    null
+                )
+                if (!dispatched && cont.isActive) cont.resume(false)
+            }
         }
+    }
+
+    internal suspend fun performGesture(
+        service: LingjiAccessibilityService,
+        overlayController: AgentOverlayController,
+        path: Path,
+        durationMs: Long
+    ): Boolean = performGestures(service, overlayController, listOf(PathStroke(path, 0L, durationMs)))
+
+    /** 一次 dispatchGesture 里的一段笔画。 */
+    internal class PathStroke(
+        val path: Path,
+        val startDelayMs: Long,
+        val durationMs: Long
+    )
 
     internal fun tapPath(x: Float, y: Float): Path = Path().apply { moveTo(x, y) }
 
@@ -296,7 +329,8 @@ object ScreenTools {
             path.lineTo(endX, endY)
             // 信息岛：悬浮窗按手势时长同步画出滑动路径，用户能看到滑向哪里
             overlayController.markSwipe(startX, startY, endX, endY, durationMs)
-            return if (performGesture(service, path, durationMs)) {
+            // 岛收起到滑动真正抬起为止，避免路径穿过岛时事件被抢
+            return if (performGesture(service, overlayController, path, durationMs)) {
                 buildJsonObject { "success" to true }.toString()
             } else {
                 toolError(ToolErrorCode.EXECUTION_FAILED, "滑动失败", "suggestion" to "稍后重试")
