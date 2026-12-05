@@ -6,6 +6,7 @@ import com.lingji.app.domain.model.Folder
 import com.lingji.app.domain.model.HomeItem
 import com.lingji.app.domain.model.ModelConfig
 import com.lingji.app.domain.model.Subject
+import com.lingji.app.domain.model.isTempTodoSubject
 import com.lingji.app.domain.model.orderIndex
 import com.lingji.app.ui.components.ChatMode
 
@@ -76,6 +77,15 @@ data class SubjectUiState(
     val homeChatMode: ChatMode = ChatMode.FRAGMENT,
     /** 请求跳转到 Lingent 页的递增计数器（通知直达、系统分享、碎片整理等场景）。 */
     val lingentNavRequest: Int = 0,
+    /**
+     * 信息岛：点待办提醒通知进聚合页后定位分区的递增计数器（0 表示没有请求）。
+     * 只增不复位——聚合页可能还没进入组合（首次冷启动、刚从别的页返回），复位会把定位吞掉。
+     */
+    val aggregationFocusRequest: Int = 0,
+    /** 定位分区：临时代办 / 未完成待办，与提醒通知携带的值一致。 */
+    val aggregationFocusSection: String = "temp",
+    /** 定位条目：单条待办提醒的条目 id，整表提醒为 null。 */
+    val aggregationFocusItemId: String? = null,
     val homeCurrentConversationId: String? = null,
     val homeConversations: List<HomeConversationEntity> = emptyList(),
     val homeMessages: List<HomeChatMessage> = emptyList(),
@@ -89,6 +99,14 @@ data class SubjectUiState(
     val currentFolderId: String? = null,
 ) {
     val currentSubject: Subject? get() = subjects.find { it.id == currentSubjectId }
+
+    /**
+     * 笔记列表应展示的笔记：排除聚合页临时代办的载体笔记。
+     *
+     * 临时代办在数据上仍是普通待办笔记（[subjects] 保留它，Agent 工具与提醒调度都照常工作），
+     * 只在展示层过滤，避免这篇"用户没建过"的笔记挤进笔记网格。
+     */
+    val visibleSubjects: List<Subject> get() = subjects.filterNot { it.isTempTodoSubject() }
 
     /**
      * 首页展示项：合并顶层文件夹与无文件夹归属的碎片笔记，按 orderIndex 降序排列。
@@ -108,7 +126,7 @@ data class SubjectUiState(
                         subfolderCount = folders.count { it.parentId == folder.id }
                     )
                 }
-            val noteItems = subjects
+            val noteItems = visibleSubjects
                 .filter { it.folderId == null || it.folderId !in folderIds }
                 .map { HomeItem.NoteItem(it) }
             return (folderItems + noteItems).sortedByDescending { it.orderIndex }
@@ -124,7 +142,8 @@ data class SubjectUiState(
                 subfolderCount = folders.count { it.parentId == folder.id }
             )
         }
-        val noteItems = subjects.filter { it.folderId == folderId }.map { HomeItem.NoteItem(it) }
+        // 临时代办笔记正常不会进文件夹（不在笔记列表里，也就无从拖动），这里同样过滤兜底。
+        val noteItems = visibleSubjects.filter { it.folderId == folderId }.map { HomeItem.NoteItem(it) }
         return (folderItems + noteItems).sortedByDescending { it.orderIndex }
     }
 

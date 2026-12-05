@@ -7,8 +7,33 @@ enum class APIProvider { OPENAI, DOUBAO, XIAOMI, BAILIAN, ZHIPU, DEEPSEEK, KIMI,
 enum class SubjectType { FRAGMENT, NOTEBOOK, TODO }
 enum class HorizontalSwipeAction { NONE, TOGGLE_PREVIEW, CHANGE_PAGE }
 
-/** 首页默认落地页：Lingent 助理页 / 卡片列表 / 聚合页（未完成待办 + 未收录碎片）。 */
+/** 首页默认落地页：Lingent 助理页 / 卡片列表 / 聚合页（临时代办 + 未完成待办 + 未收录碎片）。 */
 enum class HomePageMode { LINGENT, CARD_LIST, AGGREGATION }
+
+/**
+ * 聚合页「临时代办」的载体笔记。
+ *
+ * 它**就是一篇普通待办笔记**：同 `subjects` / `todo_items` 表、同 `SubjectType.TODO`、
+ * 同一次性重复规则，因此 Agent 的 `list_todos` / `add_todo` / `update_todo` / `delete_todo`
+ * 与提醒调度、云同步、导出都不需要任何特例。区别只有两点：
+ * 1. 用固定 id（而非 UUID）标识，好让各设备/各端认出同一篇笔记；
+ * 2. 首页笔记列表把它过滤掉，条目只在聚合页内增删改与设提醒。
+ *
+ * 笔记采用惰性创建：用户在聚合页添加第一条临时代办时才写入，老库无需数据库迁移。
+ */
+object TempTodo {
+    /** 临时代办笔记的固定 id；用户笔记一律是 UUID，不会与之冲突。 */
+    const val SUBJECT_ID = "temp-todos"
+
+    /** 笔记标题，会出现在 Agent 的笔记列表与提醒通知里，因此与界面文案保持一致。 */
+    const val TITLE = "临时代办"
+}
+
+/** 是否为聚合页临时代办的载体笔记（笔记列表不展示，聚合页单独成区）。 */
+fun Subject.isTempTodoSubject(): Boolean = id == TempTodo.SUBJECT_ID
+
+/** 是否为临时代办笔记 id（只有 id 可用时的判定，例如列表过滤与导航）。 */
+fun isTempTodoSubjectId(id: String?): Boolean = id == TempTodo.SUBJECT_ID
 
 /**
  * 应用内免打扰的生效方式。

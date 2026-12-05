@@ -1,7 +1,12 @@
 package com.lingji.app.ui.components
 
+import android.Manifest
 import android.app.DatePickerDialog
 import android.app.TimePickerDialog
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -25,6 +30,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import com.lingji.app.R
 import com.lingji.app.domain.model.TodoRepeat
 import com.lingji.app.domain.model.TodoRepeatType
@@ -52,6 +58,26 @@ fun reminderShortText(repeat: TodoRepeat, minutes: Int, at: Long): String =
     } else {
         reminderTimeText(minutes)
     }
+
+/**
+ * 信息岛：设置提醒时的通知权限申请入口（Android 13+ 首次设提醒时申请一次）。
+ *
+ * 待办列表页与聚合页临时代办共用，避免各写一份权限判断。
+ * 用户拒绝不阻断保存——闹钟照样排定，只是通知可能弹不出来。
+ */
+@Composable
+fun rememberEnsureNotificationPermission(): () -> Unit {
+    val context = LocalContext.current
+    val launcher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) {}
+    return {
+        // 与提醒权限提示条共用同一判断：Android 13 以下无需申请，已授权也不再打扰。
+        if (!isNotificationPermissionGranted(context)) {
+            launcher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+}
 
 /**
  * 信息岛：待办提醒设置弹窗（单条待办与整个列表共用）。

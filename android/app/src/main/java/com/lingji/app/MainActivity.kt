@@ -24,6 +24,8 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.lifecycleScope
 import com.lingji.app.data.file.FileManager
 import com.lingji.app.data.file.PdfImportResult
+import com.lingji.app.data.reminder.TodoReminderLanding
+import com.lingji.app.data.reminder.TodoReminderScheduler
 import com.lingji.app.data.share.SharedContentReader
 import com.lingji.app.data.share.SharedPayload
 import com.lingji.app.ui.components.UpdateDialog
@@ -54,6 +56,9 @@ class MainActivity : ComponentActivity() {
 
     // 信息岛：点助理通知直达对应的主动会话
     private val openNoticeConversation = MutableStateFlow<String?>(null)
+
+    // 信息岛：点待办提醒通知直达聚合页分区
+    private val openTodoReminder = MutableStateFlow<TodoReminderLanding?>(null)
 
     // 信息岛：系统分享——暂存待处理的分享内容，交给 Compose 层消费后清空
     private val sharedPayload = MutableStateFlow<SharedPayload?>(null)
@@ -197,7 +202,9 @@ class MainActivity : ComponentActivity() {
                         openNoticeConversation = openNoticeConversation.collectAsState().value,
                         onNoticeConversationConsumed = { openNoticeConversation.value = null },
                         sharedPayload = pendingShare,
-                        onSharedPayloadConsumed = { sharedPayload.value = null }
+                        onSharedPayloadConsumed = { sharedPayload.value = null },
+                        openTodoReminder = openTodoReminder.collectAsState().value,
+                        onTodoReminderConsumed = { openTodoReminder.value = null }
                     )
 
                     // Show update dialog if update available
@@ -232,6 +239,16 @@ class MainActivity : ComponentActivity() {
                 target.getIntExtra(dismissKey, 0)
             )
             target.removeExtra(dismissKey)
+        }
+        // 信息岛：点待办提醒通知落到聚合页分区；旧通知不带这个 extra，落点保持原样。
+        val reminderSection = target.getStringExtra(TodoReminderScheduler.EXTRA_TARGET_SECTION)
+        if (!reminderSection.isNullOrBlank()) {
+            openTodoReminder.value = TodoReminderLanding(
+                section = reminderSection,
+                itemId = target.getStringExtra(TodoReminderScheduler.EXTRA_TARGET_ITEM_ID)
+            )
+            target.removeExtra(TodoReminderScheduler.EXTRA_TARGET_SECTION)
+            target.removeExtra(TodoReminderScheduler.EXTRA_TARGET_ITEM_ID)
         }
         val conversationId = target.getStringExtra(
             com.lingji.app.data.reminder.NoticeScheduler.EXTRA_OPEN_CONVERSATION

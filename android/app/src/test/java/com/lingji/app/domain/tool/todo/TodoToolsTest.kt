@@ -5,6 +5,7 @@ import com.google.gson.JsonObject
 import com.lingji.app.data.repository.SubjectRepository
 import com.lingji.app.domain.model.Subject
 import com.lingji.app.domain.model.SubjectType
+import com.lingji.app.domain.model.TempTodo
 import com.lingji.app.domain.model.TodoItem
 import com.lingji.app.domain.model.TodoRepeat
 import com.lingji.app.domain.model.TodoRepeatType
@@ -15,6 +16,8 @@ import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
 
 class TodoToolsTest {
 
@@ -298,5 +301,62 @@ class TodoToolsTest {
         )
         assertTrue(result.contains("\"reminder\":\"21:00\""))
         coVerify(exactly = 1) { repo.updateTodoReminder("s1", true, 1260, 0) }
+    }
+
+    // ─────────────── 聚合页临时代办：Agent 侧的读写 ───────────────
+
+    /**
+     * 临时代办的载体笔记在数据层就是一篇普通待办笔记（只是 id 固定、笔记列表里不展示），
+     * 所以 agent 用同一套待办工具必须能正常读、写、删。隐藏只发生在展示层。
+     */
+    private val tempTodoCarrier = Subject(
+        id = TempTodo.SUBJECT_ID, title = TempTodo.TITLE, type = SubjectType.TODO,
+        todoItems = listOf(TodoItem(id = "x1", content = "拿快递", sortOrder = 0)),
+        todoRepeat = TodoRepeat(type = TodoRepeatType.ONCE)
+    )
+
+    @Test
+    fun temp_todo_carrier_readsLikeNormalTodoList() = runTest {
+        coEvery { repo.getSubjectByIdOnce(TempTodo.SUBJECT_ID) } returns tempTodoCarrier
+        val result = toolMap["list_todos"]!!.execute(params("subject_id" to TempTodo.SUBJECT_ID))
+        assertTrue(result, result.contains("\"id\":\"x1\""))
+        assertTrue(result, result.contains("\"content\":\"拿快递\""))
+        assertTrue(result, result.contains("\"count\":1"))
+    }
+
+    @Test
+    fun temp_todo_carrier_acceptsAddUpdateDelete() = runTest {
+        coEvery { repo.getSubjectByIdOnce(TempTodo.SUBJECT_ID) } returns tempTodoCarrier
+        coEvery {
+            repo.addTodoItem(TempTodo.SUBJECT_ID, "交水电费", true, -1, any())
+        } returns TodoItem(id = "x2", content = "交水电费", reminderEnabled = true)
+        coEvery { repo.updateTodoItem("x1", "拿快递（下午）", false, -1, 0) } returns Unit
+        coEvery { repo.deleteTodoItem("x1") } returns Unit
+
+        // 载体笔记默认是一次性清单，所以提醒沿用「日期 + 时刻」的既有口径，不新增参数
+        val tomorrow = LocalDate.now().plusDays(1).format(DateTimeFormatter.ofPattern("yyyy-MM-dd"))
+        val added = toolMap["add_todo"]!!.execute(
+            params(
+                "subject_id" to TempTodo.SUBJECT_ID,
+                "content" to "交水电费",
+                "reminder_date" to tomorrow,
+                "reminder_time" to "17:00"
+            )
+        )
+        assertTrue(added, added.contains("\"id\":\"x2\""))
+        assertTrue(added, added.contains("\"reminder\":\"$tomorrow 17:00\""))
+        coVerify(exactly = 1) { repo.addTodoItem(TempTodo.SUBJECT_ID, "交水电费", true, -1, withArg { assertTrue(it > System.currentTimeMillis()) }) }
+
+        val updated = toolMap["update_todo"]!!.execute(
+            params("subject_id" to TempTodo.SUBJECT_ID, "todo_index" to 0, "content" to "拿快递（下午）")
+        )
+        assertTrue(updated, updated.contains("\"success\":true"))
+        coVerify(exactly = 1) { repo.updateTodoItem("x1", "拿快递（下午）", false, -1, 0) }
+
+        val deleted = toolMap["delete_todo"]!!.execute(
+            params("subject_id" to TempTodo.SUBJECT_ID, "todo_id" to "x1")
+        )
+        assertTrue(deleted, deleted.contains("\"success\":true"))
+        coVerify(exactly = 1) { repo.deleteTodoItem("x1") }
     }
 }
