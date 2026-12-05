@@ -659,6 +659,8 @@
     <string name="agent_overlay_channel_name">助理运行状态</string>
     <string name="agent_overlay_channel_desc">助理在后台运行或操作手机时的状态与停止入口</string>
     <string name="agent_overlay_notification_title">灵记正在操作手机</string>
+    <!-- 普通问答/整理生成时用中性文案，只有真正读写屏幕才切到上面那条 -->
+    <string name="agent_running_notification_title">灵记正在运行</string>
     <string name="agent_overlay_stop">停止</string>
     <string name="agent_overlay_running">AI 运行中…</string>
     <string name="agent_overlay_waiting">等待模型响应…</string>
