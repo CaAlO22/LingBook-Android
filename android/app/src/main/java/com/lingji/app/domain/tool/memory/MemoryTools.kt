@@ -56,13 +56,14 @@ object MemoryTools {
                 "preference 只记稳定的个人倾向（口味、作息、沟通风格、审美），不要写入某个具体任务的步骤、入口路径、点击顺序或开关设置——这类内容属于工作流，不要记成偏好。" +
                 "只记稳定信息，不记一次性闲聊内容；健康、财务、他人隐私等敏感信息须先征得用户同意再记录。" +
                 "非同档案类别有容量上限，超出时最旧条目会被自动淘汰；同类内容尽量合并成一条再记。" +
-                "用户说「记住……」或出现明显稳定的信息时主动调用。"
+                "用户说「记住……」或出现明显稳定的信息时主动调用。" +
+                "涉及时间时写成明确日期（如「用户 2026-12-08 出差」），不要写「明天」「3 天后」「下周」这类相对说法。"
         override val parameters: JsonObject = buildJsonObject {
             "type" to "object"
             "properties" to buildJsonObject {
                 "content" to buildJsonObject {
                     "type" to "string"
-                    "description" to "要记住的信息，第三人称短句，一次一条"
+                    "description" to "要记住的信息，第三人称短句，一次一条；时间写成明确日期（如 2026-12-08），不要写「明天 / 下周」"
                 }
                 "category" to buildJsonObject {
                     "type" to "string"

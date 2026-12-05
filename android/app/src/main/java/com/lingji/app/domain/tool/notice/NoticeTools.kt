@@ -61,6 +61,7 @@ object NoticeTools {
             "设定一条一次性定时通知。target=user：到点给用户发系统通知；" +
                 "target=self：到点唤醒你自己执行 content 里交代的事（会尽力按时执行，若系统限制后台运行，则在用户下次打开应用时补执行）。" +
                 "trigger_at 用 yyyy-MM-ddTHH:mm 格式（如 2026-11-23T08:00），必须是未来时间。不支持重复。" +
+                "用户说「明天 / 3 天后 / 下周」时，先按【环境】的当前时间换算成明确日期再传 trigger_at，content 里的时间也写明确日期（如「2026-12-08 08:00 取体检报告」）。" +
                 "用户说「提醒我……」用 user；用户说「到点你帮我……/你自己记得……」用 self。"
         override val parameters: JsonObject = buildJsonObject {
             "type" to "object"
@@ -72,11 +73,11 @@ object NoticeTools {
                 }
                 "content" to buildJsonObject {
                     "type" to "string"
-                    "description" to "通知内容；target=self 时写清到时候要做什么"
+                    "description" to "通知内容；target=self 时写清到时候要做什么；时间写明确日期（如 2026-12-08），不要写「明天 / 下周」"
                 }
                 "trigger_at" to buildJsonObject {
                     "type" to "string"
-                    "description" to "触发时间，yyyy-MM-ddTHH:mm，必须是未来时间"
+                    "description" to "触发时间，yyyy-MM-ddTHH:mm，必须是未来时间；相对时间先按当前时间换算成明确日期"
                 }
             }
             "required" to buildJsonArray { +"target"; +"content"; +"trigger_at" }

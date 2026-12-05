@@ -187,8 +187,9 @@ class DesktopAgentExtras(val repository: AgentExtrasRepository) : AutoCloseable 
     fun memoryTools(): List<Tool> = listOf(
         memoryTool("remember",
             "记录一条关于用户的长期信息，content 用第三人称短句。category 为 profile（称呼/生日等用户档案）、preference（稳定偏好）、event（重要事件）或 fact（其他事实，默认）。" +
-                "不要把任务步骤或开关设置记为偏好；不记一次性闲聊。健康、财务、他人隐私须先征得用户同意。档案最多 20 条，其他类别满时淘汰最旧项，同类信息尽量合并。",
-            """{"type":"object","properties":{"content":{"type":"string","description":"要记住的第三人称短句"},"category":{"type":"string","enum":["profile","preference","event","fact"]}},"required":["content"]}"""
+                "不要把任务步骤或开关设置记为偏好；不记一次性闲聊。健康、财务、他人隐私须先征得用户同意。档案最多 20 条，其他类别满时淘汰最旧项，同类信息尽量合并。" +
+                "涉及时间就写成明确日期（如「用户 2026-12-08 出差」），不要写「明天」「3 天后」「下周」这类相对说法。",
+            """{"type":"object","properties":{"content":{"type":"string","description":"要记住的第三人称短句；时间写成明确日期（如 2026-12-08）"},"category":{"type":"string","enum":["profile","preference","event","fact"]}},"required":["content"]}"""
         ) { params ->
             val content = params.paramString("content") ?: return@memoryTool missingParameter("content")
             val category = params.paramString("category") ?: "fact"
