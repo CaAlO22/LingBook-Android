@@ -9,7 +9,9 @@ import com.google.gson.JsonObject
 import com.lingji.app.data.db.ChatContentRepair
 import com.lingji.app.data.db.dao.HomeChatDao
 import com.lingji.app.data.db.dao.SyncTombstoneDao
+import com.lingji.agent.conversation.ChatAnswerVersions
 import com.lingji.agent.conversation.ChatContextPolicy
+import com.lingji.agent.conversation.ChatTurnRow
 import com.lingji.agent.workflow.WorkflowCompletionReport
 import com.lingji.app.data.agent.AgentConversation
 import com.lingji.app.data.agent.AgentRunStatusStore
@@ -117,6 +119,15 @@ class SubjectViewModel @Inject constructor(
     private var currentEntities: List<HomeMessageEntity> = emptyList()
     /** 消息树：当前会话活动路径末端；随 loadConversation / 发送 / 编辑 / 重试 / 切换版本更新。 */
     private var activeLeafId: String? = null
+    /**
+     * 消息树：「重新生成」进行中被收起的旧回合行 id 快照。
+     *
+     * 重试故意不把数据库 leaf 提前推到用户消息（进程中断时旧答案仍能回退），所以整段生成期间
+     * DB leaf 一直停在**即将被替换的旧答案**上。后台落库规则会把「DB leaf 在本分支后面」当成
+     * 需要跟随的新消息，于是把旧答案重新认成活动 leaf：界面上刚收起的旧回答又挤回来，
+     * 新答案也挂到旧答案之后而不是与它同层（版本切换失效）。把这些行显式告诉规则，别当后台消息跟。
+     */
+    private var retrySupersededLeafIds: Set<String> = emptySet()
     /**
      * 单笔记 Agent 的完整对话消息（含 assistant.tool_calls 与 tool 结果），按笔记 ID 缓存。
      * 只回传文本对会让模型在下一轮看不到工具调用痕迹，从而模仿"只说不做"。
@@ -1434,6 +1445,7 @@ class SubjectViewModel @Inject constructor(
             // 信息岛：旧版超大图片消息会让整行读取抛 CursorWindow 异常，先修复再订阅
             chatContentRepair.repairConversation(id)
             activeLeafId = homeChatDao.getConversationById(id)?.active_leaf_id
+            retrySupersededLeafIds = emptySet()
             // Room 只要 home_messages 表有任何写入就会重新发一次全量列表；内容没变也发。
             // 不去重会让 LingentPage 拿到新列表实例、可见气泡全部重组，进而重跑 setMarkdown
             // 造成高度抖动与滑动跳变。
@@ -1443,11 +1455,13 @@ class SubjectViewModel @Inject constructor(
                 // 只要新 leaf 接在本分支后面，本地 leaf 就必须跟随：否则它会变成兄弟分支，
                 // 既从界面上消失，也让下一句回复挂到它之前的节点上——模型就「接不上」了。
                 // 分支已被用户切到别处时保持不动，后台写入不抢 leaf。
+                // 重试期间 DB leaf 还是被替换的旧答案，不算后台消息，见 retrySupersededLeafIds。
                 val persistedLeaf = runCatching { homeChatDao.getConversationById(id)?.active_leaf_id }.getOrNull()
                 if (ChatContextPolicy.followsBackgroundLeaf(
                         currentLeaf = activeLeafId,
                         persistedLeaf = persistedLeaf,
-                        pathFromPersistedLeaf = resolvePath(entities, persistedLeaf).map { it.id }
+                        pathFromPersistedLeaf = resolvePath(entities, persistedLeaf).map { it.id },
+                        supersededLeafIds = retrySupersededLeafIds
                     )
                 ) {
                     activeLeafId = persistedLeaf
@@ -1494,9 +1508,32 @@ class SubjectViewModel @Inject constructor(
             currentLeaf = activeLeafId,
             persistedLeaf = persistedLeaf,
             pathFromPersistedLeaf = resolvePath(entities, persistedLeaf).map { it.id },
-            visibleTailId = resolvePath(entities, activeLeafId).lastOrNull()?.id
+            visibleTailId = resolvePath(entities, activeLeafId).lastOrNull()?.id,
+            supersededLeafIds = retrySupersededLeafIds
         )
     }
+
+    /** 消息树 → 版本归组输入：只取规则用到的字段，规则本体在共享层，两端一致且可纯 JVM 测。 */
+    private fun versionRows(entities: List<HomeMessageEntity>): List<ChatTurnRow> = entities.map {
+        ChatTurnRow(
+            id = it.id,
+            parentId = it.parent_id,
+            role = it.role,
+            timestamp = it.timestamp,
+            proactiveSource = it.proactive_type,
+            contextOnly = isContextOnly(it)
+        )
+    }
+
+    /**
+     * 活动路径上「已被同轮新版本取代」的旧回答及其独有中间行。
+     *
+     * 3.2.0 及以前的重新生成把新答案挂在旧答案下面，两条回答会同时平铺在路径上。
+     * 这里按「同一回合锚点下的回答序列」只保留最后一版，旧数据不写库也能收成单版本；
+     * 兄弟形态的新数据本来就只有一条在路径上，这里是空集。
+     */
+    private fun hiddenRowIds(entities: List<HomeMessageEntity>, path: List<HomeMessageEntity>): Set<String> =
+        ChatAnswerVersions.hiddenPathIds(versionRows(entities), path.map { it.id })
 
     /** 工作流回执等只进上下文的消息：不参与界面渲染与版本导航。 */
     private fun isContextOnly(e: HomeMessageEntity): Boolean =
@@ -1528,12 +1565,18 @@ class SubjectViewModel @Inject constructor(
         return start
     }
 
-    /** 活动路径 → UI 消息，附版本导航元数据（用户消息按兄弟用户消息计，agent 消息按整回合计）。 */
+    /** 活动路径 → UI 消息，附版本导航元数据（用户消息按兄弟用户消息计，agent 消息按同轮回答版本计）。 */
     private fun buildUiMessages(entities: List<HomeMessageEntity>): List<HomeChatMessage> {
         // 工作流回执只进上下文，不渲染；路径仍保留节点，版本/分支元数据需跳过它。
         val byId = entities.associateBy { it.id }
-        val path = resolvePath(entities, activeLeafId)
-            .filter { WorkflowCompletionReport.isVisibleMessage(it.role, it.content) }
+        val rows = versionRows(entities)
+        val resolved = resolvePath(entities, activeLeafId)
+        // 同轮已被新版本取代的旧回答不渲染：3.2 及以前的重新生成把新答案挂在旧答案下面，
+        // 不过滤就会两条回答平铺。旧数据因此在不改写数据库的前提下收成「单版本 + 可切换」。
+        val superseded = hiddenRowIds(entities, resolved)
+        val path = resolved.filter {
+            WorkflowCompletionReport.isVisibleMessage(it.role, it.content) && it.id !in superseded
+        }
         if (path.isEmpty()) return emptyList()
         val children = entities.groupBy { uiParentId(it, byId) }
 
@@ -1559,26 +1602,43 @@ class SubjectViewModel @Inject constructor(
             val idx: Int
             val count: Int
             val hasTools: Boolean
+            val anchor: String?
             if (e.role == "user") {
                 val sibs = (children[uiParentId(e, byId)] ?: emptyList())
                     .filter { it.role == "user" }.sortedBy { it.timestamp }
                 idx = sibs.indexOfFirst { it.id == e.id }.coerceAtLeast(0)
                 count = sibs.size.coerceAtLeast(1)
                 hasTools = false
+                anchor = uiParentId(e, byId)
             } else {
                 val ts = uiTurnStart(e, byId)
-                val sibs = (turnSiblings[uiParentId(ts, byId)] ?: emptyList()).sortedBy { it.timestamp }
                 // 整回合导航只挂在末条 assistant 气泡，避免同一版本在回合中间重复显示。
                 val isTurnEnd = e.role == "assistant" &&
                     (index == path.lastIndex || path.getOrNull(index + 1)?.role == "user")
-                idx = if (isTurnEnd) sibs.indexOfFirst { it.id == ts.id }.coerceAtLeast(0) else 0
-                count = if (isTurnEnd) sibs.size.coerceAtLeast(1) else 1
+                // 版本序列按「同一回合锚点下的回答行」数：兄弟形态（修复后）与链式形态（旧数据）都适用；
+                // 锚点判不出来时（早期无 parent_id 的历史行）退回原来的回合兄弟分支计数。
+                val turnAnchor = if (isTurnEnd) ChatAnswerVersions.turnAnchorId(rows, e.id) else null
+                val versions = turnAnchor?.let { ChatAnswerVersions.turnVersionIds(rows, it) }.orEmpty()
+                val sibs = (turnSiblings[uiParentId(ts, byId)] ?: emptyList()).sortedBy { it.timestamp }
+                val position = versions.indexOf(e.id)
+                idx = when {
+                    !isTurnEnd -> 0
+                    position >= 0 -> position
+                    else -> sibs.indexOfFirst { it.id == ts.id }.coerceAtLeast(0)
+                }
+                count = when {
+                    !isTurnEnd -> 1
+                    position >= 0 -> versions.size
+                    else -> sibs.size.coerceAtLeast(1)
+                }
                 hasTools = ts.id in turnToolFlags
+                anchor = turnAnchor ?: uiParentId(ts, byId)
             }
             HomeChatMessage(
                 id = e.id, role = e.role, content = e.content,
                 toolCallsJson = e.tool_calls_json, timestamp = e.timestamp,
                 versionIndex = idx, versionCount = count, turnHasTools = hasTools,
+                versionAnchorId = anchor,
                 isProactive = e.role != "user" && isProactiveMessage(e),
                 proactiveType = e.proactive_type,
                 proactiveLevel = e.proactive_level,
@@ -1590,7 +1650,10 @@ class SubjectViewModel @Inject constructor(
     /** 由活动路径重建回传模型的上下文：跳过 tool/note，工作流回执按用户输入注入。 */
     private fun rebuildAgentContext(entities: List<HomeMessageEntity>, path: List<HomeMessageEntity>): List<ChatMessage> {
         // 按活动路径顺序取行（不是表里的自然顺序）：同步/分支回插后行插入顺序与树顺序可能不一致。
-        val history = path.mapNotNull { e ->
+        // 被同轮新版本取代的旧答案也不进上下文：链式旧数据里旧答案是新答案的父行，
+        // 两句都喂给模型会让它以为自己对同一问题答了两遍。
+        val hidden = hiddenRowIds(entities, path)
+        val history = path.filter { it.id !in hidden }.mapNotNull { e ->
             ChatContextPolicy.modelRole(
                 e.role, e.proactive_type,
                 WorkflowCompletionReport.isContextMessage(e.role, e.content)
@@ -1607,17 +1670,32 @@ class SubjectViewModel @Inject constructor(
         return history
     }
 
-    /** 沿最新（timestamp 最大）子行下探到子树 leaf，用于版本切换与删除后的路径回退。 */
-    private fun deepestLatestLeaf(entities: List<HomeMessageEntity>, startId: String?): String? {
+    /**
+     * 沿最新（timestamp 最大）子行下探到子树 leaf，用于版本切换与删除后的路径回退。
+     *
+     * @param blockedIds 不参与下探的行（连同它们的整支子树）：切到旧版本时要挡住「通向新版本的那一支」，
+     *   否则链式旧数据又会立刻下探回最新版，表现为切不动。
+     */
+    private fun deepestLatestLeaf(
+        entities: List<HomeMessageEntity>,
+        startId: String?,
+        blockedIds: Set<String> = emptySet()
+    ): String? {
         if (startId == null) return entities.maxByOrNull { it.timestamp }?.id
         val children = entities.groupBy { it.parent_id }
         var cur: String = startId
         val seen = mutableSetOf<String>()
         while (seen.add(cur)) {
-            val next = children[cur]?.maxByOrNull { it.timestamp }?.id ?: break
+            val next = children[cur]?.filter { it.id !in blockedIds }?.maxByOrNull { it.timestamp }?.id ?: break
             cur = next
         }
         return cur
+    }
+
+    /** 某个版本分支的活动 leaf：同轮其它版本所在的子支整支挡掉，再在剩下的支里下探。 */
+    private fun versionLeaf(entities: List<HomeMessageEntity>, versionId: String, otherVersionIds: List<String>): String? {
+        val blocked = ChatAnswerVersions.blockedBranchIds(versionRows(entities), versionId, otherVersionIds)
+        return deepestLatestLeaf(entities, versionId, blocked)
     }
 
     /** 收集节点及其全部后代 id（删除子树用）。 */
@@ -1700,6 +1778,11 @@ class SubjectViewModel @Inject constructor(
             activeLeafId = user.id
             val entities = homeChatDao.getMessagesOnce(convId)
             currentEntities = entities
+            // 告诉 leaf 规则：数据库 leaf 停在被重试的那一版上是**故意**的（不提前写库，进程中断时旧答案
+            // 还能回退），不是「有后台消息接在当前对话后面」。不标记就会把 leaf 拽回旧答案（两条回答平铺），
+            // 并把新答案挂在旧答案之后而不是它的兄弟版本（版本计数永远是 1）。
+            val superseded = subtreeIds(entities, messageId).toSet()
+            retrySupersededLeafIds = superseded
             rebuildAgentContext(entities, resolvePath(entities, user.id))
             // 重试不产生新消息行，Flow 不会重发射：手动收起旧回合
             _uiState.update { it.copy(homeMessages = buildUiMessages(entities)) }
@@ -1712,7 +1795,8 @@ class SubjectViewModel @Inject constructor(
                 question, convId, images, title,
                 turnParentId = user.id,
                 failureFallbackLeafId = previousLeafId,
-                failureFallbackFromLeafId = user.id
+                failureFallbackFromLeafId = user.id,
+                supersededLeafIds = superseded
             )
         }
     }
@@ -1741,30 +1825,47 @@ class SubjectViewModel @Inject constructor(
         }
     }
 
-    /** 版本导航：在兄弟分支间切换（用户消息按兄弟用户消息，agent 消息按整回合）。 */
+    /** 版本导航：在兄弟分支间切换（用户消息按兄弟用户消息，agent 消息按同轮回答版本）。 */
     fun switchMessageVersion(messageId: String, delta: Int) {
         val convId = _uiState.value.homeCurrentConversationId ?: return
         val entities = currentEntities
         val byId = entities.associateBy { it.id }
         val entity = byId[messageId] ?: return
         val children = entities.groupBy { uiParentId(it, byId) }
+        val rows = versionRows(entities)
 
         val target: HomeMessageEntity
+        var groupVersions: List<String> = emptyList()
         if (entity.role == "user") {
             val sibs = (children[uiParentId(entity, byId)] ?: emptyList())
                 .filter { it.role == "user" }.sortedBy { it.timestamp }
             val idx = sibs.indexOfFirst { it.id == entity.id }
             target = sibs.getOrNull(idx + delta) ?: return
         } else {
-            val turnStarts = entities.filter { it.role != "user" && !isContextOnly(it) }
-                .map { uiTurnStart(it, byId) }.distinctBy { it.id }
-            val ts = uiTurnStart(entity, byId)
-            val sibs = (turnStarts.groupBy { uiParentId(it, byId) }[uiParentId(ts, byId)] ?: emptyList())
-                .sortedBy { it.timestamp }
-            val idx = sibs.indexOfFirst { it.id == ts.id }
-            target = sibs.getOrNull(idx + delta) ?: return
+            // 首选「同一回合锚点下的回答序列」：兄弟形态（修复后的重新生成）与链式形态（历史平铺数据）
+            // 都用同一套版本 id，切换只是把活动 leaf 挪到那一版所在分支，不产生任何新请求。
+            val turnAnchor = ChatAnswerVersions.turnAnchorId(rows, entity.id)
+            val versions = turnAnchor?.let { ChatAnswerVersions.turnVersionIds(rows, it) }.orEmpty()
+            if (versions.size > 1 && entity.id in versions) {
+                target = byId[versions.getOrNull(versions.indexOf(entity.id) + delta) ?: return] ?: return
+                groupVersions = versions
+            } else {
+                // 锚点判不出来（早期没有 parent_id 的历史行）：退回原来的整回合兄弟分支计数。
+                val turnStarts = entities.filter { it.role != "user" && !isContextOnly(it) }
+                    .map { uiTurnStart(it, byId) }.distinctBy { it.id }
+                val ts = uiTurnStart(entity, byId)
+                val sibs = (turnStarts.groupBy { uiParentId(it, byId) }[uiParentId(ts, byId)] ?: emptyList())
+                    .sortedBy { it.timestamp }
+                val idx = sibs.indexOfFirst { it.id == ts.id }
+                target = sibs.getOrNull(idx + delta) ?: return
+            }
         }
-        val leaf = deepestLatestLeaf(entities, target.id) ?: return
+        // 链式旧数据里新版是旧版的后代：不挡住通往另一版的那一支，下探会立刻回到原来那一版，表现为点了没反应。
+        val leaf = if (groupVersions.size > 1) {
+            versionLeaf(entities, target.id, groupVersions)
+        } else {
+            deepestLatestLeaf(entities, target.id)
+        } ?: return
         activeLeafId = leaf
         // 切换版本不产生消息行变更，Flow 不会重发射：手动重建 UI 路径
         _uiState.update { it.copy(homeMessages = buildUiMessages(entities)) }
@@ -2084,7 +2185,12 @@ class SubjectViewModel @Inject constructor(
         keepTurnParentInContext: Boolean = false,
         /** 重试失败/取消时恢复的旧活动 leaf；正常发送与编辑保留新用户分支。 */
         failureFallbackLeafId: String? = null,
-        failureFallbackFromLeafId: String? = null
+        failureFallbackFromLeafId: String? = null,
+        /**
+         * 重试开始时「即将被替换」的旧回合行 id 快照，见 [retrySupersededLeafIds]。
+         * 由调用方在重试开始时取好传进来：中途切会话会重置全局字段，落库时序不能依赖它。
+         */
+        supersededLeafIds: Set<String> = emptySet()
     ) {
         // 当前用户消息已由调用方落库；模型上下文只取它之前的路径，避免 question/images 重复追加。
         // 直接用本次解析出的列表，不回读全局缓存：缓存可能被别的会话的订阅覆写，会把上下文串到别的分支。
@@ -2112,6 +2218,8 @@ class SubjectViewModel @Inject constructor(
             withContext(NonCancellable) {
                 if (isActiveConversation(convId) && activeLeafId == from) {
                     activeLeafId = fallback
+                    // 重试已经作废，旧答案重新成为当前版本：不再挡着指向它的那条 leaf。
+                    retrySupersededLeafIds = emptySet()
                     val entities = homeChatDao.getMessagesOnce(convId)
                     currentEntities = entities
                     rebuildAgentContext(entities, resolvePath(entities, fallback))
@@ -2189,6 +2297,8 @@ class SubjectViewModel @Inject constructor(
                             try {
                                 // 后台消息（工作流回执、定时提醒等）可能在生成期间先落库并推进 leaf；
                                 // 只要它接在本回合父节点后面，就把回答接在其后，避免本回合落到兄弟分支。
+                                // 重试期间 DB leaf 停在被替换的旧答案上，那不是后台消息：靠 supersededLeafIds
+                                // 排除，新答案才会成为同一回合的兄弟版本（否则挂在旧答案下面，两条回答平铺）。
                                 var chainParent = turnParentId
                                 val persistedLeaf = homeChatDao.getConversationById(convId)?.active_leaf_id
                                 if (persistedLeaf != null && persistedLeaf != turnParentId) {
@@ -2197,7 +2307,8 @@ class SubjectViewModel @Inject constructor(
                                         currentLeaf = turnParentId,
                                         persistedLeaf = persistedLeaf,
                                         pathFromPersistedLeaf = resolvePath(entities, persistedLeaf).map { it.id },
-                                        visibleTailId = turnParentId
+                                        visibleTailId = turnParentId,
+                                        supersededLeafIds = supersededLeafIds
                                     )
                                 }
                                 val visibleEntities = visibleMessages.map { msg ->
@@ -2217,6 +2328,10 @@ class SubjectViewModel @Inject constructor(
                                     updatedAt = System.currentTimeMillis(),
                                     leafId = assistantId
                                 )
+                                // 新版本已经落库、DB leaf 已事务推进，恢复正常的后台消息跟随。
+                                // 比身份是因为落库协程不在 processingJob 下：期间用户可能又点了一次重试，
+                                // 那一轮的新快照不能被这里清掉。
+                                if (supersededLeafIds === retrySupersededLeafIds) retrySupersededLeafIds = emptySet()
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (e: Exception) {

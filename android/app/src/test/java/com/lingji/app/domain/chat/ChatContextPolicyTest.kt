@@ -168,4 +168,40 @@ class ChatContextPolicyTest {
         )
         assertEquals("回答接在回执之后，不形成兄弟分支", receipt, chainParent)
     }
+
+    // ───────────── 重新生成：旧答案 leaf 不是后台消息 ─────────────
+
+    @Test
+    fun regenerate_doesNotFollowTheSupersededLeafAndLandsAsSiblingVersion() {
+        val tree = Tree()
+        val user = tree.append("u1", "user")
+        val old = tree.append("a1", "assistant")
+        // 点「重新生成」：内存 leaf 退回用户消息，DB leaf 仍停在旧答案（重试故意不提前写库）
+        val superseded = setOf(old) + tree.path(old) - user
+
+        assertFalse("被替换的旧答案 leaf 不能跟随，否则旧答案重新挤回活动路径",
+            ChatContextPolicy.followsBackgroundLeaf(user, old, tree.path(old), superseded))
+        val chainParent = ChatContextPolicy.replyParent(
+            currentLeaf = user, persistedLeaf = old,
+            pathFromPersistedLeaf = tree.path(old), visibleTailId = user,
+            supersededLeafIds = superseded
+        )
+        assertEquals("新答案应与旧答案同父，成为同一回合的兄弟版本", user, chainParent)
+    }
+
+    @Test
+    fun regenerate_stillFollowsRealBackgroundRowsArrivingMidFlight() {
+        val tree = Tree()
+        val user = tree.append("u1", "user")
+        val superseded = setOf(tree.append("a1", "assistant"))
+        // 重试期间定时提醒/工作流回执照常落库并推进 leaf：这条必须继续跟随，否则它会掉出上下文
+        val notice = tree.append("n1", "system", "NOTICE")
+
+        assertTrue(ChatContextPolicy.followsBackgroundLeaf(user, notice, tree.path(notice), superseded))
+        assertEquals(notice, ChatContextPolicy.replyParent(
+            currentLeaf = user, persistedLeaf = notice,
+            pathFromPersistedLeaf = tree.path(notice), visibleTailId = user,
+            supersededLeafIds = superseded
+        ))
+    }
 }

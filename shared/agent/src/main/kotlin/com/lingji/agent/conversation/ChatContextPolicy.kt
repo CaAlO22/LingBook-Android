@@ -46,14 +46,22 @@ object ChatContextPolicy {
      * 只有当新 leaf 是本分支的后代时才跟随：这时后台消息是「接在当前对话后面」的，
      * 不跟随就会让它变成兄弟分支，既看不见也不进上下文。
      * 若新 leaf 属于别的分支（用户已切换版本/分支），保持用户的分支，后台消息不抢 leaf。
+     *
+     * @param supersededLeafIds 「重新生成」进行中被收起的旧回合行 id 快照（重试开始时树上存在的行）。
+     *   重试故意不提前推进数据库 leaf（进程中断时旧答案仍能回退），所以整段生成期间 DB leaf 一直停在
+     *   被替换的旧答案上。它是「即将被新版本取代的旧答案」，不是「接在当前对话后面的新后台消息」：
+     *   跟随它会让旧答案重新挤回活动路径（界面上两条回答平铺），也会让新答案挂到旧答案之后而不是
+     *   它的兄弟版本（版本计数恒为 1，切不回旧版）。因此这条 leaf 一律不跟随、不挂载。
      */
     fun followsBackgroundLeaf(
         currentLeaf: String?,
         persistedLeaf: String?,
-        pathFromPersistedLeaf: List<String>
+        pathFromPersistedLeaf: List<String>,
+        supersededLeafIds: Set<String> = emptySet()
     ): Boolean {
         if (persistedLeaf == null) return false
         if (persistedLeaf == currentLeaf) return false
+        if (persistedLeaf in supersededLeafIds) return false
         if (currentLeaf == null) return pathFromPersistedLeaf.isNotEmpty()
         return currentLeaf in pathFromPersistedLeaf
     }
@@ -65,15 +73,17 @@ object ChatContextPolicy {
      * @param persistedLeaf 数据库里的 leaf
      * @param pathFromPersistedLeaf 数据库 leaf 回溯到根的行 id 列表
      * @param visibleTailId 界面路径最后一条气泡的 id；无法确定时传 null
+     * @param supersededLeafIds 重试进行中被收起的旧回合行 id，见 [followsBackgroundLeaf]
      * @return 新消息的 parent_id；会话为空时返回 null（首条消息）
      */
     fun replyParent(
         currentLeaf: String?,
         persistedLeaf: String?,
         pathFromPersistedLeaf: List<String>,
-        visibleTailId: String?
+        visibleTailId: String?,
+        supersededLeafIds: Set<String> = emptySet()
     ): String? = when {
-        followsBackgroundLeaf(currentLeaf, persistedLeaf, pathFromPersistedLeaf) -> persistedLeaf
+        followsBackgroundLeaf(currentLeaf, persistedLeaf, pathFromPersistedLeaf, supersededLeafIds) -> persistedLeaf
         currentLeaf != null -> currentLeaf
         // 内存里没有 leaf（刚进会话或数据被外部改过）时，用界面最后一条气泡兜底，
         // 绝不能退回 null——那会把回复写成一个新的根节点，整段历史从上下文里消失。

@@ -113,6 +113,7 @@ import com.lingji.app.util.copyPlainText
 import com.lingji.app.util.rememberHasHardwareKeyboard
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -209,7 +210,9 @@ fun LingentPage(
     var editingMessage by remember { mutableStateOf<HomeChatMessage?>(null) }
     var pendingDeleteMessageId by remember { mutableStateOf<String?>(null) }
     var pendingRetryMessage by remember { mutableStateOf<HomeChatMessage?>(null) }
-    var pendingVersionFocus by remember { mutableStateOf<Pair<String, Int>?>(null) }
+    // 版本切换后的定位：切版本后渲染的是另一条消息行，气泡 id 会变，
+    // 只能靠「版本组锚点 + 组内序号 + 角色」认出目标气泡；第三维用于避免用户行与回答行撞 key。
+    var pendingVersionFocus by remember { mutableStateOf<Triple<String, Int, String>?>(null) }
     // 信息岛：气泡操作改为长按菜单——用户气泡长按出现修改/删除，
     // agent 气泡长按出现复制/重试/选取文本；不再长期占用一行图标。
     var bubbleMenuMessage by remember { mutableStateOf<HomeChatMessage?>(null) }
@@ -284,18 +287,25 @@ fun LingentPage(
     // 切换会话时重置计数，让新会话的第一帧仍按旧行为直接贴底
     var autoFollowTotal by remember(currentConversationId) { mutableIntStateOf(0) }
     var autoFollowLatestHeight by remember(currentConversationId) { mutableIntStateOf(0) }
+    // 版本切换后的定位要读最新列表：ViewModel 的更新通常比这次重组晚一帧
+    val latestMessages by rememberUpdatedState(messages)
 
     LaunchedEffect(messages, streaming, errorMessage, pendingVersionFocus) {
         val versionFocus = pendingVersionFocus
         if (versionFocus != null) {
             // 等待 ViewModel 已切换到目标版本，再定位到被操作的气泡；避免消息数变化触发贴底。
-            val targetIndex = messages.indexOfFirst {
-                it.id == versionFocus.first && it.versionIndex == versionFocus.second
+            // 切版本后渲染的是另一条消息行（气泡 id 变了），只能按「版本组锚点 + 组内序号 + 角色」认目标。
+            // 有限次等待后必须清空 pending：否则这里永久 return，自动贴底被关掉，生成新回复不再跟随。
+            if (indexOfVersionMessage(messages, versionFocus) < 0) {
+                withTimeoutOrNull(600) {
+                    snapshotFlow { latestMessages }
+                        .distinctUntilChanged()
+                        .first { indexOfVersionMessage(it, versionFocus) >= 0 }
+                }
             }
-            if (targetIndex >= 0) {
-                listState.scrollToItem(targetIndex)
-                pendingVersionFocus = null
-            }
+            val targetIndex = indexOfVersionMessage(latestMessages, versionFocus)
+            if (targetIndex >= 0) listState.scrollToItem(targetIndex)
+            pendingVersionFocus = null
             return@LaunchedEffect
         }
         if (messages.isEmpty() && !streaming && errorMessage.isNullOrBlank()) return@LaunchedEffect
@@ -701,7 +711,7 @@ fun LingentPage(
                                         style = MaterialTheme.typography.labelMedium,
                                         modifier = Modifier
                                             .clickable(enabled = msg.versionIndex > 0) {
-                                                pendingVersionFocus = msg.id to (msg.versionIndex - 1)
+                                                pendingVersionFocus = Triple(msg.versionGroupKey, msg.versionIndex - 1, msg.role)
                                                 onSwitchVersion(msg.id, -1)
                                             }
                                             .padding(horizontal = 6.dp, vertical = 2.dp)
@@ -719,7 +729,7 @@ fun LingentPage(
                                         style = MaterialTheme.typography.labelMedium,
                                         modifier = Modifier
                                             .clickable(enabled = msg.versionIndex < msg.versionCount - 1) {
-                                                pendingVersionFocus = msg.id to (msg.versionIndex + 1)
+                                                pendingVersionFocus = Triple(msg.versionGroupKey, msg.versionIndex + 1, msg.role)
                                                 onSwitchVersion(msg.id, 1)
                                             }
                                             .padding(horizontal = 6.dp, vertical = 2.dp)
@@ -1126,6 +1136,22 @@ private val EDIT_IMAGE_REGEX = Regex("""!\[[^\]]*]\(data:image/[^;)]+;base64,[^)
  * 避免正常消息在下次启动时被误判为超大消息。
  */
 private const val MAX_CHAT_IMAGES = 4
+
+/**
+ * 版本组定位键：同组气泡共享（回答取所属回合的用户消息，用户消息取父行）。
+ *
+ * 切换版本后界面渲染的是另一条消息行，气泡 id 必然变化，只有组键在切换前后保持稳定。
+ * 早期没有 parent_id 的历史行判不出锚点，退回气泡自身 id（认不出目标时定位自动放弃，不影响切换）。
+ */
+private val HomeChatMessage.versionGroupKey: String get() = versionAnchorId ?: id ?: ""
+
+/** 在消息列表里找目标版本气泡的下标；找不到返回 -1（由调用方限时等待后放弃定位）。 */
+private fun indexOfVersionMessage(
+    messages: List<HomeChatMessage>,
+    focus: Triple<String, Int, String>
+): Int = messages.indexOfFirst {
+    it.role == focus.third && it.versionIndex == focus.second && it.versionGroupKey == focus.first
+}
 
 /** 气泡发送时间：当天显示 HH:mm，跨天显示 MM/dd HH:mm。 */
 private fun formatBubbleTime(
