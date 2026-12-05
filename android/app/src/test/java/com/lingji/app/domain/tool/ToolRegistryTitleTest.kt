@@ -20,6 +20,11 @@ class ToolRegistryTitleTest {
     private val repo = mockk<SubjectRepository>()
     private val registry = createTestToolRegistry(repo)
 
+    init {
+        // get_subject / list_subjects 会读文件夹归属；本用例集不关心文件夹，给空目录兜底
+        coEvery { repo.getAllFolders() } returns flowOf(emptyList())
+    }
+
     private val subjects = listOf(
         Subject(id = "7b7fe4f2", title = "英语单词", type = SubjectType.FRAGMENT),
         Subject(id = "cb720714-f26d-4f51-b4ed-1ba94e143cec", title = "每日委托", type = SubjectType.TODO,

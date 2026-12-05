@@ -21,6 +21,7 @@ import com.lingji.app.data.reminder.NoticeScheduler
 import com.lingji.app.data.repository.SettingsRepository
 import com.lingji.app.data.repository.SubjectRepository
 import com.lingji.app.domain.tool.conversation.ConversationTools
+import com.lingji.app.domain.tool.folder.FolderTools
 import com.lingji.app.domain.tool.fragment.FragmentTools
 import com.lingji.app.domain.tool.image.ConversationImageStore
 import kotlinx.coroutines.ensureActive
@@ -77,6 +78,8 @@ class ToolRegistry @Inject constructor(
 ) {
     private val tools: Map<String, Tool> = buildList {
         addAll(SubjectTools.create(subjectRepository, subjectSummaryDao))
+        // 文件夹是一等业务实体，之前只活在界面里，agent 完全看不到用户的分组结构
+        addAll(FolderTools.create(subjectRepository))
         addAll(PageTools.create(subjectRepository))
         addAll(FragmentTools.create(subjectRepository))
         addAll(TodoTools.create(subjectRepository))

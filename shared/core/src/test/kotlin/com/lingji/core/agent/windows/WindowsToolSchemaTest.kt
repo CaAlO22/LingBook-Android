@@ -5,6 +5,7 @@ import com.google.gson.JsonObject
 import com.lingji.agent.image.InMemoryImageStore
 import com.lingji.agent.tool.Tool
 import com.lingji.core.agent.desktop.DesktopNoteStore
+import com.lingji.core.agent.desktop.NoteFolder
 import com.lingji.core.agent.desktop.DesktopNoteTools
 import com.lingji.core.agent.desktop.NotePage
 import com.lingji.core.agent.desktop.NoteSubject
@@ -25,6 +26,7 @@ class WindowsToolSchemaTest {
                 override suspend fun listSubjects(): List<NoteSubject> = emptyList()
                 override suspend fun createSubject(title: String, type: String) = NoteSubject("id", title, type)
                 override suspend fun createPage(subjectId: String, title: String, content: String): NotePage? = null
+                override suspend fun listFolders(): List<NoteFolder> = emptyList()
             }).associateBy { it.name }
     }
 
@@ -84,6 +86,9 @@ class WindowsToolSchemaTest {
     @Test
     fun noteTools_keepSameNamesAndParameters() {
         assertEquals(emptyList(), props("list_subjects"))
+        // list_folders 与手机端同为零参数；返回体由共享层 FolderTreeSupport 渲染，两端逐字段一致
+        assertEquals(emptyList(), props("list_folders"))
+        assertEquals(emptyList(), required("list_folders"))
 
         assertEquals(
             listOf("repeat_days", "repeat_interval_days", "repeat_type", "title", "type"),

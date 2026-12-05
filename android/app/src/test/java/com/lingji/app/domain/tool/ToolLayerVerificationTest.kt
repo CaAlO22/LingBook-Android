@@ -57,6 +57,8 @@ class ToolLayerVerificationTest {
         coEvery { repo.getAllSubjects() } returns flowOf(
             listOf(notebook, currentTodo, Subject(id = "other", title = "每周委托", type = SubjectType.TODO))
         )
+        // 笔记工具现在会读文件夹归属；这里没有文件夹，给空目录即可（严格 mock 必须显式打桩）
+        coEvery { repo.getAllFolders() } returns flowOf(emptyList())
         coEvery { repo.addTodoItem(todoId, any(), any(), any(), any()) } answers {
             val content = secondArg<String>()
             val item = TodoItem(id = "t-new", content = content, sortOrder = currentTodo.todoItems.size)

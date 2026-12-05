@@ -22,6 +22,11 @@ class SubjectToolsTest {
     private val tools = SubjectTools.create(repo, summaryDao)
     private val toolMap = tools.associateBy { it.name }
 
+    init {
+        // list_subjects / get_subject 现在会读文件夹归属，严格 mock 需要显式打桩
+        coEvery { repo.getAllFolders() } returns flowOf(emptyList())
+    }
+
     @Test
     fun create_returnsFiveTools() {
         assertEquals(5, tools.size)

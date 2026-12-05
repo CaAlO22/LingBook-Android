@@ -1,6 +1,7 @@
 package com.lingji.desktop.data.repository
 
 import com.lingji.core.agent.desktop.DesktopNoteStore
+import com.lingji.core.agent.desktop.NoteFolder
 import com.lingji.core.agent.desktop.NotePage
 import com.lingji.core.agent.desktop.NoteSubject
 import com.lingji.core.model.SubjectType
@@ -9,7 +10,11 @@ import com.lingji.core.model.SubjectType
 class LibraryNoteStore(private val repo: LibraryRepository) : DesktopNoteStore {
 
     override suspend fun listSubjects(): List<NoteSubject> =
-        repo.load().subjects.map { NoteSubject(it.id, it.title, it.type.name) }
+        repo.load().subjects.map { NoteSubject(it.id, it.title, it.type.name, it.folderId) }
+
+    /** 文件夹是桌面本地库的一等实体，之前只被界面读取，agent 侧完全看不到。 */
+    override suspend fun listFolders(): List<NoteFolder> =
+        repo.load().folders.map { NoteFolder(it.id, it.name, it.parentId, it.orderIndex) }
 
     override suspend fun createSubject(title: String, type: String): NoteSubject {
         val subjectType = runCatching { SubjectType.valueOf(type.uppercase()) }

@@ -156,7 +156,7 @@ lingji/
 
 - **`shared/core/src/main/kotlin/com/lingji/core/agent/`**：共享 agent 的平台适配（`:core` 模块目录在 `shared/core`）。
   - `desktop/DesktopAgentRuntime.kt`：`DesktopAgentRunner`、`DesktopAgentLlm`、`WindowsDeviceProfile`、提示词上下文。
-  - `desktop/DesktopNoteTools.kt`：`list_subjects` / `create_subject` / `create_page`（`DesktopNoteStore` 抽象，桌面由 SQLite 实现）。
+  - `desktop/DesktopNoteTools.kt`：`list_subjects` / `list_folders` / `create_subject` / `create_page`（`DesktopNoteStore` 抽象，桌面由 SQLite 实现）。文件夹层级与计数走 `shared/agent` 的 `FolderTreeSupport`，与手机端 `FolderTools` 同返回。
   - `windows/WindowsExecutor.kt`：前台窗口、UIA 快照、Robot 截图、SendInput 点击/拖拽/滚轮、剪贴板粘贴、`openUrl`/`openApp`/`openSettings`/`globalAction`。
   - `windows/WindowsTools.kt`：与手机端同名同参的工具注册与返回格式。
   - `windows/*.ps1`：窗口/UIA/Chrome 聚焦脚本（ASCII-only，UTF-8 BOM 运行时写出）。
