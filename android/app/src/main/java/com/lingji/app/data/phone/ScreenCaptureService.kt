@@ -153,6 +153,9 @@ class ScreenCaptureService : Service() {
         /** 已经为这个会话重绑过几次 Surface，建会话时清零。 */
         private var surfaceHealAttempts: Int = 0
 
+        /** 上一次重绑 Surface 的时间，用于 [ScreenCaptureSessionPolicy.HEAL_COOLDOWN_MS] 节流。 */
+        private var lastHealAtMs: Long = 0L
+
         /**
          * 显示代次：每次重建 VirtualDisplay/ImageReader 或停止采集时自增。
          * 截图里携带取帧时的代次，ScreenCaptureManager 用它拒绝旧帧换算。
@@ -183,7 +186,9 @@ class ScreenCaptureService : Service() {
                 retainedAgeMs = retained?.let {
                     (System.currentTimeMillis() - it.frameAtMs).coerceAtLeast(0L)
                 } ?: ScreenCaptureSessionPolicy.NO_RETAINED_FRAME,
-                surfaceHealAttempts = surfaceHealAttempts
+                surfaceHealAttempts = surfaceHealAttempts,
+                msSinceLastHeal = if (lastHealAtMs == 0L) Long.MAX_VALUE
+                else (System.currentTimeMillis() - lastHealAtMs).coerceAtLeast(0L)
             )
         }
 
@@ -219,16 +224,36 @@ class ScreenCaptureService : Service() {
          */
         private fun noteMissLocked(markScreenX: Int?, markScreenY: Int?): CapturedFrame? {
             consecutiveMisses += 1
+            val snap = snapshot()
             PointerTrace.log {
                 "capture-miss consecutive=$consecutiveMisses everFrames=${lastFrameAtMs != null} " +
                     "reader=${reader != null} space=${activeSpace != null} " +
-                    "retained=${retained != null} heals=$surfaceHealAttempts gen=$displayGeneration"
+                    "retained=${retained != null} heals=$surfaceHealAttempts gen=$displayGeneration " +
+                    "retainedAge=${snap.retainedAgeMs}"
+            }
+            // 重绑探针全部用完还是探不到帧：这不是「屏幕静止」，是镜像真的断了（系统收回投影、
+            // 被别的录屏挤掉、换绑事务没落地都会这样）。3.3.0 在这里继续把同一张旧帧当现状回给
+            // 模型，而且要到 600 秒才算会话已死——用户看到的就是「读屏永远是刚授权那个界面」。
+            // 现在立刻把会话判为不可用：不再回旧帧，对外 isCapturing=false，
+            // 下一次取帧会明确报「授权已失效」并弹重新授权，接管路径顺带释放旧投影。
+            if (ScreenCaptureSessionPolicy.isSurfaceDead(snap)) {
+                projectionStopped = true
+                Log.w(
+                    TAG,
+                    "capture frame-starved: heals=$surfaceHealAttempts misses=$consecutiveMisses " +
+                        "retainedAge=${snap.retainedAgeMs}ms -> reauthorization required"
+                )
+                PointerTrace.log {
+                    "frame-starved heals=$surfaceHealAttempts misses=$consecutiveMisses " +
+                        "retainedAge=${snap.retainedAgeMs} gen=$displayGeneration"
+                }
+                return null
             }
             val served = retainedFrameLocked(markScreenX, markScreenY)
             // 一路取空：很可能是换绑 Surface 的异步事务没生效，投影与服务都还活着但镜像断了。
             // 有兜底帧也照样重绑——重绑只换帧来源、不改尺寸也不涨代次，兜底帧继续有效；
-            // 镜像真断了时这是唯一不打扰用户的救法。
-            if (ScreenCaptureSessionPolicy.shouldHealSurface(snapshot())) healSurfaceLocked()
+            // 镜像真断了时这是唯一不打扰用户的救法，同时也是「镜像还通不通」的探针。
+            if (ScreenCaptureSessionPolicy.shouldHealSurface(snap)) healSurfaceLocked()
             return served
         }
 
@@ -288,6 +313,7 @@ class ScreenCaptureService : Service() {
                 return
             }
             surfaceHealAttempts += 1
+            lastHealAtMs = System.currentTimeMillis()
             reader?.let { pendingClose.add(it) }
             reader = next
             PointerTrace.log {
@@ -365,6 +391,8 @@ class ScreenCaptureService : Service() {
                 // 重绑计数也归零。
                 closePendingReadersLocked("frame-arrived")
                 surfaceHealAttempts = 0
+                // 真收到帧说明镜像是通的：探针计时也归零，下次再断流可以立刻重绑
+                lastHealAtMs = 0L
                 val out = ByteArrayOutputStream()
                 if (markScreenX != null && markScreenY != null) {
                     // 截图与 tap 都以输入空间为原点，含系统栏；标记按 screen->image 比例画，不扣 inset。
@@ -515,6 +543,7 @@ class ScreenCaptureService : Service() {
         lastFrameAtMs = null
         consecutiveMisses = 0
         surfaceHealAttempts = 0
+        lastHealAtMs = 0L
         // 兜底帧随会话一起作废：新投影建好前的旧画面不能跨会话回给模型。
         retained = null
         closePendingReadersLocked("session-released")

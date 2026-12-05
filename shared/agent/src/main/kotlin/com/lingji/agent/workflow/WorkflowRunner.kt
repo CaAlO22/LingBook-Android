@@ -32,6 +32,7 @@ import com.lingji.agent.tool.toOpenAITool
 import com.lingji.agent.tool.toolError
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -42,6 +43,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -107,6 +109,9 @@ class WorkflowRunner(
         private const val MAX_RUN_INPUT_CHARS = 20_000
         private const val MAX_RUN_INPUT_IMAGES = 9
         private const val CHAT_MAX_ITERATIONS = 8
+
+        /** 点「停止」后最多等多久让执行协程收尾；超时就先落终态，界面不再挂着「正在停止」。 */
+        private const val CANCEL_JOIN_TIMEOUT_MS = 2_000L
         private const val CHAT_HISTORY_MESSAGES = 40
         private const val CHAT_MESSAGE_CHARS = 1_200
         private const val CHAT_EVENT_LINES = 8
@@ -121,6 +126,13 @@ class WorkflowRunner(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeRuns = ConcurrentHashMap<String, Job>()
+
+    /**
+     * 正在收尾的取消：协程一退出就从 [activeRuns] 摘掉登记，而「已终止」还要再写几步。
+     * 这中间 [recoverStaleRuns] 若被工作流页刷新触发，会把这个正在收尾的运行当成
+     * 「应用被系统终止」的僵尸运行扫成执行失败——用户点了停止，看到的却是失败或没反应。
+     */
+    private val cancellingRuns: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val chattingRuns: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val completionTracker = WorkflowCompletionTracker()
     private val _runStarted = MutableSharedFlow<String>(extraBufferCapacity = 1)
@@ -170,8 +182,11 @@ class WorkflowRunner(
         completionTracker.remember(runId, origin, originRef)
         pruneNotebooksThrottled()
         log(runId, 0, "system", "▶ 开始工作流「${workflow.name}」（${nodes.size} 个节点，入口：${nodes.first().name}）")
+        // 先登记协程再点亮运行状态：见 [registerRun]，否则岛上这次「停止」可能取消不到任何东西
+        val job = registerRun(runId) { executeRun(runId, resumeAnswer = null) }
         status.syncWorkflow(runId, true, workflow.name, nodes.first().name)
-        activeRuns[runId] = scope.launch { executeRun(runId, resumeAnswer = null) }
+        job.start()
+
         if (announce) _runStarted.emit(runId)
         return runId
     }
@@ -200,12 +215,24 @@ class WorkflowRunner(
         log(runId, run.currentNodeIndex, "user", answer)
         runs.updateProgress(runId, run.currentNodeIndex, run.currentNodeName, run.handoff, "running", System.currentTimeMillis())
         val workflowName = store.byId(run.workflowId)?.name ?: "手机操控"
+        val job = registerRun(runId) { executeRun(runId, resumeAnswer = answer) }
         status.syncWorkflow(runId, true, workflowName, run.currentNodeName)
-        activeRuns[runId] = scope.launch { executeRun(runId, resumeAnswer = answer) }
+        job.start()
         return true
     }
 
     fun isRunning(runId: String): Boolean = activeRuns.containsKey(runId)
+
+    /**
+     * 以「先登记、后启动」的方式开一个执行协程，返回尚未启动的 Job。
+     *
+     * 顺序很关键：必须先在 [activeRuns] 里占好位置，再点亮运行状态让 AI 岛显示「停止」。
+     * 反过来做就存在一段「岛已经能点停止、activeRuns 里却还没有这个运行」的窗口，
+     * 而 [cancel]/[cancelAll] 只认 activeRuns——那次点击谁也取消不了，运行照旧往下跑，
+     * 用户看到的就是「点了停止没反应」。LAZY 启动保证登记完成后才真正开始执行。
+     */
+    private fun registerRun(runId: String, block: suspend CoroutineScope.() -> Unit): Job =
+        scope.launch(start = CoroutineStart.LAZY, block = block).also { activeRuns[runId] = it }
 
     /**
      * 显式恢复一个已结束（done / failed / aborted）的运行。
@@ -353,10 +380,11 @@ class WorkflowRunner(
         completionTracker.beginAttempt(runId)
         val workflowName = store.byId(run.workflowId)?.name ?: "手机操控"
         log(runId, run.currentNodeIndex, "system", "▶ 用户与助手确认后恢复工作流「$workflowName」（第 ${run.currentNodeIndex + 1} 步：${run.currentNodeName}）")
-        status.syncWorkflow(runId, true, workflowName, run.currentNodeName)
-        activeRuns[runId] = scope.launch {
+        val job = registerRun(runId) {
             executeRun(runId, resumeAnswer = resumeAnswer, resumeKind = ResumeKind.RESUME)
         }
+        status.syncWorkflow(runId, true, workflowName, run.currentNodeName)
+        job.start()
         return true
     }
 
@@ -369,16 +397,31 @@ class WorkflowRunner(
     suspend fun cancel(runId: String) {
         val job = activeRuns[runId]
         if (job != null) {
-            job.cancel()
-            job.join()
-            // 协程可能在 executeRun 进入前就被取消，try/finally 不会执行，这里兜底终态
-            if (activeRuns.remove(runId) != null) {
+            // 先把「正在收尾」登记上再动手：协程一退出就会自己摘掉 activeRuns 登记，
+            // 而终态还要多写几步。没有这条登记，窗口里的工作流页刷新会把这次终止
+            // 误判成「应用被系统终止」的僵尸运行，扫成执行失败（用户视角＝停止没反应）。
+            cancellingRuns.add(runId)
+            try {
+                job.cancel()
+                // 只等一小会儿：被取消的协程可能还卡在「读完这一轮流式响应」上（阻塞 IO 不响应取消，
+                // LLMService 已加 HttpCancelBridge 主动掐断，但第三方端口/其它长调用仍可能慢）。
+                // 干等下去时执行页与 AI 岛会一直挂着「正在停止…」，看起来就像按钮坏了；
+                // 超时后先把终态落库、界面立刻收工，协程自己稍后沿取消路径退出（finish 幂等）。
+                withContext(NonCancellable) { withTimeoutOrNull(CANCEL_JOIN_TIMEOUT_MS) { job.join() } }
+                // 协程可能在 executeRun 进入前就被取消（try/finally 不会执行），也可能 join 超时后
+                // 还没来得及落终态。按数据库里的实际状态兜底：仍是 running 才写「已终止」，
+                // 协程自己已写好终态时不重复落库，免得同一事件出现两种口径。
                 withContext(NonCancellable) {
-                    complete(
-                        runId, "aborted", "用户终止了执行",
-                        notify = false, eventLog = "⏹ 用户终止了执行"
-                    )
+                    if (runs.run(runId)?.status == "running") {
+                        complete(
+                            runId, "aborted", "用户终止了执行",
+                            notify = false, eventLog = "⏹ 用户终止了执行"
+                        )
+                    }
                 }
+            } finally {
+                activeRuns.remove(runId)
+                cancellingRuns.remove(runId)
             }
             return
         }
@@ -395,7 +438,12 @@ class WorkflowRunner(
     suspend fun recoverStaleRuns() {
         pruneNotebooksThrottled()
         runs.active().forEach { run ->
-            if (run.status == "running" && !activeRuns.containsKey(run.id)) {
+            // cancellingRuns：正在被用户终止、只是还没写完终态的运行，不是僵尸。
+            if (
+                run.status == "running" &&
+                !activeRuns.containsKey(run.id) &&
+                !cancellingRuns.contains(run.id)
+            ) {
                 complete(
                     run.id, "failed", "应用曾被系统终止，本次执行中断，可重新运行",
                     notify = false, eventLog = "⚠ 应用曾被系统终止，本次执行中断，可重新运行"

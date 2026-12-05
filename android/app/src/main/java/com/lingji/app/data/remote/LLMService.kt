@@ -20,15 +20,83 @@ import com.lingji.app.domain.model.AISettings
 import com.lingji.app.domain.model.ThinkingLevel
 import com.lingji.app.domain.provider.ProviderRegistry
 import com.lingji.app.domain.model.Fragment
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.inject.Singleton
+
+/**
+ * 协程取消 → 掐断在飞的 HTTP 连接。
+ *
+ * OkHttp 的 `execute()` 是阻塞调用，**不响应协程取消**：调用方 `job.cancel()` 之后，
+ * 这段代码还会一直读到本轮流结束（readTimeout 最长 120 秒）才返回。
+ * 表现就是「AI 岛点了停止没反应」——运行状态迟迟不落终态，岛一直挂着「正在停止…」，
+ * 用户只能反复点。模拟器实测：在 45 秒的长流式回合里点停止，真的过了 46 秒才 aborted。
+ *
+ * 这里把「调用方是否已取消」和「关掉这个 Call」合成一次检查：SSE 每读一行前问一句，
+ * 已取消就断开连接并抛 CancellationException，让上层按正常的用户终止路径收尾。
+ */
+internal class HttpCancelBridge(private val job: Job?, private val call: Call) {
+
+    /** 连接是否已被这个桥掐掉（用于测试与排查）。 */
+    var cancelled = false
+        private set
+
+    fun ensureStreamAlive() {
+        val j = job ?: return
+        if (j.isActive) return
+        cancelled = true
+        runCatching { call.cancel() }
+        // 一定会抛 CancellationException：上层按「用户终止」处理，不当成网络失败重试
+        j.ensureActive()
+    }
+}
+
+/**
+ * 在 IO 线程上执行一次阻塞的 OkHttp 调用，并把「协程被取消」翻译成「掐断这条连接」。
+ *
+ * 光靠读循环里的取消检查不够：`source.exhausted()` 自己就会一直阻塞等下一个字节，
+ * 而首 token 之前模型可能想几十秒（readTimeout 是 120 秒）。所以额外挂一个看门狗协程，
+ * 它唯一的用途就是「被取消时关连接」：
+ * - 父协程被取消 → 看门狗同步结束（Unconfined + UNDISPATCHED，回调就在发起取消的线程上跑）
+ *   → `call.cancel()` 关掉 socket → 阻塞中的读取立刻抛异常返回；
+ * - 正常收尾 → finally 主动取消它，回调 cancel 一条已经结束的 Call 无害。
+ */
+internal suspend fun <T> OkHttpClient.executeCancellable(
+    request: Request,
+    block: (HttpCancelBridge, Response) -> T
+): T = coroutineScope {
+    val call = newCall(request)
+    val bridge = HttpCancelBridge(coroutineContext[Job], call)
+    val watchdog = launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+        awaitCancellation()
+    }
+    watchdog.invokeOnCompletion { runCatching { call.cancel() } }
+    try {
+        withContext(Dispatchers.IO) {
+            bridge.ensureStreamAlive()
+            call.execute().use { response ->
+                bridge.ensureStreamAlive()
+                block(bridge, response)
+            }
+        }
+    } finally {
+        watchdog.cancel()
+    }
+}
 
 @Singleton
 class LLMService @Inject constructor() {
@@ -160,7 +228,7 @@ class LLMService @Inject constructor() {
         // index -> [id, name, argumentsBuilder]
         val toolCallMap = mutableMapOf<Int, Array<Any?>>()
 
-        client.newCall(request).execute().use { response ->
+        client.executeCancellable(request) { bridge, response ->
             if (!response.isSuccessful) {
                 val text = response.body?.string() ?: ""
                 val detail = parseError(text)?.takeIf { it.isNotBlank() }
@@ -173,6 +241,7 @@ class LLMService @Inject constructor() {
             }
             val source = response.body?.source() ?: throw Exception("AI 响应为空")
             while (!source.exhausted()) {
+                bridge.ensureStreamAlive()
                 val line = source.readUtf8Line() ?: break
                 if (!line.startsWith("data: ")) continue
                 val payload = line.removePrefix("data: ").trim()
@@ -270,7 +339,7 @@ class LLMService @Inject constructor() {
         val body = strategy.buildChatRequestBody(settings, messages, stream = true)
         val request = buildRequest(endpoint, body, strategy, settings)
 
-        client.newCall(request).execute().use { response ->
+        client.executeCancellable(request) { bridge, response ->
             if (!response.isSuccessful) {
                 val text = response.body?.string() ?: ""
                 val detail = parseError(text)?.takeIf { it.isNotBlank() }
@@ -284,6 +353,7 @@ class LLMService @Inject constructor() {
             val source = response.body?.source() ?: throw Exception("AI 响应为空")
             val acc = StringBuilder()
             while (!source.exhausted()) {
+                bridge.ensureStreamAlive()
                 val line = source.readUtf8Line() ?: break
                 if (!line.startsWith("data: ")) continue
                 val payload = line.removePrefix("data: ").trim()
@@ -421,7 +491,7 @@ class LLMService @Inject constructor() {
         val allMessages = listOf(ChatMessage("system", systemPrompt)) + historyMessages
         val body = strategy.buildChatRequestBody(settings, allMessages, stream = true)
         val request = buildRequest(endpoint, body, strategy, settings)
-        client.newCall(request).execute().use { response ->
+        client.executeCancellable(request) { bridge, response ->
             if (!response.isSuccessful) {
                 val text = response.body?.string() ?: ""
                 val detail = parseError(text)?.takeIf { it.isNotBlank() }
@@ -435,6 +505,7 @@ class LLMService @Inject constructor() {
             val source = response.body?.source() ?: throw Exception("AI 响应为空")
             val acc = StringBuilder()
             while (!source.exhausted()) {
+                bridge.ensureStreamAlive()
                 val line = source.readUtf8Line() ?: break
                 if (!line.startsWith("data: ")) continue
                 val payload = line.removePrefix("data: ").trim()

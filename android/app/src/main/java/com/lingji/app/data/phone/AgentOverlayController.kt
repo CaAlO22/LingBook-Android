@@ -11,6 +11,8 @@ import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.os.Build
+import android.os.SystemClock
+import android.util.Log
 import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.View
@@ -79,6 +81,8 @@ class AgentOverlayController @Inject constructor(
     private var suppressionWatchdog: Job? = null
     private var stopRequested = false
     private var stopResetJob: Job? = null
+    /** 上一次按下「停止」的时刻：用于区分误触连点和「没停下来，再按一次」。 */
+    private var lastStopPressAtMs = 0L
     private var currentStatus = AgentRunStatusStore.Status()
     /** 手势标注层：点按时画圆圈、滑动时画路径，动画结束后自动移除。 */
     private var markerView: GestureMarkerView? = null
@@ -318,6 +322,10 @@ class AgentOverlayController @Inject constructor(
             view.isFocusable = false
             bindStopButton(view)
             runCatching { wm.addView(view, params) }.onFailure {
+                // 挂窗失败要留痕：旧实现只把 windowManager 置空就 return，
+                // 于是「岛再也不出现、点了没反应」在现场没有任何线索可查。
+                Log.w(TAG, "add island overlay failed, stop affordance unavailable", it)
+                PointerTrace.log { "island-add-view-failed ${it.message}" }
                 windowManager = null
                 return
             }
@@ -336,14 +344,22 @@ class AgentOverlayController @Inject constructor(
      * 岛上的「停止」：一次点击即终止当前工作流与 home agent 运行。
      *
      * 停止是异步的（取消协程 + 落库 aborted），点完先把按钮锁住并显示「正在停止…」，
-     * 运行真正结束时会随窗口一起消失；若 [STOP_RESET_MS] 后仍在运行（例如取消被吞掉），
-     * 自动解锁让用户能再点一次，而不是留下一个按不动的按钮。
+     * 运行真正结束时会随窗口一起消失。但这把锁不能是死的：取消信号可能被在途的
+     * 阻塞网络读吞掉，现场表现就是用户说的「点了没反应」。所以
+     * [STOP_RETRY_MS] 之后的再次点击要重新发一次 requestStop（而不是被
+     * [stopRequested] 直接吃掉），[STOP_RESET_MS] 后彻底解锁。
      */
     private fun bindStopButton(view: View) {
         view.findViewById<View>(R.id.agent_island_stop)?.setOnClickListener {
-            if (stopRequested) return@setOnClickListener
+            val now = SystemClock.elapsedRealtime()
+            // 锁住期间的快速连点仍然忽略（一次手抖不该打出一串取消），
+            // 隔得够久的第二下按「用户觉得没停下来」的重试处理。
+            if (stopRequested && now - lastStopPressAtMs < STOP_RETRY_MS) return@setOnClickListener
+            val gapMs = if (stopRequested) now - lastStopPressAtMs else 0L
+            lastStopPressAtMs = now
             stopRequested = true
             store.requestStop()
+            Log.i(TAG, "island stop pressed retry=${gapMs > 0L} gapMs=$gapMs")
             applyStopState()
             stopResetJob?.cancel()
             stopResetJob = mainScope.launch {
@@ -462,8 +478,11 @@ class AgentOverlayController @Inject constructor(
         (value * context.resources.displayMetrics.density).roundToInt()
 
     private companion object {
+        const val TAG = "AgentOverlay"
         /** 岛上「停止」点下去后多久没停成就重新允许点击。 */
         const val STOP_RESET_MS = 6_000L
+        /** 锁住期间，隔多久再点算「用户觉得没停下来」的重试（而不是误触连点）。 */
+        const val STOP_RETRY_MS = 1_500L
         const val WAITING_HINT_MS = 20_000L
         const val STUCK_HINT_MS = 60_000L
         const val NORMAL_LINE_COLOR = 0xFF57534E.toInt()

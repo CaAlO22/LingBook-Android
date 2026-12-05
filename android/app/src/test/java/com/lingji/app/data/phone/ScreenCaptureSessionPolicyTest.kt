@@ -101,6 +101,9 @@ class ScreenCaptureSessionPolicyTest {
     /**
      * 静止界面不能误杀：MediaProjection 只在画面变化时推帧，出过帧且留有兜底帧的会话
      * 连续取空属于正常，若据此判死会把可用会话变成「反复要求重新授权」。
+     *
+     * 重绑现在会照常发起（它是「镜像还通不通」的探针，画面静止时重绑必然带回一帧），
+     * 但会话依旧可用、旧帧依旧能兜底——探针不等于判死。
      */
     @Test
     fun staticScreen_doesNotKillSession_thatAlreadyProducedFrames() {
@@ -110,7 +113,7 @@ class ScreenCaptureSessionPolicyTest {
         )
 
         assertTrue(ScreenCaptureSessionPolicy.isSessionUsable(staticScreen))
-        assertFalse(ScreenCaptureSessionPolicy.shouldHealSurface(staticScreen))
+        assertTrue(ScreenCaptureSessionPolicy.shouldHealSurface(staticScreen))
         assertEquals(CaptureAction.REUSE_SESSION, ScreenCaptureSessionPolicy.actionFor(staticScreen))
     }
 
@@ -277,19 +280,91 @@ class ScreenCaptureSessionPolicyTest {
         assertFalse(ScreenCaptureSessionPolicy.shouldHealSurface(snapshot))
     }
 
-    /** 刚兜过底的画面还新鲜（几秒前）时不折腾显示事务——静止屏幕本就没有新帧。 */
+    /**
+     * Bug 1 回归主案：**刚授权完就断流**。授权界面那张帧还很新鲜（1 秒前），3.3.0 因为
+     * 「旧帧不够老就不重绑」直接把同一张授权界面一直回给模型，既不报错也不探针，
+     * 用户看到的就是「读屏读出来的一直是刚要到权限后的那个界面」。
+     * 现在新鲜兜底帧也照样下探针。
+     */
     @Test
-    fun freshRetainedFrame_doesNotTriggerSurfaceHeal() {
-        val snapshot = healthy.copy(consecutiveMisses = 9, retainedAgeMs = 2_000L)
+    fun stalledMirrorRightAfterConsent_stillProbesWithSurfaceHeal() {
+        val justAfterConsent = healthy.copy(
+            consecutiveMisses = ScreenCaptureSessionPolicy.MISSES_BEFORE_SURFACE_HEAL,
+            retainedAgeMs = 1_000L,
+            surfaceHealAttempts = 0
+        )
 
-        assertFalse(ScreenCaptureSessionPolicy.shouldHealSurface(snapshot))
-        assertTrue(ScreenCaptureSessionPolicy.isSessionUsable(snapshot))
-        assertTrue(ScreenCaptureSessionPolicy.shouldRetainFrame(snapshot))
+        assertTrue(ScreenCaptureSessionPolicy.shouldHealSurface(justAfterConsent))
+        // 探针本身不打扰用户：会话仍然可用，这张帧仍然能兜底
+        assertTrue(ScreenCaptureSessionPolicy.isSessionUsable(justAfterConsent))
+        assertTrue(ScreenCaptureSessionPolicy.shouldRetainFrame(justAfterConsent))
+    }
+
+    /** 重绑节流：模型连着截图时不能每轮取帧都往显示子系统下一次事务。 */
+    @Test
+    fun surfaceHeal_isThrottledByCooldown() {
+        val hot = healthy.copy(
+            consecutiveMisses = ScreenCaptureSessionPolicy.MISSES_BEFORE_SURFACE_HEAL,
+            retainedAgeMs = 3_000L,
+            surfaceHealAttempts = 1,
+            msSinceLastHeal = ScreenCaptureSessionPolicy.HEAL_COOLDOWN_MS - 1
+        )
+        val cooled = hot.copy(msSinceLastHeal = ScreenCaptureSessionPolicy.HEAL_COOLDOWN_MS)
+
+        assertFalse(ScreenCaptureSessionPolicy.shouldHealSurface(hot))
+        assertTrue(ScreenCaptureSessionPolicy.shouldHealSurface(cooled))
     }
 
     /**
-     * 助理一直在要画面、兜底帧却老到十分钟以上、重绑也救不回来：
-     * 说明送帧通路真坏了，宁可让用户重新点一次同意，也不能拿十分钟前的画面继续点。
+     * 兜底帧超过 [ScreenCaptureSessionPolicy.STALE_RETAINED_MS] 后不能再对模型说
+     * 「画面没变化」；此时会话还没判死（探针还有余额），但必须标注 stale。
+     */
+    @Test
+    fun agingRetainedFrame_isFlaggedStale_whileSessionIsStillSalvageable() {
+        val aging = healthy.copy(
+            consecutiveMisses = ScreenCaptureSessionPolicy.MISSES_BEFORE_SURFACE_HEAL + 3,
+            retainedAgeMs = ScreenCaptureSessionPolicy.STALE_RETAINED_MS,
+            surfaceHealAttempts = 1,
+            msSinceLastHeal = ScreenCaptureSessionPolicy.HEAL_COOLDOWN_MS
+        )
+
+        assertTrue(ScreenCaptureSessionPolicy.isRetainedFrameStale(aging.retainedAgeMs))
+        assertFalse(ScreenCaptureSessionPolicy.isRetainedFrameStale(aging.retainedAgeMs - 1))
+        assertTrue(ScreenCaptureSessionPolicy.isSessionUsable(aging))
+        assertTrue(ScreenCaptureSessionPolicy.shouldRetainFrame(aging))
+    }
+
+    /**
+     * Bug 1 的收口：探针用尽且这张画面已经老到不能当现状，就**不再回旧帧**，
+     * 而是让会话不可用、走重新授权。3.3.0 的判死线是 600 秒，于是助理能拿着
+     * 十分钟前的屏幕连续点击。
+     */
+    @Test
+    fun frameStarvedSession_stopsServingOldFrame_andAsksForConsent() {
+        val starved = healthy.copy(
+            consecutiveMisses = ScreenCaptureSessionPolicy.MISSES_BEFORE_SURFACE_HEAL + 4,
+            retainedAgeMs = ScreenCaptureSessionPolicy.MAX_RETAINED_AGE_MS_BEFORE_DEATH,
+            surfaceHealAttempts = ScreenCaptureSessionPolicy.MAX_SURFACE_HEAL_ATTEMPTS,
+            msSinceLastHeal = ScreenCaptureSessionPolicy.HEAL_COOLDOWN_MS
+        )
+
+        assertTrue(ScreenCaptureSessionPolicy.isSurfaceDead(starved))
+        assertFalse(ScreenCaptureSessionPolicy.shouldRetainFrame(starved))
+        assertFalse(ScreenCaptureSessionPolicy.isSessionUsable(starved))
+        assertEquals(CaptureAction.RELEASE_STALE_SESSION, ScreenCaptureSessionPolicy.actionFor(starved))
+        assertTrue(ScreenCaptureSessionPolicy.promptsUser(ScreenCaptureSessionPolicy.actionFor(starved)))
+        // 探针余额还在时不判死，继续探
+        val stillProbing = starved.copy(
+            surfaceHealAttempts = ScreenCaptureSessionPolicy.MAX_SURFACE_HEAL_ATTEMPTS - 1
+        )
+        assertFalse(ScreenCaptureSessionPolicy.isSurfaceDead(stillProbing))
+        assertTrue(ScreenCaptureSessionPolicy.shouldRetainFrame(stillProbing))
+        assertTrue(ScreenCaptureSessionPolicy.shouldHealSurface(stillProbing))
+    }
+
+    /**
+     * 助理一直在要画面、兜底帧却老到二十秒以上、重绑探针也救不回来：
+     * 说明送帧通路真坏了，宁可让用户重新点一次同意，也不能拿旧画面继续点。
      */
     @Test
     fun ancientRetainedFrame_afterHealsExhausted_isDeclaredDead() {
