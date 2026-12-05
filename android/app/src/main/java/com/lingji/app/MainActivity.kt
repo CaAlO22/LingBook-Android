@@ -145,7 +145,7 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
-                    val capturePending by screenCaptureManager.requestPending.collectAsState()
+                    val captureRequest by screenCaptureManager.consentRequest.collectAsState()
                     val captureLauncher = rememberLauncherForActivityResult(
                         ActivityResultContracts.StartActivityForResult()
                     ) { result ->
@@ -156,11 +156,27 @@ class MainActivity : ComponentActivity() {
                             screenCaptureManager.dismissRequest()
                         }
                     }
-                    if (capturePending) {
+                    captureRequest?.let { request ->
+                        // 曾经授权过又失效时措辞必须不同：用户看到「未开启」会困惑，
+                        // 不知道自己已经点过一次同意、是系统把投影回收了。
                         AlertDialog(
                             onDismissRequest = { screenCaptureManager.dismissRequest() },
-                            title = { Text(stringResource(R.string.screen_capture_dialog_title)) },
-                            text = { Text(stringResource(R.string.screen_capture_dialog_text)) },
+                            title = {
+                                Text(
+                                    stringResource(
+                                        if (request.expired) R.string.screen_capture_expired_title
+                                        else R.string.screen_capture_dialog_title
+                                    )
+                                )
+                            },
+                            text = {
+                                Text(
+                                    stringResource(
+                                        if (request.expired) R.string.screen_capture_expired_text
+                                        else R.string.screen_capture_dialog_text
+                                    )
+                                )
+                            },
                             confirmButton = {
                                 TextButton(onClick = {
                                     captureLauncher.launch(screenCaptureManager.consentIntent())

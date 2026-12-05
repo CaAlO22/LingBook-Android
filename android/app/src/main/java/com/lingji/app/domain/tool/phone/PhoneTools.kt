@@ -211,11 +211,11 @@ internal class RequireScreenCapture(
 
     override suspend fun execute(params: JsonObject): String {
         if (!captureManager.isCapturing && !captureManager.awaitConsent()) {
-            return toolError(
-                ToolErrorCode.SCREEN_CAPTURE_DISABLED,
-                "手机操作前需要先开启屏幕共享（当前未授权）",
-                "suggestion" to "请用户在弹窗中允许屏幕共享，授权完成后重试；授权前不要继续盲操作"
-            )
+            // 等待超时仍未拿到可用会话：按「从没开过」和「授权已失效」分别给出可执行提示，
+            // 否则用户只会看到「未授权」，不明白自己明明同意过。
+            // 用不带弹窗的措辞：awaitConsent 里已经请求过一次，超时后再推一次只会把用户
+            // 正看着的弹窗重置。
+            return captureManager.captureStatusError()
         }
         return delegate.execute(params)
     }

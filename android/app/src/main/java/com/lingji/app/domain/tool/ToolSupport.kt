@@ -26,6 +26,8 @@ object ToolErrorCode {
     const val EXECUTION_FAILED = "EXECUTION_FAILED"
     const val ACCESSIBILITY_DISABLED = "ACCESSIBILITY_DISABLED"
     const val SCREEN_CAPTURE_DISABLED = "SCREEN_CAPTURE_DISABLED"
+    // 屏幕共享曾授权、现已被系统回收：要的是「重新点一次同意」，不是「等一下重试」。
+    const val SCREEN_CAPTURE_EXPIRED = "SCREEN_CAPTURE_EXPIRED"
     const val APP_NOT_FOUND = "APP_NOT_FOUND"
     const val MCP_NOT_CONNECTED = "MCP_NOT_CONNECTED"
     const val MCP_CALL_FAILED = "MCP_CALL_FAILED"

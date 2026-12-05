@@ -654,6 +654,8 @@
     <string name="screen_capture_stop">停止</string>
     <string name="screen_capture_dialog_title">允许灵记查看屏幕</string>
     <string name="screen_capture_dialog_text">助理需要截取屏幕才能看懂控件树无法描述的界面（如游戏、画布）。截图会发送给当前 AI 模型，请仅在信任的对话中使用。开始后可随时从通知栏停止。</string>
+    <string name="screen_capture_expired_title">屏幕共享已失效，请重新允许</string>
+    <string name="screen_capture_expired_text">你之前授权过屏幕共享，但这次授权已被系统回收（熄屏、切后台或系统清理都会导致），并不是每个对话要单独授权。重新点「开始捕获」后，所有对话都会共用这一次授权，可随时从通知栏停止。</string>
     <string name="screen_capture_start">开始捕获</string>
     <!-- 全局 AI 运行悬浮岛 -->
     <string name="agent_overlay_channel_name">助理运行状态</string>
