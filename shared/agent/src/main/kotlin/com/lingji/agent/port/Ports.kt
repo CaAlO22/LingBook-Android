@@ -7,6 +7,7 @@ import com.lingji.agent.llm.ChatMessage
 import com.lingji.agent.llm.ChatResponse
 import com.lingji.agent.model.Workflow
 import com.lingji.agent.model.WorkflowNode
+import com.lingji.agent.model.WorkflowNotebookEntry
 import com.lingji.agent.model.WorkflowRun
 import com.lingji.agent.model.WorkflowRunMessage
 import com.lingji.agent.tool.Tool
@@ -91,6 +92,29 @@ interface WorkflowRunStore {
 /** 节点控制工具/执行器的运行日志出口。 */
 interface RunLogSink {
     suspend fun log(message: WorkflowRunMessage)
+}
+
+/**
+ * 工作流运行记事本（Notebook）存储端口。
+ *
+ * 条目以 (runId, key) 唯一定位，[put] 即 upsert；写入时机都在节点执行中，
+ * 因此平台实现只需保证单运行内顺序写（执行器本来就是逐工具串行调用）。
+ * 记事本随运行保留（执行页要展示），过期数据由 [prune] 统一清理。
+ */
+interface WorkflowNotebookStore {
+    /** 本次运行的全部条目，按写入时间倒排（最近更新在前）。 */
+    suspend fun entries(runId: String): List<WorkflowNotebookEntry>
+
+    suspend fun entry(runId: String, key: String): WorkflowNotebookEntry?
+
+    /** 按 (runId, key) 覆盖保存；已存在时保留 createdAt。 */
+    suspend fun put(entry: WorkflowNotebookEntry)
+
+    /**
+     * 清理过期条目：只删除「运行已结束且久未更新（updatedAt 早于 [before]）」的条目，
+     * 以及运行记录已被删除的孤立条目；正在运行/暂停中的运行一律保留。
+     */
+    suspend fun prune(before: Long)
 }
 
 /**

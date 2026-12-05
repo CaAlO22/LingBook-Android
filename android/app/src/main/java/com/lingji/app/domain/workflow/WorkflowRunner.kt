@@ -11,11 +11,13 @@ import com.lingji.app.data.agent.AndroidRunLogSink
 import com.lingji.app.data.agent.AndroidRunStatusSink
 import com.lingji.app.data.agent.AndroidToolProvider
 import com.lingji.app.data.agent.AndroidWorkflowCompletionSink
+import com.lingji.app.data.agent.RoomWorkflowNotebookStore
 import com.lingji.app.data.agent.RoomWorkflowRunStore
 import com.lingji.app.data.agent.RoomWorkflowStore
 import com.lingji.app.data.agent.WorkflowReportNotifier
 import com.lingji.app.data.db.dao.HomeChatDao
 import com.lingji.app.data.db.dao.WorkflowDao
+import com.lingji.app.data.db.dao.WorkflowNotebookDao
 import com.lingji.app.data.db.dao.WorkflowRunDao
 import com.lingji.app.data.phone.AccessibilitySelfHealer
 import com.lingji.app.data.phone.ScreenCaptureManager
@@ -44,6 +46,7 @@ class WorkflowRunner @Inject constructor(
     toolRegistry: ToolRegistry,
     workflowDao: WorkflowDao,
     runDao: WorkflowRunDao,
+    notebookDao: WorkflowNotebookDao,
     homeChatDao: HomeChatDao,
     noticeScheduler: NoticeScheduler,
     agentRunStatusStore: AgentRunStatusStore,
@@ -66,6 +69,7 @@ class WorkflowRunner @Inject constructor(
         tools = AndroidToolProvider(toolRegistry),
         store = RoomWorkflowStore(workflowDao),
         runs = RoomWorkflowRunStore(runDao),
+        notebooks = RoomWorkflowNotebookStore(notebookDao),
         logs = AndroidRunLogSink(runDao),
         notices = AndroidNoticeSink(noticeScheduler),
         status = AndroidRunStatusSink(agentRunStatusStore),

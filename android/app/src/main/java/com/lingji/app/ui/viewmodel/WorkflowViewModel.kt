@@ -9,8 +9,10 @@ import com.lingji.agent.workflow.WorkflowMarkdown
 import com.lingji.agent.workflow.WorkflowReferences
 import com.lingji.app.data.db.dao.WorkflowDao
 import com.lingji.app.data.db.dao.WorkflowRunDao
+import com.lingji.app.data.db.dao.WorkflowNotebookDao
 import com.lingji.app.data.db.entities.AgentWorkflowEntity
 import com.lingji.app.data.db.entities.WorkflowNodeEntity
+import com.lingji.app.data.db.entities.WorkflowNotebookEntryEntity
 import com.lingji.app.data.db.entities.WorkflowRunEntity
 import com.lingji.app.data.db.entities.WorkflowRunMessageEntity
 import com.lingji.app.data.workflow.WorkflowArchiveManager
@@ -28,6 +30,7 @@ import javax.inject.Inject
 class WorkflowViewModel @Inject constructor(
     private val workflowDao: WorkflowDao,
     private val runDao: WorkflowRunDao,
+    private val notebookDao: WorkflowNotebookDao,
     private val runner: WorkflowRunner,
     private val assets: WorkflowAssets,
     private val archiveManager: WorkflowArchiveManager
@@ -50,7 +53,9 @@ class WorkflowViewModel @Inject constructor(
         val run: WorkflowRunEntity,
         val workflowName: String,
         val nodeTitles: List<String>,
-        val messages: List<WorkflowRunMessageEntity>
+        val messages: List<WorkflowRunMessageEntity>,
+        /** 本次运行的记事本条目（节点之间交接的信息），按最近更新排列。 */
+        val notebook: List<WorkflowNotebookEntryEntity> = emptyList()
     )
 
     /** 历史记录条目：运行记录 + 所属工作流名称（工作流被删除时回退占位名）。 */
@@ -290,7 +295,8 @@ class WorkflowViewModel @Inject constructor(
                 run = run,
                 workflowName = workflow?.name ?: "工作流",
                 nodeTitles = nodes.map { it.name },
-                messages = runDao.getMessagesOnce(runId)
+                messages = runDao.getMessagesOnce(runId),
+                notebook = notebookDao.entriesForRun(runId)
             )
         }
     }

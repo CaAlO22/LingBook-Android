@@ -9,6 +9,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -130,6 +131,32 @@ fun WorkflowScreen(controller: WorkflowController, ownerWindow: Window, onBack: 
                         }) { Text("终止") }
                     }
                     Text("当前节点：${WorkflowReferences.displayNodeName(run.currentNodeName)} · 已访问 ${run.visitCount} 次", color = InkSoft, fontSize = 12.sp)
+                    // 记事本：模型在节点之间交接的信息，只读；默认收起，避免挤掉执行日志
+                    if (state.notebook.isNotEmpty()) {
+                        var notebookOpen by remember(run.id) { mutableStateOf(false) }
+                        WorkflowCard {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text("记事本 · ${state.notebook.size} 条", color = Accent, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                                TextButton(onClick = { notebookOpen = !notebookOpen }) { Text(if (notebookOpen) "收起" else "展开") }
+                                if (!notebookOpen) Text(
+                                    state.notebook.joinToString("、") { it.key }.take(90),
+                                    color = InkSoft, fontSize = 12.sp
+                                )
+                            }
+                            if (notebookOpen) Column(
+                                Modifier.heightIn(max = 220.dp).verticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                state.notebook.forEach { entry ->
+                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(entry.key, color = Ink, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                                        Text(entry.value, color = Ink, fontSize = 13.sp)
+                                        Text("来自「${WorkflowReferences.displayNodeName(entry.nodeName)}」", color = InkSoft, fontSize = 11.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
                     val logScroll = rememberLazyListState()
                     LaunchedEffect(run.id, state.messages.size, run.status) {
                         if (state.messages.isNotEmpty()) logScroll.scrollToItem(state.messages.lastIndex)

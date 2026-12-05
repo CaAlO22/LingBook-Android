@@ -713,6 +713,9 @@
     <string name="workflow_send">发送</string>
     <string name="workflow_abort">终止执行</string>
     <string name="workflow_node_progress">节点 %1$d/%2$d：%3$s</string>
+    <!-- 运行记事本：节点之间交接保留的信息，执行页只读展示 -->
+    <string name="workflow_notebook_title">记事本 · %1$d 条</string>
+    <string name="workflow_notebook_from">来自「%1$s」</string>
 
     <!-- 3.0 助理：记忆管理 -->
     <string name="memory_title">记忆管理</string>

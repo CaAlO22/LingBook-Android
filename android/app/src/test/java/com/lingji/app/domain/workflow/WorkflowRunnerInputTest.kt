@@ -74,6 +74,7 @@ class WorkflowRunnerInputTest {
             toolRegistry = mockk<ToolRegistry>(relaxed = true),
             workflowDao = workflowDao,
             runDao = runDao,
+            notebookDao = mockk(relaxed = true),
             homeChatDao = mockk(relaxed = true),
             noticeScheduler = mockk<NoticeScheduler>(relaxed = true),
             agentRunStatusStore = mockk<AgentRunStatusStore>(relaxed = true),

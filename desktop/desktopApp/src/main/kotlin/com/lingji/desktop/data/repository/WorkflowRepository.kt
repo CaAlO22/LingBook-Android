@@ -5,8 +5,10 @@ import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.lingji.agent.model.Workflow
 import com.lingji.agent.model.WorkflowNode
+import com.lingji.agent.model.WorkflowNotebookEntry
 import com.lingji.agent.model.WorkflowRun
 import com.lingji.agent.model.WorkflowRunMessage
+import com.lingji.agent.port.WorkflowNotebookStore
 import com.lingji.agent.port.WorkflowRunStore
 import com.lingji.agent.port.WorkflowStore
 import com.lingji.agent.workflow.WorkflowMarkdown
@@ -348,9 +350,13 @@ class DesktopWorkflowRunStore(private val db: LingjiDesktopDb) : WorkflowRunStor
         }
     }
 
-    /** 本地历史清理：运行与留言同事务删除，无同步墓碑。 */
+    /** 本地历史清理：运行、留言、记事本同事务删除，无同步墓碑。 */
     suspend fun delete(id: String) = write { c ->
         c.prepareStatement("DELETE FROM workflow_run_messages WHERE runId = ?").use { ps ->
+            ps.setString(1, id)
+            ps.executeUpdate()
+        }
+        c.prepareStatement("DELETE FROM workflow_notebook_entries WHERE runId = ?").use { ps ->
             ps.setString(1, id)
             ps.executeUpdate()
         }
@@ -399,7 +405,80 @@ class DesktopWorkflowRunStore(private val db: LingjiDesktopDb) : WorkflowRunStor
     }
 }
 
-// 构造器不做磁盘 IO；两类首次访问都可独立建表，且始终使用当前锁内的 connection，不嵌套事务。
+/**
+ * 桌面端运行记事本：与运行历史同库本地存储，不参与同步。
+ *
+ * 主键 (runId, entryKey)，覆盖写保留首次 createdAt；prune 只清「已进入终态且超期」
+ * 的运行条目与运行记录已删除的孤立条目，正在运行/暂停等待回答的一律保留。
+ */
+class DesktopWorkflowNotebookStore(private val db: LingjiDesktopDb) : WorkflowNotebookStore {
+
+    override suspend fun entries(runId: String): List<WorkflowNotebookEntry> = read { c ->
+        c.prepareStatement(
+            "SELECT data FROM workflow_notebook_entries WHERE runId = ? " +
+                "ORDER BY updatedAt DESC, entryKey"
+        ).use { ps ->
+            ps.setString(1, runId)
+            ps.executeQuery().use { rs ->
+                buildList { while (rs.next()) add(entryValue(parse(rs.getString(1)))) }
+            }
+        }
+    }
+
+    override suspend fun entry(runId: String, key: String): WorkflowNotebookEntry? = read { c ->
+        c.prepareStatement("SELECT data FROM workflow_notebook_entries WHERE runId = ? AND entryKey = ?").use { ps ->
+            ps.setString(1, runId)
+            ps.setString(2, key)
+            ps.executeQuery().use { rs -> if (rs.next()) entryValue(parse(rs.getString(1))) else null }
+        }
+    }
+
+    override suspend fun put(entry: WorkflowNotebookEntry) = write { c ->
+        val createdAt = c.prepareStatement(
+            "SELECT data FROM workflow_notebook_entries WHERE runId = ? AND entryKey = ?"
+        ).use { ps ->
+            ps.setString(1, entry.runId)
+            ps.setString(2, entry.key)
+            ps.executeQuery().use { rs -> if (rs.next()) entryValue(parse(rs.getString(1))).createdAt else null }
+        } ?: entry.createdAt
+        val saved = entry.copy(createdAt = createdAt)
+        c.prepareStatement(
+            "INSERT INTO workflow_notebook_entries(runId, entryKey, updatedAt, data) VALUES(?, ?, ?, ?) " +
+                "ON CONFLICT(runId, entryKey) DO UPDATE SET updatedAt = excluded.updatedAt, data = excluded.data"
+        ).use { ps ->
+            ps.setString(1, saved.runId)
+            ps.setString(2, saved.key)
+            ps.setLong(3, saved.updatedAt)
+            ps.setString(4, workflowGson.toJson(saved))
+            ps.executeUpdate()
+        }
+        Unit
+    }
+
+    override suspend fun prune(before: Long) = write { c ->
+        c.prepareStatement(
+            "DELETE FROM workflow_notebook_entries WHERE runId NOT IN (SELECT id FROM workflow_runs) " +
+                "OR (updatedAt < ? AND runId NOT IN (SELECT id FROM workflow_runs WHERE status IN ('running', 'paused')))"
+        ).use { ps ->
+            ps.setLong(1, before)
+            ps.executeUpdate()
+        }
+        Unit
+    }
+
+    private fun entryValue(json: JsonObject): WorkflowNotebookEntry =
+        workflowGson.fromJson(json, WorkflowNotebookEntry::class.java)
+
+    private suspend fun <T> read(block: (Connection) -> T): T = withContext(Dispatchers.IO) {
+        db.read { c -> createRunSchema(c); block(c) }
+    }
+
+    private suspend fun <T> write(block: (Connection) -> T): T = withContext(Dispatchers.IO) {
+        db.write { c -> createRunSchema(c); block(c) }
+    }
+}
+
+// 构造器不做磁盘 IO；三类首次访问都可独立建表，且始终使用当前锁内的 connection，不嵌套事务。
 private fun createRunSchema(c: Connection) {
     c.createStatement().use { st ->
         st.executeUpdate("""
@@ -419,9 +498,20 @@ private fun createRunSchema(c: Connection) {
                 data TEXT NOT NULL
             )
         """.trimIndent())
+        // 运行记事本：(runId, entryKey) 唯一，值整份存 JSON，列只留排序/清理用的字段
+        st.executeUpdate("""
+            CREATE TABLE IF NOT EXISTS workflow_notebook_entries (
+                runId TEXT NOT NULL,
+                entryKey TEXT NOT NULL,
+                updatedAt INTEGER NOT NULL,
+                data TEXT NOT NULL,
+                PRIMARY KEY (runId, entryKey)
+            )
+        """.trimIndent())
         st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_workflow_runs_active ON workflow_runs(workflowId, status)")
         st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_workflow_runs_recent ON workflow_runs(updatedAt DESC)")
         st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_workflow_run_messages_run ON workflow_run_messages(runId, timestamp)")
+        st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_workflow_notebook_run ON workflow_notebook_entries(runId, updatedAt DESC)")
     }
 }
 

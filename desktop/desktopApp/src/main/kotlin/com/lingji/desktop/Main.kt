@@ -144,6 +144,7 @@ fun main(args: Array<String>) {
             com.lingji.desktop.ui.WorkflowController(
                 com.lingji.desktop.data.repository.WorkflowRepository(db),
                 com.lingji.desktop.data.repository.DesktopWorkflowRunStore(db),
+                com.lingji.desktop.data.repository.DesktopWorkflowNotebookStore(db),
                 com.lingji.desktop.data.workflow.DesktopWorkflowAssets(root),
                 com.lingji.desktop.data.workflow.WorkflowPackageFiles(root),
                 settings = { ai.settings }, scope = scope,

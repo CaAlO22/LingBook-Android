@@ -12,6 +12,7 @@ import com.lingji.agent.llm.TextContentPart
 import com.lingji.agent.loop.ToolImageInjection
 import com.lingji.agent.model.Workflow
 import com.lingji.agent.model.WorkflowNode
+import com.lingji.agent.model.WorkflowNotebookEntry
 import com.lingji.agent.model.WorkflowRun
 import com.lingji.agent.model.WorkflowRunMessage
 import com.lingji.agent.port.AgentLlm
@@ -21,6 +22,7 @@ import com.lingji.agent.port.RunLogSink
 import com.lingji.agent.port.RunStatusSink
 import com.lingji.agent.port.SettingsSource
 import com.lingji.agent.port.ToolProvider
+import com.lingji.agent.port.WorkflowNotebookStore
 import com.lingji.agent.port.WorkflowRunStore
 import com.lingji.agent.port.WorkflowAssetStore
 import com.lingji.agent.port.WorkflowStore
@@ -96,7 +98,9 @@ class WorkflowRunner(
     private val completions: WorkflowCompletionSink = WorkflowCompletionSink.None,
     private val gson: Gson = Gson(),
     /** 子工作流嵌套深度等执行限制。 */
-    private val limits: WorkflowExecutionLimits = WorkflowExecutionLimits()
+    private val limits: WorkflowExecutionLimits = WorkflowExecutionLimits(),
+    /** 运行记事本；为 null 时三个 notebook_* 工具不出现（如旧数据/精简装配）。 */
+    private val notebooks: WorkflowNotebookStore? = null
 ) {
     companion object {
         private const val NODE_MAX_ITERATIONS = 30
@@ -108,6 +112,9 @@ class WorkflowRunner(
         private const val CHAT_EVENT_LINES = 8
         private const val REPORT_STEP_LINES = 12
 
+        /** 记事本过期清理的进程内节流间隔（1 小时）。 */
+        private const val NOTEBOOK_PRUNE_INTERVAL_MS = 60 * 60 * 1000L
+
         /** 中断后对话里唯一的显式恢复入口；普通消息不会自动触发。 */
         const val RESUME_TOOL_NAME = "resume_workflow"
     }
@@ -117,6 +124,9 @@ class WorkflowRunner(
     private val chattingRuns: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val completionTracker = WorkflowCompletionTracker()
     private val _runStarted = MutableSharedFlow<String>(extraBufferCapacity = 1)
+
+    /** 记事本清理节流：每次启动运行最多清一次，避免高频运行把工作流页拖慢。 */
+    private val lastNotebookPruneAt = java.util.concurrent.atomic.AtomicLong(0L)
 
     /** Agent 启动工作流后用于导航到执行页；手动列表启动不重复发事件。 */
     val runStarted: SharedFlow<String> = _runStarted
@@ -158,11 +168,29 @@ class WorkflowRunner(
             )
         )
         completionTracker.remember(runId, origin, originRef)
+        pruneNotebooksThrottled()
         log(runId, 0, "system", "▶ 开始工作流「${workflow.name}」（${nodes.size} 个节点，入口：${nodes.first().name}）")
         status.syncWorkflow(runId, true, workflow.name, nodes.first().name)
         activeRuns[runId] = scope.launch { executeRun(runId, resumeAnswer = null) }
         if (announce) _runStarted.emit(runId)
         return runId
+    }
+
+    /**
+     * 记事本按运行保留（执行页要回看这次运行记了什么），但已结束很久的运行不必一直占空间。
+     *
+     * 清理只在进程内节流触发（启动运行、回收僵尸运行时），删除条件由平台实现把关：
+     * 只清「已进入终态且久未更新」的运行条目，以及运行记录本身已被删掉的孤立条目。
+     * 失败静默——清理不该影响这次运行。
+     */
+    private fun pruneNotebooksThrottled() {
+        val store = notebooks ?: return
+        val now = System.currentTimeMillis()
+        val last = lastNotebookPruneAt.get()
+        if (now - last < NOTEBOOK_PRUNE_INTERVAL_MS) return
+        if (!lastNotebookPruneAt.compareAndSet(last, now)) return
+        val cutoff = now - WorkflowNotebookPolicy.RETENTION_DAYS * 86_400_000L
+        scope.launch { runCatching { store.prune(cutoff) } }
     }
 
     /** 回答 ask_user 后恢复暂停的运行。 */
@@ -218,7 +246,13 @@ class WorkflowRunner(
             val history = runs.messages(runId)
             log(runId, run.currentNodeIndex, "user", question.take(MAX_RUN_INPUT_CHARS))
             val conversation = mutableListOf(
-                ChatMessage("system", buildChatPrompt(run, workflow, nodes, history))
+                ChatMessage(
+                    "system",
+                    buildChatPrompt(
+                        run, workflow, nodes, history,
+                        notebooks?.let { runCatching { it.entries(runId) }.getOrDefault(emptyList()) }.orEmpty()
+                    )
+                )
             )
             history.filter { it.role == "user" || it.role == "agent" }
                 .filter { it.content.isNotBlank() }
@@ -359,6 +393,7 @@ class WorkflowRunner(
 
     /** 应用被杀后遗留的 running 记录标记为失败，避免执行页永远转圈。 */
     suspend fun recoverStaleRuns() {
+        pruneNotebooksThrottled()
         runs.active().forEach { run ->
             if (run.status == "running" && !activeRuns.containsKey(run.id)) {
                 complete(
@@ -703,16 +738,33 @@ class WorkflowRunner(
         val control = NodeControlTools(
             runId, node.orderIndex, logs, images, parsed.nextTargets, logPrefix
         )
-        val controlTools = control.tools()
+        // 记事本工具与节点控制工具同属「编排器才知道 runId」的一类：注册在节点工具里，
+        // 由本层直接执行，不进全局 ToolRegistry（那样看不到运行作用域，也无法按运行清理）。
+        val notebookTools = notebooks?.let {
+            WorkflowNotebookTools(
+                runId = runId,
+                workflowId = workflow.id,
+                nodeName = node.name,
+                nodeIndex = node.orderIndex,
+                store = it,
+                logs = logs,
+                logPrefix = logPrefix
+            ).tools()
+        }.orEmpty()
+        val nodeTools = control.tools() + notebookTools
 
         val agentTools = WorkflowAgents.toolsFor(parsed.agent) ?: WorkflowAgents.known.getValue(WorkflowAgents.PHONE)
         val toolsSchema = JsonArray().apply {
             agentTools.forEach { name -> tools.getTool(name)?.let { add(it.toOpenAITool()) } }
-            controlTools.forEach { add(it.toOpenAITool()) }
+            nodeTools.forEach { add(it.toOpenAITool()) }
         }
+        // 前序节点（含子流程）写过的条目先进上下文，让模型知道有什么可用；全文靠 notebook_read
+        val notebookIndex = notebooks?.let { store ->
+            WorkflowNotebookTools.promptIndex(runCatching { store.entries(runId) }.getOrDefault(emptyList()))
+        }.orEmpty()
 
         val messages = mutableListOf<ChatMessage>(
-            ChatMessage("system", buildNodePrompt(workflow, nodes, parsedByName, node, parsed, input, handoff))
+            ChatMessage("system", buildNodePrompt(workflow, nodes, parsedByName, node, parsed, input, handoff, notebookIndex))
         )
         val kickoff = buildString {
             if (resumeAnswer != null) {
@@ -791,7 +843,7 @@ class WorkflowRunner(
                 val params = runCatching {
                     gson.fromJson(tc.function.arguments, JsonObject::class.java) ?: JsonObject()
                 }.getOrDefault(JsonObject())
-                val controlTool = controlTools.find { it.name == name }
+                val controlTool = nodeTools.find { it.name == name }
                 val result = when {
                     controlTool != null -> controlTool.execute(params)
                     // 执行层强制工具白名单：模型编造或跳节点时传入的工具名一律拒绝
@@ -833,7 +885,8 @@ class WorkflowRunner(
         node: WorkflowNode,
         parsed: WorkflowMarkdown.Parsed,
         input: String,
-        handoff: String
+        handoff: String,
+        notebookIndex: String = ""
     ): String = buildString {
         append("你是灵记的工作流执行器，正在执行工作流「").append(workflow.name).append("」。\n\n")
         append("【任务总览】\n")
@@ -853,8 +906,14 @@ class WorkflowRunner(
         if (handoff.isNotBlank()) {
             append("【上一节点交接】").append(handoff).append('\n')
         }
+        append(notebookIndex)
         append("\n\n【规则】\n")
         append(device.nodeRulesFor(parsed.nextTargets))
+        if (notebooks != null) {
+            // 记事本规则放在设备规则之后：平台文案各自维护，这里只补跨节点的那一条约定
+            append("\n- 需要把后续节点还会用到的信息留给后面时，用 notebook_write 按 key 记录（同一次运行含子流程共享）；")
+            append("只在当前节点用得到的内容走 go_next 的 handoff，不要为「记了安心」而写记事本。")
+        }
         if (device.workflowExtraRules.isNotBlank()) {
             append("\n").append(device.workflowExtraRules)
         }
@@ -867,7 +926,8 @@ class WorkflowRunner(
         run: WorkflowRun,
         workflow: Workflow,
         nodes: List<WorkflowNode>,
-        history: List<WorkflowRunMessage>
+        history: List<WorkflowRunMessage>,
+        notebook: List<WorkflowNotebookEntry> = emptyList()
     ): String = buildString {
         val step = run.currentNodeIndex + 1
         val node = run.currentNodeName.ifBlank { nodes.firstOrNull { it.orderIndex == run.currentNodeIndex }?.name.orEmpty() }
@@ -894,6 +954,19 @@ class WorkflowRunner(
         }
         if (run.input.isNotBlank()) {
             append("\n【启动输入】\n").append(run.input.take(2_000)).append('\n')
+        }
+        if (notebook.isNotEmpty()) {
+            // 记事本是这次运行留下的「跨节点约定」，讨论时优先采信，不要说不知道
+            append("\n【运行记事本】本次运行各节点约定并保留的信息（共 ${notebook.size} 条，按最近更新排列）：\n")
+            val latest = notebook.maxOf { it.updatedAt }
+            notebook.take(WorkflowNotebookPolicy.INDEX_MAX_ENTRIES).forEach { e ->
+                val marker = if (e.updatedAt == latest) " · 最近写入" else ""
+                append("- ").append(e.key).append("（").append(e.nodeName).append("写入").append(marker).append("）：")
+                    .append(WorkflowNotebookTools.preview(e.value, WorkflowNotebookPolicy.LIST_PREVIEW_CHARS)).append('\n')
+            }
+            if (notebook.size > WorkflowNotebookPolicy.INDEX_MAX_ENTRIES) {
+                append("- …另有 ${notebook.size - WorkflowNotebookPolicy.INDEX_MAX_ENTRIES} 条未展示\n")
+            }
         }
         val events = history.filter { it.role == "system" && it.content.isNotBlank() }
             .takeLast(CHAT_EVENT_LINES)

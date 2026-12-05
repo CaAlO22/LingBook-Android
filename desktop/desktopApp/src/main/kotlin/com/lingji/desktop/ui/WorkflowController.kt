@@ -3,6 +3,7 @@ package com.lingji.desktop.ui
 import com.lingji.agent.image.InMemoryImageStore
 import com.lingji.agent.model.Workflow
 import com.lingji.agent.model.WorkflowNode
+import com.lingji.agent.model.WorkflowNotebookEntry
 import com.lingji.agent.model.WorkflowRun
 import com.lingji.agent.model.WorkflowRunMessage
 import com.lingji.agent.port.NoticeSink
@@ -24,6 +25,7 @@ import com.lingji.core.agent.windows.WindowsTools
 import com.lingji.core.llm.ApiKeyEnv
 import com.lingji.core.llm.LLMService
 import com.lingji.core.model.AISettings
+import com.lingji.desktop.data.repository.DesktopWorkflowNotebookStore
 import com.lingji.desktop.data.repository.DesktopWorkflowRunStore
 import com.lingji.desktop.data.repository.WorkflowRepository
 import com.lingji.desktop.data.workflow.DesktopWorkflowAssets
@@ -53,6 +55,7 @@ import java.util.concurrent.ConcurrentHashMap
 class WorkflowController(
     val repository: WorkflowRepository,
     val runs: DesktopWorkflowRunStore,
+    val notebooks: DesktopWorkflowNotebookStore,
     val assets: DesktopWorkflowAssets,
     private val packages: WorkflowPackageFiles,
     private val settings: () -> AISettings,
@@ -68,6 +71,8 @@ class WorkflowController(
         val nodes: List<WorkflowNode> = emptyList(), val editor: Editor? = null,
         val recentRuns: List<WorkflowRun> = emptyList(), val selectedRun: WorkflowRun? = null,
         val messages: List<WorkflowRunMessage> = emptyList(), val input: String = "", val images: List<String> = emptyList(),
+        /** 本次运行记事本条目（节点之间交接的信息），执行页只读展示。 */
+        val notebook: List<WorkflowNotebookEntry> = emptyList(),
         val answer: String = "", val busy: Boolean = false, val error: String? = null, val notice: String? = null,
         val streams: Map<String, Pair<String, String>> = emptyMap(),
         val deletePrompt: DeletePrompt? = null,
@@ -110,14 +115,14 @@ class WorkflowController(
     fun newWorkflow() { mutableState.update { it.copy(editor = Editor(), error = null) } }
     fun cancelEditor() { mutableState.update { it.copy(editor = null) } }
     fun select(id: String) {
-        mutableState.update { it.copy(selectedId = id, selectedRun = null, nodes = emptyList(), messages = emptyList(), input = "", images = emptyList(), answer = "", error = null) }
+        mutableState.update { it.copy(selectedId = id, selectedRun = null, nodes = emptyList(), messages = emptyList(), notebook = emptyList(), input = "", images = emptyList(), answer = "", error = null) }
         action { reload() }
     }
     fun selectRun(run: WorkflowRun) {
-        mutableState.update { it.copy(selectedId = run.workflowId, selectedRun = run, messages = emptyList(), answer = "", error = null) }
+        mutableState.update { it.copy(selectedId = run.workflowId, selectedRun = run, messages = emptyList(), notebook = emptyList(), answer = "", error = null) }
         action { reload() }
     }
-    fun showDefinition() { mutableState.update { it.copy(selectedRun = null, messages = emptyList(), answer = "") } }
+    fun showDefinition() { mutableState.update { it.copy(selectedRun = null, messages = emptyList(), notebook = emptyList(), answer = "") } }
     fun attach(image: String) {
         if (mutableState.value.images.size >= 9) reportError("最多附带 9 张图片")
         else mutableState.update { it.copy(images = it.images + image) }
@@ -172,7 +177,7 @@ class WorkflowController(
     private suspend fun deleteFlow(id: String) {
         repository.delete(id)
         assets.deleteWorkflow(id)
-        mutableState.update { if (it.selectedId == id) it.copy(selectedId = null, selectedRun = null, nodes = emptyList(), messages = emptyList()) else it }
+        mutableState.update { if (it.selectedId == id) it.copy(selectedId = null, selectedRun = null, nodes = emptyList(), messages = emptyList(), notebook = emptyList()) else it }
         reload()
     }
     /** 脚本化/验证入口：调用方已确认影响，不再弹引用提示。 */
@@ -389,7 +394,7 @@ class WorkflowController(
             override suspend fun onWorkflowCompleted(report: WorkflowCompletionReport) {
                 if (report.origin == WorkflowRunOrigin.AGENT) onAgentRunFinished?.invoke(report)
             }
-        })
+        }, notebooks = notebooks)
     }
     private fun action(block: suspend () -> Unit) {
         if (closing || mutableState.value.busy) return
@@ -409,9 +414,10 @@ class WorkflowController(
         val recent = runs.recent(100)
         val run = runId?.let { runs.run(it) }
         val messages = runId?.let { runs.messages(it) }.orEmpty()
+        val notebook = runId?.let { notebooks.entries(it) }.orEmpty()
         mutableState.update {
             if (it.selectedId == selected && it.selectedRun?.id == runId)
-                it.copy(workflows = workflows, nodes = nodes, recentRuns = recent, selectedRun = run, messages = messages)
+                it.copy(workflows = workflows, nodes = nodes, recentRuns = recent, selectedRun = run, messages = messages, notebook = notebook)
             else it.copy(workflows = workflows, recentRuns = recent)
         }
     }

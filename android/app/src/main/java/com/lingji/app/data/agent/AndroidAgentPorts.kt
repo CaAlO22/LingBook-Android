@@ -7,6 +7,7 @@ import com.lingji.agent.llm.ChatMessage
 import com.lingji.agent.llm.ChatResponse
 import com.lingji.agent.model.Workflow
 import com.lingji.agent.model.WorkflowNode
+import com.lingji.agent.model.WorkflowNotebookEntry
 import com.lingji.agent.model.WorkflowRun
 import com.lingji.agent.model.WorkflowRunMessage
 import com.lingji.agent.port.AgentLlm
@@ -18,6 +19,7 @@ import com.lingji.agent.port.RunLogSink
 import com.lingji.agent.port.RunStatusSink
 import com.lingji.agent.port.SettingsSource
 import com.lingji.agent.port.ToolProvider
+import com.lingji.agent.port.WorkflowNotebookStore
 import com.lingji.agent.port.WorkflowRunStore
 import com.lingji.agent.port.WorkflowStore
 import com.lingji.agent.workflow.WorkflowCompletionReport
@@ -28,10 +30,12 @@ import com.lingji.app.data.db.dao.DiaryDao
 import com.lingji.app.data.db.dao.HabitDao
 import com.lingji.app.data.db.dao.HomeChatDao
 import com.lingji.app.data.db.dao.WorkflowDao
+import com.lingji.app.data.db.dao.WorkflowNotebookDao
 import com.lingji.app.data.db.dao.WorkflowRunDao
 import com.lingji.app.data.db.entities.AgentWorkflowEntity
 import com.lingji.app.data.db.entities.HomeMessageEntity
 import com.lingji.app.data.db.entities.WorkflowNodeEntity
+import com.lingji.app.data.db.entities.WorkflowNotebookEntryEntity
 import com.lingji.app.data.db.entities.WorkflowRunEntity
 import com.lingji.app.data.db.entities.WorkflowRunMessageEntity
 import com.lingji.app.data.remote.LLMService
@@ -207,6 +211,47 @@ class RoomWorkflowRunStore(private val dao: WorkflowRunDao) : WorkflowRunStore {
 
     override suspend fun messages(runId: String): List<WorkflowRunMessage> =
         dao.getMessagesOnce(runId).map { it.toModel() }
+}
+
+/**
+ * 运行记事本落 Room：主键 (runId, entryKey)，覆盖写保留首次 createdAt。
+ *
+ * 清理交给 DAO 的 prune：只删终态且超期的条目与孤立条目，正在运行/暂停的不动。
+ */
+class RoomWorkflowNotebookStore(private val dao: WorkflowNotebookDao) : WorkflowNotebookStore {
+
+    override suspend fun entries(runId: String): List<WorkflowNotebookEntry> =
+        dao.entriesForRun(runId).map { it.toModel() }
+
+    override suspend fun entry(runId: String, key: String): WorkflowNotebookEntry? =
+        dao.find(runId, key)?.toModel()
+
+    override suspend fun put(entry: WorkflowNotebookEntry) {
+        val createdAt = dao.find(entry.runId, entry.key)?.createdAt ?: entry.createdAt
+        dao.insert(
+            WorkflowNotebookEntryEntity(
+                runId = entry.runId,
+                entryKey = entry.key,
+                value = entry.value,
+                workflowId = entry.workflowId,
+                nodeName = entry.nodeName,
+                createdAt = createdAt,
+                updatedAt = entry.updatedAt
+            )
+        )
+    }
+
+    override suspend fun prune(before: Long) = dao.prune(before)
+
+    private fun WorkflowNotebookEntryEntity.toModel() = WorkflowNotebookEntry(
+        runId = runId,
+        workflowId = workflowId,
+        key = entryKey,
+        value = value,
+        nodeName = nodeName,
+        createdAt = createdAt,
+        updatedAt = updatedAt
+    )
 }
 
 /** 节点/执行器日志写入 workflow_run_messages。 */

@@ -29,6 +29,7 @@ import com.lingji.app.data.db.dao.SubjectSummaryDao
 import com.lingji.app.data.db.dao.SyncTombstoneDao
 import com.lingji.app.data.db.dao.TodoItemDao
 import com.lingji.app.data.db.dao.WorkflowDao
+import com.lingji.app.data.db.dao.WorkflowNotebookDao
 import com.lingji.app.data.db.dao.WorkflowRunDao
 import com.lingji.app.data.db.dao.McpServerDao
 import com.lingji.app.data.db.entities.AgentMemoryEntity
@@ -43,6 +44,7 @@ import com.lingji.app.data.db.entities.DreamStateEntity
 import com.lingji.app.data.db.entities.SayCandidateEntity
 import com.lingji.app.data.db.entities.AgentWorkflowEntity
 import com.lingji.app.data.db.entities.WorkflowNodeEntity
+import com.lingji.app.data.db.entities.WorkflowNotebookEntryEntity
 import com.lingji.app.data.db.entities.WorkflowRunEntity
 import com.lingji.app.data.db.entities.WorkflowRunMessageEntity
 import com.lingji.app.data.db.entities.McpServerEntity
@@ -86,6 +88,7 @@ import org.json.JSONObject
         WorkflowNodeEntity::class,
         WorkflowRunEntity::class,
         WorkflowRunMessageEntity::class,
+        WorkflowNotebookEntryEntity::class,
         McpServerEntity::class,
         DreamStateEntity::class,
         SayCandidateEntity::class,
@@ -97,7 +100,7 @@ import org.json.JSONObject
         ProfileClueEntity::class
     ],
     // 23→24、24→25 已在 v2.4.0/v2.5.0 发布，3.0 的新表从 25 之后继续编号
-    version = 37,
+    version = 38,
     exportSchema = false
 )
 abstract class LingjiDatabase : RoomDatabase() {
@@ -1004,6 +1007,29 @@ abstract class LingjiDatabase : RoomDatabase() {
                 }
             }
         }
+
+        /**
+         * 37→38：运行记事本（workflow_notebook_entries）。
+         *
+         * 新表，无历史数据需要搬迁；主键 (runId, entryKey) 天然幂等，
+         * 老版本降级时表数据留在库里不影响其他表（Room 不会自动删）。
+         */
+        val MIGRATION_37_38 = object : Migration(37, 38) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS workflow_notebook_entries (" +
+                        "runId TEXT NOT NULL, " +
+                        "entryKey TEXT NOT NULL, " +
+                        "value TEXT NOT NULL, " +
+                        "workflowId TEXT NOT NULL, " +
+                        "nodeName TEXT NOT NULL, " +
+                        "createdAt INTEGER NOT NULL, " +
+                        "updatedAt INTEGER NOT NULL, " +
+                        "PRIMARY KEY(runId, entryKey))"
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_workflow_notebook_entries_runId ON workflow_notebook_entries(runId)")
+            }
+        }
     }
     abstract fun subjectDao(): SubjectDao
     abstract fun fragmentDao(): FragmentDao
@@ -1020,6 +1046,7 @@ abstract class LingjiDatabase : RoomDatabase() {
     abstract fun agentNoticeDao(): AgentNoticeDao
     abstract fun workflowDao(): WorkflowDao
     abstract fun workflowRunDao(): WorkflowRunDao
+    abstract fun workflowNotebookDao(): WorkflowNotebookDao
     abstract fun mcpServerDao(): McpServerDao
     abstract fun dreamStateDao(): DreamStateDao
     abstract fun sayCandidateDao(): SayCandidateDao
