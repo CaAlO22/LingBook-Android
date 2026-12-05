@@ -19,12 +19,23 @@ object ToolImageInjection {
     /** 工具图片消息的引导文本，用于区分用户自己发送的图片。 */
     private const val TOOL_IMAGE_HEADER = "工具返回的图片："
 
+    /** 模型不支持图片输入时的降级说明，让模型知道“有图但看不到”，而不是以为自己已经看过。 */
+    private const val NO_VISION_HEADER = "工具附图说明："
+
     /** 解析单条工具结果里的图片编号，返回可注入的图片 part（无图时为空）。 */
     fun imageParts(
         result: String,
         store: ImageStore,
         gson: Gson
-    ): List<ImageContentPart> {
+    ): List<ImageContentPart> = referencedImageNumbers(result, gson).mapNotNull { n ->
+        store.getImage(n)?.let { ImageContentPart(imageUrl = ImageUrl(it)) }
+    }
+
+    /**
+     * 单条工具结果引用了哪些图片编号（`image_number` / `image_numbers`）。
+     * 模型无视觉能力时据此生成降级说明；注入与降级共用同一份编号口径，避免两套解析漂移。
+     */
+    fun referencedImageNumbers(result: String, gson: Gson): List<Int> {
         if (!result.startsWith("{")) return emptyList()
         val obj = runCatching { gson.fromJson(result, JsonObject::class.java) }.getOrNull()
             ?: return emptyList()
@@ -35,10 +46,7 @@ object ToolImageInjection {
         obj.getAsJsonArray("image_numbers")?.forEach { element ->
             runCatching { element.asInt }.getOrNull()?.let(numbers::add)
         }
-        if (numbers.isEmpty()) return emptyList()
-        return numbers.mapNotNull { n ->
-            store.getImage(n)?.let { ImageContentPart(imageUrl = ImageUrl(it)) }
-        }
+        return numbers
     }
 
     /** 一批工具执行完后统一注入一条图片消息，保证 tool 消息序列连续。 */
@@ -48,6 +56,23 @@ object ToolImageInjection {
         content.addAll(parts)
         messages.add(ChatMessage(role = "user", content = content))
     }
+
+    /**
+     * 当前模型/通道不支持图片输入：把被跳过的附图张数写成一条纯文本说明。
+     * 工具结果正文里的「[图片#n]」占位仍然存在，模型据此知道此处有图未读，
+     * 可以如实告知用户，而不是凭空描述图片内容。
+     */
+    fun appendUnsupportedNote(numbers: List<Int>, messages: MutableList<ChatMessage>) {
+        if (numbers.isEmpty()) return
+        val text = TOOL_IMAGE_DEGRADED_TEMPLATE
+            .replace("{count}", numbers.size.toString())
+            .replace("{numbers}", numbers.joinToString("、"))
+        messages.add(ChatMessage(role = "user", content = listOf(TextContentPart(text = NO_VISION_HEADER + text))))
+    }
+
+    private const val TOOL_IMAGE_DEGRADED_TEMPLATE =
+        "本批工具结果带有 {count} 张图片（编号 {numbers}），当前模型不支持图片输入，因此未附加图片内容。" +
+            "正文中的「[图片#编号]」表示此处确有图片但你没有看到，请如实说明，不要描述或猜测图片内容。"
 
     /**
      * 信息岛：历史上下文的工具图片裁剪。

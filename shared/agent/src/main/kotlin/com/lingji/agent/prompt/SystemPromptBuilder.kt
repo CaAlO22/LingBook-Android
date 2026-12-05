@@ -88,6 +88,10 @@ object SystemPromptBuilder {
             Scope.GLOBAL -> {
                 append("当前对话可以访问用户的所有笔记，subject_id 需根据上下文或通过 list_subjects / summarize_all_notes 获取。")
                 append("用户说的「文件夹／分组」是应用内的笔记分组，先 list_folders 拿层级，再按 list_subjects 返回的 folder_id 对应到具体笔记。")
+                append("要挪位置：move_subject_to_folder 把笔记移进某文件夹（不传 target_folder_id 即移回首页根目录），move_folder_to_folder 调整文件夹层级（不传即移到顶层）。")
+                append("这两个工具只在目标确实存在且不会让文件夹套进自己子树时才成功；不确定就先 list_folders 看清 id 与 path，别凭记忆猜。")
+                append("读取笔记内容（get_page / get_aggregated_note / load_workflow）时，正文里的图片会转成「[图片#编号]」占位并把原图作为附图发给你。")
+                append("若某条消息以「工具附图说明」开头，说明当前模型不支持图片输入、那些图你没真正看到：请如实告诉用户看不到图，绝不编造图片内容。")
                 append("完整的历史对话可用 list_conversations / get_conversation 回看。")
                 append("\n\n").append(device.rules)
                 append("\n\n").append(device.visualRules)

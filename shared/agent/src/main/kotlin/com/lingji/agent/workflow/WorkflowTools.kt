@@ -9,6 +9,7 @@ import com.lingji.agent.port.WorkflowAssetStore
 import com.lingji.agent.port.WorkflowLauncher
 import com.lingji.agent.port.WorkflowRunStore
 import com.lingji.agent.port.WorkflowStore
+import com.lingji.agent.tool.NoteImageSupport
 import com.lingji.agent.tool.Tool
 import com.lingji.agent.tool.ToolErrorCode
 import com.lingji.agent.tool.buildJsonArray
@@ -39,7 +40,7 @@ object WorkflowTools {
         agentName: String = WorkflowAgents.PHONE
     ): List<Tool> = listOf(
         ListWorkflows(store),
-        LoadWorkflow(store),
+        LoadWorkflow(store, imageStore, assets),
         SaveWorkflow(store, imageStore, assets, agentName),
         UpdateWorkflow(store, imageStore, assets),
         DeleteWorkflow(store, runs, assets),
@@ -158,10 +159,14 @@ object WorkflowTools {
         }
     }
 
-    private class LoadWorkflow(private val store: WorkflowStore) : Tool {
+    private class LoadWorkflow(
+        private val store: WorkflowStore,
+        private val imageStore: ImageStore,
+        private val assets: WorkflowAssetStore?
+    ) : Tool {
         override val name = "load_workflow"
         override val description = "读取工作流的完整节点 Markdown。每个节点带 id 与 image_refs（图示回填 token），" +
-            "Markdown 中图示以「〔图示〕」占位并另报数量。id 与 name 二选一。"
+            "Markdown 中图示以「〔图示#编号〕」占位，原图作为附图同时发给你（当前模型不支持图片时改为文字说明，不会静默丢弃）。id 与 name 二选一。"
         override val parameters: JsonObject = buildJsonObject {
             "type" to "object"
             "properties" to buildJsonObject {
@@ -170,32 +175,76 @@ object WorkflowTools {
             }
         }
 
+        /**
+         * 把 WorkflowMarkdown 的统一占位「〔图示〕」按注入结果改写成「〔图示#编号〕」。
+         * 编号取自全局顺序的 [numbers]，与 `image_numbers` 一一对应；未注入的标「未附图」，
+         * 让模型知道这里有图但看不到，而不是以为自己已经看过。
+         */
+        private fun numberImages(plain: String, numbers: List<Int?>, from: Int): String {
+            var index = from
+            val sb = StringBuilder()
+            var rest = plain
+            while (true) {
+                val at = rest.indexOf(WorkflowMarkdown.IMAGE_PLACEHOLDER)
+                if (at < 0) {
+                    sb.append(rest)
+                    break
+                }
+                sb.append(rest.take(at))
+                val number = numbers.getOrNull(index)
+                index += 1
+                sb.append(if (number != null) "〔图示#$number〕" else "〔图示$index·未附图〕")
+                rest = rest.substring(at + WorkflowMarkdown.IMAGE_PLACEHOLDER.length)
+            }
+            return sb.toString()
+        }
+
         override suspend fun execute(params: JsonObject): String {
             val workflow = resolve(store, params) ?: return resolveError()
             val nodes = store.nodes(workflow.id)
-            return buildJsonObject {
+            val parsedNodes = nodes.map { WorkflowMarkdown.parse(it.markdown) }
+            // 先按节点顺序收齐全部图示引用，再一次性解析注入，正文编号才与 image_numbers 对齐
+            val resolved = parsedNodes.flatMap { parsed ->
+                parsed.images.map { image ->
+                    if (WorkflowMarkdown.isAssetRef(image)) {
+                        // 资产引用要读文件还原成完整 data URI，读不到就当缺失（标未附图），绝不截断
+                        runCatching { assets?.read(workflow.id, image) }.getOrNull()
+                    } else {
+                        image // 旧数据内联 data URI，本身就是完整图片
+                    }
+                }
+            }
+            val payload = NoteImageSupport.attachResolved(resolved, imageStore)
+            var consumed = 0
+            val result = buildJsonObject {
                 "id" to workflow.id
                 "name" to workflow.name
                 "description" to workflow.description
                 "nodes" to buildJsonArray {
-                    nodes.forEach { n ->
-                        val parsed = WorkflowMarkdown.parse(n.markdown)
+                    parsedNodes.forEachIndexed { nodeIndex, parsed ->
+                        val node = nodes[nodeIndex]
+                        val count = parsed.images.size
+                        val start = consumed
+                        consumed += count
                         +buildJsonObject {
-                            "id" to n.id
-                            "order_index" to n.orderIndex
-                            "name" to n.name
-                            "markdown" to parsed.plainMarkdown
-                            "image_count" to parsed.images.size
+                            "id" to node.id
+                            "order_index" to node.orderIndex
+                            "name" to node.name
+                            "markdown" to numberImages(parsed.plainMarkdown, payload.numbers, start)
+                            "image_count" to count
                             "image_refs" to buildJsonArray {
                                 parsed.images.forEachIndexed { index, image ->
                                     // 资产引用本身即回填 token；旧 data URI 继续用 节点id#序号 兼容
-                                    +if (WorkflowMarkdown.isAssetRef(image)) image else imageRef(n.id, index)
+                                    +if (WorkflowMarkdown.isAssetRef(image)) image else imageRef(node.id, index)
                                 }
                             }
                         }
                     }
                 }
-            }.toString()
+                "image_count" to resolved.size
+            }
+            NoteImageSupport.renderInto(result, payload)
+            return result.toString()
         }
     }
 

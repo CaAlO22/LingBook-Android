@@ -132,6 +132,91 @@ class LibraryRepository(private val db: LingjiDesktopDb) {
         db.write { c -> upsertFolder(c, folder) }
     }
 
+    // ───────────────────────── 移动（agent 工具 move_subject_to_folder / move_folder_to_folder） ─────────────────────────
+
+    /**
+     * 把笔记移进 [folderId]（null 表示移回根目录），并排到目标容器的最前。
+     *
+     * 只改 folderId / orderIndex / updatedAt 三列：笔记行本身没有被删建，id 不变，
+     * 因此云同步按 updatedAt 上推这条 upsert 即可，**不需要写墓碑**（墓碑只代表删除）。
+     * 正文、页面、碎片、待办一律不碰，图片资产自然也不受影响。
+     * 笔记或目标文件夹不存在时返回 false，由工具层给出明确错误。
+     */
+    suspend fun moveSubjectToFolder(subjectId: String, folderId: String?): Boolean = withContext(Dispatchers.IO) {
+        db.write { c ->
+            if (!rowExists(c, "subjects", subjectId)) return@write false
+            if (folderId != null && !rowExists(c, "folders", folderId)) return@write false
+            val now = System.currentTimeMillis()
+            c.prepareStatement("UPDATE subjects SET folderId = ?, updatedAt = ? WHERE id = ?").use {
+                it.setString(1, folderId)
+                it.setLong(2, now)
+                it.setString(3, subjectId)
+                it.executeUpdate()
+            }
+            c.prepareStatement(
+                "UPDATE subjects SET orderIndex = ? WHERE id = ?"
+            ).use {
+                it.setInt(1, maxOrderIn(c, "subjects", "folderId", folderId) + 1)
+                it.setString(2, subjectId)
+                it.executeUpdate()
+            }
+            true
+        }
+    }
+
+    /**
+     * 把文件夹挂到 [parentId] 下（null 表示顶层）。子树跟着走，因此只需要改自身两列。
+     *
+     * 环校验在共享层 MoveSupport.checkFolderMove 里先做过；这里再兜一次，
+     * 防止脚本/并发直接调仓储时把库写坏（返回 false 而不是静默写入）。
+     */
+    suspend fun moveFolderToParent(folderId: String, parentId: String?): Boolean = withContext(Dispatchers.IO) {
+        db.write { c ->
+            if (!rowExists(c, "folders", folderId)) return@write false
+            if (parentId == folderId) return@write false
+            if (parentId != null) {
+                if (!rowExists(c, "folders", parentId)) return@write false
+                var cursor: String? = parentId
+                val seen = mutableSetOf<String>()
+                while (cursor != null && seen.add(cursor)) {
+                    if (cursor == folderId) return@write false // 会成环
+                    cursor = c.prepareStatement("SELECT parentId FROM folders WHERE id = ?").use { ps ->
+                        ps.setString(1, cursor)
+                        ps.executeQuery().use { rs -> if (rs.next()) rs.getString(1) else null }
+                    }
+                }
+            }
+            val now = System.currentTimeMillis()
+            c.prepareStatement("UPDATE folders SET parentId = ?, orderIndex = ?, updatedAt = ? WHERE id = ?").use {
+                it.setString(1, parentId)
+                it.setInt(2, maxOrderIn(c, "folders", "parentId", parentId) + 1)
+                it.setLong(3, now)
+                it.setString(4, folderId)
+                it.executeUpdate()
+            }
+            true
+        }
+    }
+
+    private fun rowExists(c: Connection, table: String, id: String): Boolean =
+        c.prepareStatement("SELECT 1 FROM $table WHERE id = ?").use { ps ->
+            ps.setString(1, id)
+            ps.executeQuery().use { rs -> rs.next() }
+        }
+
+    /** 目标容器内当前的最大 orderIndex（容器为空时 -1，配合 +1 得到 0）。 */
+    private fun maxOrderIn(c: Connection, table: String, column: String, containerId: String?): Int {
+        val sql = if (containerId == null) {
+            "SELECT COALESCE(MAX(orderIndex), -1) FROM $table WHERE $column IS NULL"
+        } else {
+            "SELECT COALESCE(MAX(orderIndex), -1) FROM $table WHERE $column = ?"
+        }
+        return c.prepareStatement(sql).use { ps ->
+            if (containerId != null) ps.setString(1, containerId)
+            ps.executeQuery().use { rs -> if (rs.next()) rs.getInt(1) else -1 }
+        }
+    }
+
     suspend fun savePage(subjectId: String, page: NotebookPage) = withContext(Dispatchers.IO) {
         db.write { c ->
             upsertPage(c, subjectId, page, order = null)

@@ -81,6 +81,9 @@ class AgentLoop(
             } else emptyList()
 
             val supportsVision = config.imageInput && llm.supportsVision()
+            // 工具附图（截图、笔记图片）只看模型本身有没有视觉：单笔记链路不开放用户附图，
+            // 但工具返回的图片仍应正常注入；无视觉时走文字降级说明，不把 image part 发给不支持的通道。
+            val toolVision = llm.supportsVision()
 
             val systemPrompt = SystemPromptBuilder.build(
                 scope = config.scope,
@@ -157,6 +160,7 @@ class AgentLoop(
                 }
 
                 val pendingImages = mutableListOf<ImageContentPart>()
+                val skippedImageNumbers = mutableListOf<Int>()
                 for (tc in toolCalls) {
                     val toolName = tc.function.name
                     val argsString = tc.function.arguments
@@ -190,10 +194,16 @@ class AgentLoop(
                     }
                     callbacks.onToolCall(toolName, argsString, result)
                     messages.add(ChatMessage(role = "tool", content = result, toolCallId = tc.id))
-                    ToolImageInjection.imageParts(result, images, gson).let(pendingImages::addAll)
+                    if (toolVision) {
+                        ToolImageInjection.imageParts(result, images, gson).let(pendingImages::addAll)
+                    } else {
+                        // 无视觉：不注入 image part，但把编号收集起来给出显式降级说明，绝不静默丢弃
+                        ToolImageInjection.referencedImageNumbers(result, gson).let(skippedImageNumbers::addAll)
+                    }
                 }
                 // 全部 tool 消息追加完再注入图片，避免打断 tool 消息序列
                 ToolImageInjection.appendImages(pendingImages, messages)
+                ToolImageInjection.appendUnsupportedNote(skippedImageNumbers, messages)
                 budget--
 
                 if (budget == 0 && !hasAssessed && total < config.maxTotalIterations) {

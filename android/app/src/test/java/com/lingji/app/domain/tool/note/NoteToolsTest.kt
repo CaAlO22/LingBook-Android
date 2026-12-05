@@ -1,5 +1,6 @@
 package com.lingji.app.domain.tool.note
 
+import com.lingji.agent.image.InMemoryImageStore
 import com.google.gson.JsonObject
 import com.lingji.app.data.repository.SubjectRepository
 import com.lingji.app.domain.model.NotebookPage
@@ -19,7 +20,8 @@ import org.junit.Test
 class NoteToolsTest {
 
     private val repo = mockk<SubjectRepository>()
-    private val tools = NoteTools.create(repo)
+    private val imageStore = InMemoryImageStore()
+    private val tools = NoteTools.create(repo, imageStore)
     private val toolMap = tools.associateBy { it.name }
 
     private val testSubject = Subject(

@@ -93,8 +93,9 @@ kotlin {
 | `global_action` | 系统返回/主页/任务/通知 | back→Alt+Left，home→Win+D，recents→Alt+Tab，notifications→Win+N | 是（枚举相同） |
 | `screenshot` | MediaProjection 截屏 | Robot 截**前台窗口**并压到短边 720px | 是（`wait_ms`，`image_number` 等字段） |
 
-桌面闭环另注册四个同 schema 的笔记工具：`list_subjects`、`list_folders`、`create_subject`、`create_page`
-（实现为桌面 SQLite；TODO 类型暂不支持）。schema 一致性由
+桌面闭环另注册同 schema 的笔记工具：`list_subjects`、`list_folders`、`create_subject`、`create_page`、
+`list_pages`、`get_page`、`get_aggregated_note`、`move_subject_to_folder`、`move_folder_to_folder`
+（实现为桌面 SQLite；TODO 类型暂不支持创建）。schema 一致性由
 `shared/core/src/test/.../WindowsToolSchemaTest.kt` 回归。
 
 ### 文件夹（笔记分组）
@@ -112,7 +113,37 @@ kotlin {
   单笔记作用域不注入这句（那里没有 `list_folders`）。
 - 层级、路径、计数的算法只在 `FolderTreeSupport` 一处，两端调用同一份代码，返回体可逐字节对齐
   （Android `AgentFolderVisibilityTest` 与桌面 `DesktopFolderVisibilityTest` 用同一组数据互为 golden）。
-- 只做读取：新建 / 移动 / 删除文件夹仍只在界面里，`create_subject` 不会把笔记放进文件夹。
+- 移动是 agent 能做的唯一结构改动：`move_subject_to_folder`（笔记进文件夹 / 移回根目录）与
+  `move_folder_to_folder`（改父级 / 移回顶层）。新建 / 重命名 / 删除文件夹仍只在界面里。
+- 移动的规则与返回体只在 `MoveSupport` 一处：目标 id 为空串等价于不传（回根目录 / 顶层），
+  目标不存在、移进自己、移进自己的子孙（成环）都在写库之前返回 `OBJECT_NOT_FOUND` /
+  `INVALID_PARAMETER`，绝不静默 no-op（安卓仓储层的 `moveFolderToFolder` 原本对成环只是 `return`）。
+  成功返回 `{success, subject_id|folder_id, location, [folder_id|parent_id]}`，`location` 是可读路径。
+- 移动只改 `folderId` / `parentId` / `orderIndex` 与 `updatedAt`，行不删不建，所以云同步按
+  `updatedAt` 上推 upsert 即可，**不写墓碑**（墓碑只代表删除）；正文与图片资产不受影响。
+- 落点序号两端都是「容器内 `MAX(orderIndex) + 1`」（移动行自身先改了归属，会被数进去一次，与安卓
+  `nextOrderIndex` 同口径）。但**展示方向不一致是历史遗留**：安卓首页 `sortedByDescending { orderIndex }`
+  （`SubjectUiState.kt`）显示在最前，桌面读库是 `ORDER BY orderIndex` 升序显示在最后。
+  因此工具描述里不承诺「排到最前」，只说改归属与排序；真要统一，得先统一两端的排序方向。
+
+### 读取类工具的图片（多模态）
+
+笔记正文里的图片一直是内联 `![alt](data:image/...;base64,...)`，但 `get_page` /
+`get_aggregated_note` 过去走 `stripDataImages`，模型只看到「[图片1]」这种文字，永远看不到像素。
+现在的口径（`shared/agent/tool/NoteImageSupport.kt`，两端共用）：
+
+- 图片按出现顺序整张存入对话 `ImageStore`，正文替换成 `[图片#编号]`，编号写进返回体的
+  `image_numbers`（+ 超量时的 `image_omitted`），由 `AgentLoop` 的 `ToolImageInjection`
+  在这一批 tool 消息之后追加成多模态 user 消息。
+- 单次结果最多注入 `MAX_IMAGES_PER_RESULT = 4` 张；超出的整张不注入、正文标
+  `[图片N·未注入]` 并计入 `image_omitted`——**永远不会出现截断的图片数据**（一张要么完整、要么不给）。
+- 模型/通道不支持视觉时（`AgentLlm.supportsVision() == false`）不再注入 image part，
+  改由 `ToolImageInjection.appendUnsupportedNote` 追加一条「工具附图说明：……未附加图片内容」，
+  模型知道这里有图但没看到，不会编造图片内容。用户自己发图的降级仍走 `config.imageInput` 那条分支。
+- `load_workflow` 同理：节点图示先经 `WorkflowAssetStore.read` 把 `lingji://img/...` 资产引用还原成
+  完整 data URI（读不到就标 `〔图示N·未附图〕`），再入册；旧内联 data URI 直接复用。
+- 搜索类工具（`search_pages` / `search_notes` 摘要）仍然只给文字：一次搜索可能命中十几页，
+  逐页附图会把上下文挤爆，需要看图时让模型对具体页面调 `get_page`。
 
 ## 工作流协议
 

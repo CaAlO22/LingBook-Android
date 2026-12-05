@@ -163,7 +163,7 @@ class DesktopAgentRunner(
 ) {
 
     fun tools(): ToolProvider =
-        SimpleToolRegistry(WindowsTools.create(executor, imageStore, settings) + DesktopNoteTools.create(notes) + searchTools())
+        SimpleToolRegistry(WindowsTools.create(executor, imageStore, settings) + DesktopNoteTools.create(notes, imageStore) + searchTools())
 
     /**
      * 搜索路径二的 `web_search` 工具（与安卓端同一个共享实现）。
@@ -200,7 +200,7 @@ class DesktopAgentRunner(
         includeWorkflows: Boolean = false,
     ) {
         val registered = WindowsTools.create(executor, imageStore, settings) +
-            DesktopNoteTools.create(notes) +
+            DesktopNoteTools.create(notes, imageStore) +
             // 调用方自己塞了同名工具时以调用方为准，避免注册出两个 web_search。
             searchTools().filter { tool -> extraTools.none { it.name == tool.name } } +
             extraTools

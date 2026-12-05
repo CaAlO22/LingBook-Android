@@ -99,6 +99,20 @@ class WindowsToolSchemaTest {
 
         assertEquals(listOf("content", "subject_id", "title"), props("create_page"))
         assertEquals(listOf("subject_id"), required("create_page"))
+
+        // 移动类工具：与手机端 FolderTools 同名同参（返回体在 DesktopMoveAndImageTest 里逐字节比对）
+        assertEquals(listOf("subject_id", "target_folder_id"), props("move_subject_to_folder"))
+        assertEquals(listOf("subject_id"), required("move_subject_to_folder"))
+        assertEquals(listOf("folder_id", "target_folder_id"), props("move_folder_to_folder"))
+        assertEquals(listOf("folder_id"), required("move_folder_to_folder"))
+
+        // 页面读取类工具：手机端早已注册，桌面补齐后参数必须一致
+        assertEquals(listOf("subject_id"), props("list_pages"))
+        assertEquals(listOf("subject_id"), required("list_pages"))
+        assertEquals(listOf("page_id", "page_index", "page_title", "subject_id"), props("get_page"))
+        assertEquals(listOf("subject_id"), required("get_page"))
+        assertEquals(listOf("subject_id"), props("get_aggregated_note"))
+        assertEquals(listOf("subject_id"), required("get_aggregated_note"))
     }
 
     @Test
