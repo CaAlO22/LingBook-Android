@@ -12,7 +12,8 @@ package com.lingji.app.data.phone
  * 2) **帧供给**：屏幕没有变化时 SurfaceFlinger 根本不会给镜像虚拟屏排新帧，
  *    `acquireLatestImage()` 就返回 null。这**不是采集坏了**——授权、投影、前台服务、
  *    通知栏全都还在。把它当失败抛给工具层，正是用户看到的「明明授权过，新对话读屏失败」。
- *    所以要：能用上一帧兜底就兜底，兜不住才重绑 Surface，重绑也救不回来才算会话已死。
+ *    所以要：能用上一帧兜底就兜底，同时把重绑当成「镜像还通不通」的探针——
+ *    探针连续探不到帧才判会话已死，而不是把同一张旧帧一直当成现状回给模型。
  *
  * 这里只做决策、不碰任何 Android API：服务侧把可观测事实填进 [CaptureSnapshot]，
  * 策略返回 [CaptureAction]，由 ScreenCaptureService / ScreenCaptureManager 落地执行。
@@ -31,21 +32,34 @@ object ScreenCaptureSessionPolicy {
     /**
      * 重绑 Surface 最多几次；用完仍然一帧都拿不到，才认定送帧通路已坏。
      *
-     * 有上限是因为每次都是一次真实的显示事务，不能每轮取帧都下一次。
+     * 每一次重绑同时也是一次**送帧探针**：挂上全新 Surface 后 SurfaceFlinger 必然重新合成一帧，
+     * 画面静止的健康会话会立刻回帧、计数归零；连着几次重绑都探不到帧，才是镜像真断了。
+     * 上限配合 [HEAL_COOLDOWN_MS] 节流，不会每轮取帧都下显示事务。
      */
-    const val MAX_SURFACE_HEAL_ATTEMPTS = 2
+    const val MAX_SURFACE_HEAL_ATTEMPTS = 3
 
     /**
-     * 兜底帧新鲜到这个程度时不重绑：静止屏幕本就没有新帧，没必要动显示事务。
-     * 只有「一直没新帧、手上的画面又已经老了 30 秒」才值得怀疑镜像通路断了。
+     * 两次重绑之间的最小间隔，由服务侧把关。
+     *
+     * 取帧本身可能一秒钟被调好几次（模型连着截图），没有间隔会把重绑当成廉价轮询，
+     * 每次都往显示子系统压一次事务。
      */
-    const val MIN_RETAINED_AGE_MS_FOR_HEAL = 30_000L
+    const val HEAL_COOLDOWN_MS = 1_000L
 
     /**
-     * 兜底帧老到这种程度、且重绑也已用尽：判定镜像真的断了。
-     * 助理在反复要画面却十分钟拿不到一帧新内容，继续回旧画面比让用户重新点一次同意更危险。
+     * 兜底帧老到多久，就该按「画面可能已停更」而不是「画面没变化」对待。
+     * 模型措辞与 `stale` 标记都以此为准。
      */
-    const val MAX_RETAINED_AGE_MS_BEFORE_DEATH = 600_000L
+    const val STALE_RETAINED_MS = 10_000L
+
+    /**
+     * 重绑也用尽、且手上的画面已经老到这个程度：判定镜像真的断了。
+     *
+     * 3.3.0 这里是 600 秒——助理拿着一张十分钟前的旧画面继续点击，正是用户看到的
+     * 「读屏读出来的一直是刚授权时那个界面」。重绑既然探不到新帧，就说明不是屏幕静止而是断流，
+     * 早点报错让用户重新点一次同意，比继续把旧画面当成现状安全得多。
+     */
+    const val MAX_RETAINED_AGE_MS_BEFORE_DEATH = 20_000L
 
     /** 没有兜底帧的哨兵值（有帧时这里是它的年龄）。 */
     const val NO_RETAINED_FRAME = -1L
@@ -63,6 +77,7 @@ object ScreenCaptureSessionPolicy {
      * @param everAuthorized 本进程内曾成功建立过投影会话；用来区分「从没开过」和「开过但已失效」
      * @param retainedAgeMs 手上上一帧的年龄；[NO_RETAINED_FRAME] 表示没有可兜底的帧
      * @param surfaceHealAttempts 已经重绑过几次 Surface
+     * @param msSinceLastHeal 距上一次重绑过了多久；从没重绑过时给一个大值
      */
     data class CaptureSnapshot(
         val serviceRunning: Boolean = false,
@@ -74,7 +89,8 @@ object ScreenCaptureSessionPolicy {
         val freshTokenAvailable: Boolean = false,
         val everAuthorized: Boolean = false,
         val retainedAgeMs: Long = NO_RETAINED_FRAME,
-        val surfaceHealAttempts: Int = 0
+        val surfaceHealAttempts: Int = 0,
+        val msSinceLastHeal: Long = Long.MAX_VALUE
     ) {
         /** 手上是否还留着同一显示代次、可用于兜底的上一帧。 */
         fun hasRetainedFrame(): Boolean = retainedAgeMs >= 0
@@ -103,14 +119,16 @@ object ScreenCaptureSessionPolicy {
         snapshot.serviceRunning && !snapshot.projectionStopped && snapshot.frameSourceReady
 
     /**
-     * 送帧通路是否已经坏到救不回来：连续取空、重绑也用尽，而且手上要么没有兜底帧，
+     * 送帧通路是否已经坏到救不回来：连续取空、重绑探针也用尽，而且手上要么没有兜底帧，
      * 要么兜底帧已经老得不能再当「当前画面」用。
      *
-     * 有新鲜兜底帧时不算死——屏幕静止本就没有新帧，据此判死会把正常会话变成反复要授权。
+     * 新鲜兜底帧 + 重绑还没用尽时不算死：屏幕静止本就没有新帧，据此判死会把正常会话
+     * 变成反复要授权。但**重绑一次都探不到帧**就不是静止能解释的现象了，此时继续回旧帧
+     * 只会让助理按一张早已不在屏幕上的画面操作。
      */
     fun isSurfaceDead(snapshot: CaptureSnapshot): Boolean =
-        snapshot.surfaceHealAttempts >= MAX_SURFACE_HEAL_ATTEMPTS &&
-            snapshot.consecutiveMisses >= MISSES_BEFORE_SURFACE_HEAL &&
+        snapshot.consecutiveMisses >= MISSES_BEFORE_SURFACE_HEAL &&
+            snapshot.surfaceHealAttempts >= MAX_SURFACE_HEAL_ATTEMPTS &&
             (snapshot.retainedAgeMs < 0 ||
                 snapshot.retainedAgeMs >= MAX_RETAINED_AGE_MS_BEFORE_DEATH)
 
@@ -130,13 +148,16 @@ object ScreenCaptureSessionPolicy {
      * 被当场 close 掉时，投影与前台服务都还活着（通知栏照旧，用户认为「权限还在」），
      * 镜像却再也不往我们的 Surface 送帧。重绑只换帧来源，不改尺寸也不涨显示代次，
      * 所以兜底帧继续有效、用户完全无感，是比直接要授权便宜得多的救法。
+     *
+     * **不看兜底帧新不新鲜**：3.3.0 原先要求旧帧至少老了 30 秒才重绑，于是「刚授权完就断流」
+     * 这段时间里每次取帧都只会把同一张授权界面回给模型——既不报错也不探针，正好是用户报的现象。
+     * 重绑本身开销只有一次 binder 调用，频率由 [msSinceLastHeal] 与 [HEAL_COOLDOWN_MS] 把关。
      */
     fun shouldHealSurface(snapshot: CaptureSnapshot): Boolean {
         if (!isSessionLive(snapshot)) return false
         if (snapshot.surfaceHealAttempts >= MAX_SURFACE_HEAL_ATTEMPTS) return false
-        if (snapshot.consecutiveMisses < MISSES_BEFORE_SURFACE_HEAL) return false
-        return snapshot.retainedAgeMs < 0 ||
-            snapshot.retainedAgeMs >= MIN_RETAINED_AGE_MS_FOR_HEAL
+        if (snapshot.msSinceLastHeal < HEAL_COOLDOWN_MS) return false
+        return snapshot.consecutiveMisses >= MISSES_BEFORE_SURFACE_HEAL
     }
 
     /**
@@ -145,6 +166,18 @@ object ScreenCaptureSessionPolicy {
      */
     fun shouldRetainFrame(snapshot: CaptureSnapshot): Boolean =
         snapshot.hasRetainedFrame() && isSessionUsable(snapshot)
+
+    /**
+     * 兜底帧是否已经老到不能当成「当前画面」。
+     *
+     * 工具层据此改口：不能对模型说「画面确实没变化」，只能说「采集这一阵没送新帧，
+     * 画面可能已经不在那儿了」，并带上 `stale` 让模型改用控件树复核。
+     */
+    fun isRetainedFrameStale(snapshot: CaptureSnapshot): Boolean =
+        snapshot.retainedAgeMs >= STALE_RETAINED_MS
+
+    /** 同一判断的裸值形式，供只有帧龄、没有快照的调用方（截图工具）使用。 */
+    fun isRetainedFrameStale(retainedAgeMs: Long): Boolean = retainedAgeMs >= STALE_RETAINED_MS
 
     /** 核心决策：拿到一份事实，返回该做什么。 */
     fun actionFor(snapshot: CaptureSnapshot): CaptureAction = when {

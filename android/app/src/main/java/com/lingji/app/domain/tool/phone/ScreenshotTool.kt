@@ -2,6 +2,7 @@ package com.lingji.app.domain.tool.phone
 
 import com.google.gson.JsonObject
 import com.lingji.app.data.phone.ScreenCaptureManager
+import com.lingji.app.data.phone.ScreenCaptureSessionPolicy
 import com.lingji.app.data.repository.SettingsRepository
 import com.lingji.app.domain.provider.ProviderRegistry
 import com.lingji.app.domain.tool.Tool
@@ -30,7 +31,8 @@ class ScreenshotTool(
             "仅在 get_screen 的控件树无法反映界面内容（游戏、画布、复杂 WebView）时使用；普通界面优先 get_screen。" +
             "点击/滑动/返回可能触发界面切换或加载：需要确认跳转结果时，用 wait_ms 延迟 1000~2000ms 再截图；" +
             "若画面仍是旧的，加大 wait_ms 重拍，确认画面确实未变化前不要重复点击。" +
-            "屏幕没有变化时系统本就不会产生新帧，此时会返回同一帧并在结果里标注 from_cache，这不是失败。" +
+            "屏幕没有变化时系统本就不会产生新帧，此时会返回同一帧并在结果里标注 from_cache，这不是失败；" +
+            "但标注 stale=true 时说明采集已经很久没送新帧，这张图可能早已不是当前画面，必须用 get_screen 复核。" +
             "需要视觉模型与用户屏幕捕获授权。截图内容会发送给当前 AI 模型，涉及隐私界面先征得用户同意。" +
             "看到截图后，用 click 的 x/y 坐标点击（坐标按这张截图的像素，工具会自动换算成屏幕坐标）。"
 
@@ -62,11 +64,18 @@ class ScreenshotTool(
         // 信息岛：整步延时 = 等待页面加载 + 取帧压缩，AI 岛据此显示「截屏延时」
         val elapsedMs = System.currentTimeMillis() - startedAt
         val number = imageStore.addImages(listOf(frame.dataUri)).first()
-        // 屏幕没变化时取不到新帧，服务会把上一帧原样回传：这不是失败，别重拍、更别改点别的。
-        val cacheNote = if (frame.fromCache) {
-            "画面自上次截图后没有变化，本次返回的是 ${frame.frameAgeMs / 1000} 秒前的同一帧（同一显示代次，坐标仍然有效），" +
-                "不必重复截图；若你刚做过点击/滑动却仍是同一帧，说明界面确实没跳转。"
-        } else ""
+        // 屏幕没变化时取不到新帧，服务会把上一帧原样回传。但「没新帧」有两种完全不同的原因，
+        // 措辞必须分开：画面确实静止（可以信这张图），还是采集已经不再送帧（这张图不能当现状）。
+        val stale = frame.fromCache && ScreenCaptureSessionPolicy.isRetainedFrameStale(frame.frameAgeMs)
+        val cacheNote = when {
+            !frame.fromCache -> ""
+            stale -> "本次没有取到新帧，返回的是 ${frame.frameAgeMs / 1000} 秒前的同一帧，" +
+                "且这段时间系统一直没有再送帧——画面可能早就切换了，不能当成当前屏幕。" +
+                "别按这张图的坐标点击：先改用 get_screen 读控件树核对现状，" +
+                "仍对不上就提醒用户屏幕共享可能已被系统收回、需要在弹窗里重新点「开始捕获」。"
+            else -> "画面自上次截图后没有变化，本次返回的是 ${frame.frameAgeMs / 1000} 秒前的同一帧" +
+                "（同一显示代次，坐标仍然有效），不必重复截图。"
+        }
         return buildJsonObject {
             "success" to true
             "image_number" to number
@@ -76,6 +85,8 @@ class ScreenshotTool(
             "capture_ms" to frame.captureMs
             "from_cache" to frame.fromCache
             "frame_age_ms" to frame.frameAgeMs
+            // 陈旧兜底帧：模型必须把它当「来历不明的旧画面」，不能当现状
+            "stale" to stale
             "note" to "截图已压缩为 ${frame.imageWidth}x${frame.imageHeight} 并作为图片#$number 附在下一条消息中；" +
                 "本次截屏耗时 ${elapsedMs}ms（等待 ${waitMs}ms，取帧压缩 ${frame.captureMs}ms）；" +
                 cacheNote +
