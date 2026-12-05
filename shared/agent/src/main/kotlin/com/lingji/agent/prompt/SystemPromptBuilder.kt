@@ -87,6 +87,7 @@ object SystemPromptBuilder {
         when (scope) {
             Scope.GLOBAL -> {
                 append("当前对话可以访问用户的所有笔记，subject_id 需根据上下文或通过 list_subjects / summarize_all_notes 获取。")
+                append("用户说的「文件夹／分组」是应用内的笔记分组，先 list_folders 拿层级，再按 list_subjects 返回的 folder_id 对应到具体笔记。")
                 append("完整的历史对话可用 list_conversations / get_conversation 回看。")
                 append("\n\n").append(device.rules)
                 append("\n\n").append(device.visualRules)

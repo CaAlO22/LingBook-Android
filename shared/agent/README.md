@@ -19,6 +19,7 @@
 | `loop` | `AgentLoop` + `AgentRunConfig` / `AgentCallbacks`、评审（`AgentLoopAssessor`）、`SubagentTool`、工具图片注入 |
 | `computeruse` | 跨端点击体系：`ClickTool` / `PreClickTool` + `PointerDevice` 平台适配接口 |
 | `llm` | OpenAI 兼容的 Chat 数据模型、`Sanitize` 输出净化 |
+| `tool` | `Tool` 协议与 schema DSL、统一错误码，以及跨端共用的文件夹解析 `FolderTreeSupport` |
 | `image` | `ImageStore` / `InMemoryImageStore`（会话图片，编号引用） |
 
 ## 接入方式
@@ -92,9 +93,26 @@ kotlin {
 | `global_action` | 系统返回/主页/任务/通知 | back→Alt+Left，home→Win+D，recents→Alt+Tab，notifications→Win+N | 是（枚举相同） |
 | `screenshot` | MediaProjection 截屏 | Robot 截**前台窗口**并压到短边 720px | 是（`wait_ms`，`image_number` 等字段） |
 
-桌面闭环另注册三个同 schema 的笔记工具：`list_subjects`、`create_subject`、`create_page`
+桌面闭环另注册四个同 schema 的笔记工具：`list_subjects`、`list_folders`、`create_subject`、`create_page`
 （实现为桌面 SQLite；TODO 类型暂不支持）。schema 一致性由
 `shared/core/src/test/.../WindowsToolSchemaTest.kt` 回归。
+
+### 文件夹（笔记分组）
+
+`folders` 是两端的一等业务实体（`id / name / parentId / orderIndex`，支持嵌套），但 agent 侧曾经
+完全不暴露它：`list_subjects` 只吐扁平列表，也没有任何文件夹工具，用户问「X 文件夹里有什么」必然答不出。
+现在的口径：
+
+- `list_folders`（两端同名同参，零必填参数）返回深度优先的层级表：`id / name / path / parent_id`
+  （顶层不带）`/ note_count / subfolder_count / depth`。
+- `list_subjects` 与 `get_subject` 在笔记有归属时额外返回 `folder_id / folder_name`。
+- 悬空引用（`folderId` / `parentId` 指向已删除的文件夹）一律回落成「无归属 / 顶层」，
+  与 `SubjectUiState.homeItems` 的展示口径一致，避免 agent 报出用户点不到的层级。
+- 全局作用域的提示词会点一句「用户说的文件夹是应用内分组，先 `list_folders` 再按 `folder_id` 对齐」；
+  单笔记作用域不注入这句（那里没有 `list_folders`）。
+- 层级、路径、计数的算法只在 `FolderTreeSupport` 一处，两端调用同一份代码，返回体可逐字节对齐
+  （Android `AgentFolderVisibilityTest` 与桌面 `DesktopFolderVisibilityTest` 用同一组数据互为 golden）。
+- 只做读取：新建 / 移动 / 删除文件夹仍只在界面里，`create_subject` 不会把笔记放进文件夹。
 
 ## 工作流协议
 

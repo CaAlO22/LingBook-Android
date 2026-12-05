@@ -5,6 +5,7 @@ import com.lingji.agent.llm.ChatMessage
 import com.lingji.agent.loop.AgentCallbacks
 import com.lingji.core.agent.desktop.DesktopAgentRunner
 import com.lingji.core.agent.desktop.DesktopNoteStore
+import com.lingji.core.agent.desktop.NoteFolder
 import com.lingji.core.agent.desktop.NotePage
 import com.lingji.core.agent.desktop.NoteSubject
 import com.lingji.core.model.AISettings
@@ -30,6 +31,7 @@ class DesktopConversationRuntimeTest {
             return NoteSubject("test-id", title, type)
         }
         override suspend fun createPage(subjectId: String, title: String, content: String): NotePage? = null
+        override suspend fun listFolders() = emptyList<NoteFolder>()
     }
 
     private fun response(delta: String) = MockResponse().setHeader("Content-Type", "text/event-stream")

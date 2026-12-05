@@ -11,6 +11,7 @@ import com.lingji.app.domain.tool.Tool
 import com.lingji.app.domain.tool.ToolErrorCode
 import com.lingji.app.domain.tool.buildJsonArray
 import com.lingji.app.domain.tool.buildJsonObject
+import com.lingji.app.domain.tool.folder.FolderTree
 import com.lingji.app.domain.tool.missingParameter
 import com.lingji.app.domain.tool.paramInt
 import com.lingji.app.domain.tool.paramString
@@ -31,7 +32,9 @@ object SubjectTools {
 
     private class ListSubjects(private val repo: SubjectRepository) : Tool {
         override val name = "list_subjects"
-        override val description = "列出所有笔记的 id、标题和类型（NOTEBOOK / FRAGMENT / TODO）。TODO 笔记额外返回 repeat 与 repeat_label（整篇待办列表的重复档位），" +
+        override val description = "列出所有笔记的 id、标题和类型（NOTEBOOK / FRAGMENT / TODO），" +
+            "笔记在首页被放进文件夹时额外返回 folder_id / folder_name（悬空归属不带这两个字段，与首页回落一致），" +
+            "要还原完整层级再用 list_folders。TODO 笔记额外返回 repeat 与 repeat_label（整篇待办列表的重复档位），" +
             "可据此判断哪篇是每日重置、哪篇是一次性。拿到标题后，其它工具可直接用 subject_title 按标题定位，不必复述长 id。" +
             "三种类型存储互不相通：NOTEBOOK 用 page 工具管理页面，FRAGMENT 用 fragment 工具管理碎片/聚合笔记，TODO 用 todo 工具管理待办项；工具与类型不匹配会被拒绝。"
         override val parameters = buildJsonObject {
@@ -40,12 +43,19 @@ object SubjectTools {
         }
         override suspend fun execute(params: JsonObject): String {
             val subjects = repo.getAllSubjects().first()
+            val foldersById = FolderTree.index(repo.getAllFolders().first())
             return buildJsonArray {
                 for (s in subjects) {
                     +buildJsonObject {
                         "id" to s.id
                         "title" to s.title
                         "type" to s.type.name
+                        // 文件夹归属：此前工具层只吐扁平列表，用户按文件夹提问时 agent 无从对应
+                        val folder = FolderTree.parentOf(s.folderId, foldersById)
+                        if (folder != null) {
+                            "folder_id" to folder.id
+                            "folder_name" to folder.name
+                        }
                         if (s.type == SubjectType.TODO) {
                             "repeat" to s.todoRepeat.type.name
                             "repeat_label" to TodoRepeatSupport.label(s.todoRepeat)
@@ -58,7 +68,8 @@ object SubjectTools {
 
     private class GetSubject(private val repo: SubjectRepository) : Tool {
         override val name = "get_subject"
-        override val description = "获取指定笔记的概览信息：标题、类型、页面数、碎片数、待办项数；TODO 笔记还会返回 repeat（整篇重复规则，含是否自动重置、当前周期起点）。也可用 subject_title 按标题定位。" +
+        override val description = "获取指定笔记的概览信息：标题、类型、页面数、碎片数、待办项数，以及它所在文件夹的 folder_id / folder_name（无归属或归属已删除时不带）；" +
+            "TODO 笔记还会返回 repeat（整篇重复规则，含是否自动重置、当前周期起点）。也可用 subject_title 按标题定位。" +
             "按类型选工具：NOTEBOOK 用 page 工具，FRAGMENT 用 fragment 工具，TODO 用 todo 工具，三类存储互不相通。"
         override val parameters = buildJsonObject {
             "type" to "object"
@@ -70,10 +81,15 @@ object SubjectTools {
         override suspend fun execute(params: JsonObject): String {
             val id = params.paramString("subject_id") ?: return missingParameter("subject_id")
             val s = repo.getSubjectByIdOnce(id) ?: return subjectNotFound(id)
+            val folder = FolderTree.parentOf(s.folderId, FolderTree.index(repo.getAllFolders().first()))
             return buildJsonObject {
                 "id" to s.id
                 "title" to s.title
                 "type" to s.type.name
+                if (folder != null) {
+                    "folder_id" to folder.id
+                    "folder_name" to folder.name
+                }
                 "page_count" to (s.pages?.size ?: 0)
                 "fragment_count" to (s.fragments.size + s.unmergedFragments.size)
                 "todo_count" to s.todoItems.size
