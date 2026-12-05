@@ -16,6 +16,7 @@ import com.lingji.app.data.db.entities.HomeMessageEntity
 import com.lingji.app.data.db.entities.SayCandidateEntity
 import com.lingji.app.data.reminder.NoticeScheduler
 import com.lingji.app.data.repository.SettingsRepository
+import com.lingji.app.domain.dream.ChatFreshnessPolicy
 import com.lingji.app.domain.dream.DndPolicy
 import com.lingji.app.domain.memory.MemoryPolicy
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -105,11 +106,23 @@ class SayDeliveryCoordinator @Inject constructor(
             disableChatCandidates(now)
             return
         }
-        val candidate = candidateDao.getAllOnce()
+        val pool = candidateDao.getAllOnce()
             .filter { it.level == "chat" && it.status == "POOL" && it.deliverAt <= now && it.expiresAt > now }
+        // 投递前时效闸门：闹钟被 Doze / ROM 后台清理压到几小时后，池里躺着的还是按旧时刻写的口吻
+        // （凌晨 1 点的「还在熬」被早上 9 点半推出去）。迟到的直接作废，绝不照发旧文案。
+        val (stale, fresh) = pool.partition { ChatFreshnessPolicy.isStale(it.deliverAt, now) }
+        stale.forEach { voidAndCancel(it, now) }
+        val candidate = fresh
             .maxWithOrNull(compareBy<SayCandidateEntity> { it.score }.thenBy { it.createdAt })
         if (candidate == null) {
-            noticeDao.updateStatus(notice.id, "done", "没有到期候选", now)
+            noticeDao.updateStatus(
+                notice.id, "done",
+                if (stale.isEmpty()) "没有到期候选"
+                else "候选迟到作废（比计划发言时刻晚 ${
+                    ChatFreshnessPolicy.lateness(stale.minOf { it.deliverAt }, now) / 60_000
+                } 分钟）",
+                now
+            )
             scheduleNextChatLocked(now)
             return
         }
@@ -140,7 +153,9 @@ class SayDeliveryCoordinator @Inject constructor(
             id = candidate.id,
             status = "BLOCKED",
             noticeId = retryId,
-            deliverAt = retryAt,
+            // 保留模型请求的发言时刻作为时效锚点；重试时刻只写在 notice.triggerAt 里。
+            // 早先把 retryAt 覆盖进 deliverAt，会让迟到多少永远算不出来。
+            deliverAt = candidate.deliverAt,
             blockedDay = dateFormat.format(Date(now)),
             updatedAt = now
         )
@@ -180,7 +195,12 @@ class SayDeliveryCoordinator @Inject constructor(
             return
         }
         val settings = settingsRepository.getSettingsOnce()
-        if (!settings.dreamEnabled || !settings.chatSayEnabled || isDndActive(settings, now) || candidate.expiresAt <= now) {
+        // 重试闹钟同样会被 Doze 压后：闹钟落在免打扰结束之后、但已比计划发言时刻晚很多时，
+        // 这条按旧时刻写的口吻就作废（voidAndCancel 里会把 BLOCKED 时预占的额度还回去）。
+        val stale = ChatFreshnessPolicy.isStale(candidate.deliverAt, now)
+        if (!settings.dreamEnabled || !settings.chatSayEnabled || isDndActive(settings, now) ||
+            candidate.expiresAt <= now || stale
+        ) {
             voidAndCancel(candidate, now)
         } else {
             // 额度已在 BLOCKED 时预留；这里只负责最终投递。
@@ -190,7 +210,12 @@ class SayDeliveryCoordinator @Inject constructor(
             )
             if (conversationId != null) scheduler.notifyProactive(urgent = false, text = candidate.content, conversationId = conversationId)
         }
-        noticeDao.updateStatus(notice.id, "done", null, now)
+        noticeDao.updateStatus(
+            notice.id, "done",
+            if (stale) "重试迟到作废（比计划发言时刻晚 ${ChatFreshnessPolicy.lateness(candidate.deliverAt, now) / 60_000} 分钟）"
+            else null,
+            now
+        )
         scheduleNextChatLocked(now)
     }
 
@@ -212,11 +237,19 @@ class SayDeliveryCoordinator @Inject constructor(
         val now = System.currentTimeMillis()
         val settings = settingsRepository.getSettingsOnce()
         val candidate = candidateDao.getById(notice.id)
+        val lateMinutes = candidate?.takeIf {
+            ChatFreshnessPolicy.isStale(it.deliverAt, now, ChatFreshnessPolicy.URGENT_GRACE_MS)
+        }?.let { ChatFreshnessPolicy.lateness(it.deliverAt, now) / 60_000 }
         if (!settings.dreamEnabled || !settings.urgentSayEnabled || candidate == null ||
-            candidate.status != "SCHEDULED" || candidate.expiresAt <= now
+            candidate.status != "SCHEDULED" || candidate.expiresAt <= now || lateMinutes != null
         ) {
             if (candidate != null && candidate.status in ACTIVE_STATUSES) voidAndCancel(candidate, now)
-            noticeDao.updateStatus(notice.id, "done", "紧急消息已关闭或过期", now)
+            noticeDao.updateStatus(
+                notice.id, "done",
+                if (lateMinutes != null) "紧急消息迟到作废（比计划时刻晚 $lateMinutes 分钟）"
+                else "紧急消息已关闭或过期",
+                now
+            )
             return
         }
         val conversationId = appendProactive(candidate, "URGENT", "URGENT", now)
@@ -268,13 +301,16 @@ class SayDeliveryCoordinator @Inject constructor(
         candidateDao.getAllOnce().filter { it.status == "BLOCKED" }.forEach { candidate ->
             when {
                 candidate.expiresAt <= now -> voidAndCancel(candidate, now)
+                // 免打扰结束（或应用回到前台）时早已错过发言时刻：不补发旧口吻，直接作废并归还额度
+                ChatFreshnessPolicy.isStale(candidate.deliverAt, now) -> voidAndCancel(candidate, now)
                 !settings.dreamEnabled -> voidAndCancel(candidate, now)
                 dndActive -> Unit
                 else -> {
                     val retryAt = now + DndPolicy.randomDelayMillis()
                     val retryId = "$RETRY_PREFIX${candidate.id}"
+                    // deliverAt 保持模型请求的发言时刻，重试时刻只进 notice.triggerAt
                     candidateDao.updateState(
-                        candidate.id, "RETRY_WAIT", retryId, retryAt, candidate.blockedDay, now
+                        candidate.id, "RETRY_WAIT", retryId, candidate.deliverAt, candidate.blockedDay, now
                     )
                     val retry = AgentNoticeEntity(
                         id = retryId,
@@ -353,7 +389,11 @@ class SayDeliveryCoordinator @Inject constructor(
             scheduler.cancel("$MIDNIGHT_PREFIX$id")
             noticeDao.updateStatus("$MIDNIGHT_PREFIX$id", "cancelled", "候选已作废", now)
         }
-        candidateDao.voidCandidate(candidate.id, now)
+        // blockedDay 只在 BLOCKED（免打扰拦截）时写入，等价于「这条候选已预占了当日闲聊额度」。
+        // 作废成功才归还，避免迟到丢弃把用户当天唯一的闲聊机会白白吃掉；voidCandidate 带状态守卫，
+        // 重复作废影响 0 行，因此不会二次退还。
+        val voided = candidateDao.voidCandidate(candidate.id, now)
+        if (voided == 1) candidate.blockedDay?.let { stateDao.releaseChatQuota(it) }
     }
 
     private fun isDndActive(settings: com.lingji.app.domain.model.AISettings, now: Long): Boolean {

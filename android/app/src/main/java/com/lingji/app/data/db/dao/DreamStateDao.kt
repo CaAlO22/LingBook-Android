@@ -28,6 +28,14 @@ interface DreamStateDao {
     @Query("UPDATE dream_state SET chatUsed = chatUsed + 1 WHERE id = 1 AND quotaDate = :date AND chatUsed < chatQuota")
     suspend fun consumeChatQuota(date: String): Int
 
+    /**
+     * 归还被拦截时预占的额度：候选最终没有说出口（免打扰结束后已迟到作废等）时把它退回来，
+     * 否则用户当天唯一一次闲聊机会会被一条永远发不出去的消息吃掉。
+     * 只退还同一天的占用（跨零点后额度本就重置），且不会减成负数。
+     */
+    @Query("UPDATE dream_state SET chatUsed = chatUsed - 1 WHERE id = 1 AND quotaDate = :date AND chatUsed > 0")
+    suspend fun releaseChatQuota(date: String): Int
+
     @Query("UPDATE dream_state SET lastImportanceAt = :at WHERE id = 1")
     suspend fun updateImportanceAt(at: Long)
 
