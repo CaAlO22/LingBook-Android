@@ -138,11 +138,16 @@ enum class APIProvider { OPENAI, DOUBAO, XIAOMI, NEWPROVIDER }
 - 版本号格式：`major.minor.patch`（如 `1.3.0`）
 - `versionName` 和 `versionCode` 在 `app/build.gradle.kts` 中定义
 - `versionCode` 每次发布递增（整数）
+- **递增哪一位由本次更新内容决定**：
+  - 本次有**新功能添加**：递增第二位版本号（minor），例如 `3.2.0 → 3.3.0`。
+  - 本次**只有问题修复或体验优化**：递增第三位版本号（patch），例如 `3.3.0 → 3.3.1`。
+  - 第一位主版本号（major）在没有用户明确指令前**不得变更**。
+- **版本号由 agent 根据本次更新内容自行判断和维护**，用户不需要指定或记忆版本号。
 
 ### 发布流程
 
 1. **代码提交**：所有变更必须先提交到 `main` 分支
-2. **版本号更新**：在 `app/build.gradle.kts` 中更新 `versionName` 和 `versionCode`
+2. **版本号更新**：版本号按上文「版本号管理」的规则确定（新功能进 minor，仅修复/优化进 patch，major 不动；由 agent 判断，不需要用户指定），再在 `app/build.gradle.kts` 中更新 `versionName` 和 `versionCode`
 3. **写入本版更新日志（必须，由 agent 完成）**：应用内「设置 → 应用 → 历代更新日志」显示的是随包内置的数据，发版前必须把本版内容写进去，否则用户装上新版却看不到本版的更新说明。
    - 通读 `git log v{上一版}..HEAD` 以及本版尚未提交的改动，把**用户可感知**的变化写进 `docs/changelog/current.md`：
      - 顶部一级标题 `# {versionName}`（版本号必须与 `build.gradle.kts` 一致）

@@ -300,6 +300,8 @@ java -cp ... com.lingji.desktop.MainKt --agent-task --data <新目录> \
 
 ## 部署流程
 
+> 发版规范（版本号递增规则、更新日志、打 tag、GitHub/Gitee Release）以 `android/AGENTS.md` 的「## 发布规范」为**主规范**，Android 与桌面端发版都遵循它；本节只列构建命令。
+
 ### Web-Ling
 
 1. 配置 `.env` 中的 `GEMINI_API_KEY`。
