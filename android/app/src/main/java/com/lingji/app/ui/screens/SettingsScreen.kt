@@ -267,14 +267,14 @@ fun SettingsScreen(
                             onClick = { onOpenPage(SettingsPage.MODELS) }
                         )
                         SettingsNavCard(
-                            title = stringResource(R.string.sync_settings),
-                            subtitle = stringResource(R.string.settings_group_sync_desc),
-                            onClick = { onOpenPage(SettingsPage.SYNC) }
-                        )
-                        SettingsNavCard(
                             title = stringResource(R.string.settings_group_assistant),
                             subtitle = stringResource(R.string.settings_group_assistant_desc),
                             onClick = { onOpenPage(SettingsPage.ASSISTANT) }
+                        )
+                        SettingsNavCard(
+                            title = stringResource(R.string.sync_settings),
+                            subtitle = stringResource(R.string.settings_group_sync_desc),
+                            onClick = { onOpenPage(SettingsPage.SYNC) }
                         )
 
                         // 首页设置：默认落地页（Lingent / 卡片列表 / 聚合），只有三个选项，留在索引页
@@ -312,78 +312,6 @@ fun SettingsScreen(
                     }
 
                     SettingsPage.MODELS -> {
-                        // 模型配置：用户添加的模型列表
-                        SettingsCard(title = stringResource(R.string.model_configs_title)) {
-                            Text(
-                                text = stringResource(R.string.model_configs_description),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                                modifier = Modifier.padding(bottom = 8.dp)
-                            )
-                            if (uiState.modelConfigs.isEmpty()) {
-                                Text(
-                                    text = stringResource(R.string.model_configs_empty),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(vertical = 8.dp)
-                                )
-                            } else {
-                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    uiState.modelConfigs.forEach { config ->
-                                        Column {
-                                            ModelConfigRow(
-                                                config = config,
-                                                isPrimary = config.id == settings.primaryModelId,
-                                                isAssistant = config.id == settings.assistantModelId,
-                                                onEdit = {
-                                                    editingModelConfig = config
-                                                    showModelEditor = true
-                                                },
-                                                onDelete = { deletingModelConfig = config }
-                                            )
-                                            // 余额查询入口：只有供应商提供余额接口时才出现
-                                            if (ProviderRegistry.config(config.provider).balancePath != null) {
-                                                ModelBalanceRow(
-                                                    loading = balanceLoadingId == config.id,
-                                                    text = balanceTexts[config.id],
-                                                    isError = config.id in balanceErrorIds,
-                                                    onQuery = {
-                                                        if (balanceLoadingId == null) {
-                                                            balanceLoadingId = config.id
-                                                            viewModel.queryModelBalance(config) { ok, text ->
-                                                                balanceLoadingId = null
-                                                                balanceTexts = balanceTexts + (config.id to text)
-                                                                balanceErrorIds = if (ok) {
-                                                                    balanceErrorIds - config.id
-                                                                } else {
-                                                                    balanceErrorIds + config.id
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            Button(
-                                onClick = {
-                                    editingModelConfig = null
-                                    showModelEditor = true
-                                },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(top = 12.dp)
-                            ) {
-                                Icon(Icons.Default.Add, contentDescription = null)
-                                Text(
-                                    text = stringResource(R.string.add_model),
-                                    modifier = Modifier.padding(start = 8.dp)
-                                )
-                            }
-                        }
-
                         // 主模型配置
                         SettingsCard(title = stringResource(R.string.primary_model_config)) {
                             if (uiState.modelConfigs.isEmpty()) {
@@ -506,6 +434,78 @@ fun SettingsScreen(
                                         modifier = Modifier.padding(top = 8.dp)
                                     )
                                 }
+                            }
+                        }
+
+                        // 模型配置：用户添加的模型列表
+                        SettingsCard(title = stringResource(R.string.model_configs_title)) {
+                            Text(
+                                text = stringResource(R.string.model_configs_description),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                                modifier = Modifier.padding(bottom = 8.dp)
+                            )
+                            if (uiState.modelConfigs.isEmpty()) {
+                                Text(
+                                    text = stringResource(R.string.model_configs_empty),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(vertical = 8.dp)
+                                )
+                            } else {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    uiState.modelConfigs.forEach { config ->
+                                        Column {
+                                            ModelConfigRow(
+                                                config = config,
+                                                isPrimary = config.id == settings.primaryModelId,
+                                                isAssistant = config.id == settings.assistantModelId,
+                                                onEdit = {
+                                                    editingModelConfig = config
+                                                    showModelEditor = true
+                                                },
+                                                onDelete = { deletingModelConfig = config }
+                                            )
+                                            // 余额查询入口：只有供应商提供余额接口时才出现
+                                            if (ProviderRegistry.config(config.provider).balancePath != null) {
+                                                ModelBalanceRow(
+                                                    loading = balanceLoadingId == config.id,
+                                                    text = balanceTexts[config.id],
+                                                    isError = config.id in balanceErrorIds,
+                                                    onQuery = {
+                                                        if (balanceLoadingId == null) {
+                                                            balanceLoadingId = config.id
+                                                            viewModel.queryModelBalance(config) { ok, text ->
+                                                                balanceLoadingId = null
+                                                                balanceTexts = balanceTexts + (config.id to text)
+                                                                balanceErrorIds = if (ok) {
+                                                                    balanceErrorIds - config.id
+                                                                } else {
+                                                                    balanceErrorIds + config.id
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Button(
+                                onClick = {
+                                    editingModelConfig = null
+                                    showModelEditor = true
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 12.dp)
+                            ) {
+                                Icon(Icons.Default.Add, contentDescription = null)
+                                Text(
+                                    text = stringResource(R.string.add_model),
+                                    modifier = Modifier.padding(start = 8.dp)
+                                )
                             }
                         }
                     }
