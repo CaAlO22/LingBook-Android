@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
     <cache-path name="cache_images" path="." />
+    <!-- Android 9 及以下录屏落应用外部目录时，用 FileProvider 交给播放器打开（API 29+ 走 MediaStore，不经这里） -->
+    <external-files-path name="screen_recordings" path="Movies" />
 </paths>

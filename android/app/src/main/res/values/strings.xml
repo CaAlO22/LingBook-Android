@@ -664,6 +664,19 @@
     <string name="screen_capture_expired_title">屏幕共享已失效，请重新允许</string>
     <string name="screen_capture_expired_text">你之前授权过屏幕共享，但这次授权已被系统回收（熄屏、切后台或系统清理都会导致），并不是每个对话要单独授权。重新点「开始捕获」后，所有对话都会共用这一次授权，可随时从通知栏停止。</string>
     <string name="screen_capture_start">开始捕获</string>
+    <!-- 设备操作录制：随采集会话连续录屏，单文件落本机 Movies/灵记/ -->
+    <string name="screen_record_settings_title">设备操作录制</string>
+    <string name="screen_record_switch_title">开启设备操作录制</string>
+    <string name="screen_record_switch_desc">屏幕共享期间连续录屏，停止共享即保存</string>
+    <string name="screen_record_settings_hint">开启后，只要屏幕共享在跑就会连续录制，与助理是否在执行工作流无关；停止屏幕共享（或关掉本开关）即保存当前文件。单个文件连续录制，达到 1GB 自动停止并提示。文件只存在本机 Movies/灵记/，不写入笔记、不参与云同步，也不会发送给 AI 模型；删除请到系统相册或文件管理器里操作。录屏会原样记下屏幕上的全部内容（聊天、验证码、支付页都在内），请自行斟酌，默认关闭。</string>
+    <string name="screen_record_channel_name">屏幕录制</string>
+    <string name="screen_record_channel_desc">录制文件保存后的提示，点按即可播放</string>
+    <string name="screen_record_alert_channel_desc">录制达到 1GB 上限自动停止时的提示</string>
+    <string name="screen_record_saved_title">屏幕录制已保存</string>
+    <string name="screen_record_saved_text">%1$s · %2$s，已存到 Movies/灵记/，点按播放</string>
+    <string name="screen_record_capped_title">录制已停止（达到 1GB 上限）</string>
+    <string name="screen_record_capped_text">%1$s · %2$s，已保存到 Movies/灵记/，点按播放</string>
+    <string name="screen_record_duration">%1$d分%2$d秒</string>
     <!-- 全局 AI 运行悬浮岛 -->
     <string name="agent_overlay_channel_name">助理运行状态</string>
     <string name="agent_overlay_channel_desc">助理在后台运行或操作手机时的状态与停止入口</string>
