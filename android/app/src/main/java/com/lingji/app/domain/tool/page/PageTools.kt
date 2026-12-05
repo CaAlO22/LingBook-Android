@@ -1,7 +1,8 @@
 package com.lingji.app.domain.tool.page
 
 import com.google.gson.JsonObject
-import com.lingji.app.data.remote.LLMService
+import com.lingji.agent.image.ImageStore
+import com.lingji.agent.tool.NoteImageSupport
 import com.lingji.app.data.repository.SubjectRepository
 import com.lingji.app.domain.model.NotebookPage
 import com.lingji.app.domain.model.Subject
@@ -27,9 +28,9 @@ import com.lingji.app.domain.tool.toolError
  */
 object PageTools {
 
-    fun create(repo: SubjectRepository): List<Tool> = listOf(
+    fun create(repo: SubjectRepository, images: ImageStore): List<Tool> = listOf(
         ListPages(repo),
-        GetPage(repo),
+        GetPage(repo, images),
         CreatePage(repo),
         UpdatePage(repo),
         DeletePage(repo)
@@ -63,9 +64,12 @@ object PageTools {
         }
     }
 
-    private class GetPage(private val repo: SubjectRepository) : Tool {
+    private class GetPage(private val repo: SubjectRepository, private val images: ImageStore) : Tool {
         override val name = "get_page"
-        override val description = "读取指定笔记本笔记中某页面的完整内容。仅 NOTEBOOK 类型笔记可用。可用 page_id / page_index / page_title 三选一定位页面。"
+        override val description = "读取指定笔记本笔记中某页面的完整内容。仅 NOTEBOOK 类型笔记可用。" +
+            "可用 page_id / page_index / page_title 三选一定位页面。" +
+            "页面里的图片会作为真实图片一并发给你（正文以「[图片#编号]」占位，编号见 image_numbers）；" +
+            "单次最多 " + NoteImageSupport.MAX_IMAGES_PER_RESULT + " 张，超出的计入 image_omitted，图片数据不会被截断。"
         override val parameters = buildJsonObject {
             "type" to "object"
             "properties" to buildJsonObject {
@@ -84,12 +88,16 @@ object PageTools {
                 is PageLookup.Fail -> return located.error
                 is PageLookup.Ok -> located.page
             }
-            return buildJsonObject {
+            // 以前这里 stripDataImages 成「[图片N]」，模型只知道有图、永远看不到图
+            val payload = NoteImageSupport.extract(page.content, images)
+            val result = buildJsonObject {
                 "id" to page.id
                 "title" to page.title
-                "content" to LLMService.stripDataImages(page.content)
+                "content" to payload.text
                 "updated_at" to page.updatedAt
-            }.toString()
+            }
+            NoteImageSupport.renderInto(result, payload)
+            return result.toString()
         }
     }
 

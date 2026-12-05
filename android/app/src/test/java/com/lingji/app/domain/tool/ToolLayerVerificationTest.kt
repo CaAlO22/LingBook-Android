@@ -1,5 +1,6 @@
 package com.lingji.app.domain.tool
 
+import com.lingji.agent.image.InMemoryImageStore
 import com.google.gson.JsonObject
 import com.lingji.app.data.db.dao.SubjectSummaryDao
 import com.lingji.app.data.repository.SubjectRepository
@@ -88,10 +89,10 @@ class ToolLayerVerificationTest {
         }
 
         val subjectTools = SubjectTools.create(repo, mockk<SubjectSummaryDao>()).associateBy { it.name }
-        val pageTools = PageTools.create(repo).associateBy { it.name }
+        val pageTools = PageTools.create(repo, InMemoryImageStore()).associateBy { it.name }
         val fragmentTools = FragmentTools.create(repo).associateBy { it.name }
         val todoTools = TodoTools.create(repo).associateBy { it.name }
-        val noteTools = NoteTools.create(repo).associateBy { it.name }
+        val noteTools = NoteTools.create(repo, InMemoryImageStore()).associateBy { it.name }
         val registry = createTestToolRegistry(repo)
 
         p("list_subjects()", subjectTools["list_subjects"]!!.execute(JsonObject()))

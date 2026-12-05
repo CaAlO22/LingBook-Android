@@ -80,10 +80,10 @@ class ToolRegistry @Inject constructor(
         addAll(SubjectTools.create(subjectRepository, subjectSummaryDao))
         // 文件夹是一等业务实体，之前只活在界面里，agent 完全看不到用户的分组结构
         addAll(FolderTools.create(subjectRepository))
-        addAll(PageTools.create(subjectRepository))
+        addAll(PageTools.create(subjectRepository, conversationImageStore))
         addAll(FragmentTools.create(subjectRepository))
         addAll(TodoTools.create(subjectRepository))
-        addAll(NoteTools.create(subjectRepository))
+        addAll(NoteTools.create(subjectRepository, conversationImageStore))
         addAll(ImageTools.create(subjectRepository, conversationImageStore))
         addAll(SearchTools.create(subjectRepository, llmService, settingsRepository, subjectSummaryDao, indexService))
         addAll(MemoryTools.create(agentMemoryDao))

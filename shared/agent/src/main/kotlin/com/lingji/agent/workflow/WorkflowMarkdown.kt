@@ -42,6 +42,9 @@ object WorkflowMarkdown {
     /** 资产引用前缀：`lingji://img/<assetId>.<ext>`。 */
     const val ASSET_SCHEME = "lingji://img/"
 
+    /** 注入模型上下文时图示的统一占位符；load_workflow 会把它改写成带编号的形式。 */
+    const val IMAGE_PLACEHOLDER = "〔图示〕"
+
     /** 图示语法：兼容旧 data URI 与新的资产引用。group(1) 为原始引用/URI。 */
     private val IMAGE_REGEX = Regex(
         """!\[[^\]]*]\(((?:data:[^)]+)|(?:lingji://img/[^)\s]+))\)""",
@@ -112,7 +115,7 @@ object WorkflowMarkdown {
             .filter { it.isNotEmpty() }
             .distinct()
         val images = IMAGE_REGEX.findAll(markdown).map { it.groupValues[1] }.toList()
-        val plain = IMAGE_REGEX.replace(markdown) { "〔图示〕" }
+        val plain = IMAGE_REGEX.replace(markdown) { IMAGE_PLACEHOLDER }
         val agent = field("代理者")
         val subWorkflow = if (agent == SUB_WORKFLOW_AGENT) {
             SubWorkflowRef.decode(field(SUB_WORKFLOW_FIELD))

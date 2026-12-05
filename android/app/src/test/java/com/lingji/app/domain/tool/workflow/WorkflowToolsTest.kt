@@ -74,14 +74,50 @@ class WorkflowToolsTest {
     @Test
     fun loadWorkflow_returnsNodeIdAndImageRefs() = runTest {
         val store = FakeStore(node(withImage = true))
-        val tool = tools(store).first { it.name == "load_workflow" }
+        val imageStore = InMemoryImageStore()
+        val tool = tools(store, imageStore = imageStore).first { it.name == "load_workflow" }
 
         val result = tool.execute(JsonObject().apply { addProperty("id", "w1") })
 
         assertTrue(result.contains("\"id\":\"n1\""))
         assertTrue(result.contains("\"image_count\":1"))
         assertTrue(result.contains("\"n1#0\""))
-        assertTrue(result.contains("〔图示〕"))
+        // 图示不再是光秃秃的占位：编号写进正文，原图进 image_numbers
+        assertTrue(result.contains("〔图示#1〕"))
+        assertTrue(result.contains("\"image_numbers\":[1]"))
+        assertEquals("data:image/png;base64,AAAA", imageStore.getImage(1))
+        assertFalse(result.contains("base64,AAAA")) // 返回体本身不夹带 base64，只给编号
+    }
+
+    @Test
+    fun loadWorkflow_assetRefIsReturnedAsIs() = runTest {
+        val store = FakeStore(node(withImage = false, assetImage = true))
+        val tool = tools(store).first { it.name == "load_workflow" }
+
+        val result = tool.execute(JsonObject().apply { addProperty("id", "w1") })
+
+        assertTrue(result.contains("\"image_count\":1"))
+        assertTrue(result.contains("lingji://img/a1.jpg"))
+        // 没有资产库（assets=null）时读不到文件：如实标未附图，不冒充、也不截断
+        assertTrue(result.contains("〔图示1·未附图〕"))
+        assertFalse(result.contains("image_numbers"))
+        assertTrue(result.contains("\"image_omitted\":1"))
+        assertFalse(result.contains("data:image"))
+    }
+
+    @Test
+    fun loadWorkflow_assetRefResolvedIntoAttachment() = runTest {
+        val assets = FakeAssets()
+        assets.save("w1", "data:image/jpeg;base64,FILE")
+        val store = FakeStore(node(withImage = false, assetImage = true), assets = assets)
+        val imageStore = InMemoryImageStore()
+        val tool = tools(store, assets, imageStore).first { it.name == "load_workflow" }
+
+        val result = tool.execute(JsonObject().apply { addProperty("id", "w1") })
+
+        assertTrue(result.contains("〔图示#1〕"))
+        assertEquals("data:image/jpeg;base64,FILE", imageStore.getImage(1))
+        assertFalse(result.contains("base64,FILE"))
     }
 
     @Test
@@ -172,19 +208,6 @@ class WorkflowToolsTest {
         val saved = store.nodesMap.getValue("n1")
         assertTrue(saved.markdown.contains("data:image/png;base64,AAAA"))
         assertEquals(1, com.lingji.agent.workflow.WorkflowMarkdown.parse(saved.markdown).images.size)
-    }
-
-    @Test
-    fun loadWorkflow_assetRefIsReturnedAsIs() = runTest {
-        val store = FakeStore(node(withImage = false, assetImage = true))
-        val tool = tools(store).first { it.name == "load_workflow" }
-
-        val result = tool.execute(JsonObject().apply { addProperty("id", "w1") })
-
-        assertTrue(result.contains("\"image_count\":1"))
-        assertTrue(result.contains("lingji://img/a1.jpg"))
-        assertTrue(result.contains("〔图示〕"))
-        assertFalse(result.contains("data:image"))
     }
 
     @Test
@@ -297,12 +320,16 @@ class WorkflowToolsTest {
         if (assetImage) append("\n![图示](lingji://img/a1.jpg)")
     }
 
-    private fun tools(store: WorkflowStore, assets: WorkflowAssetStore? = null): List<Tool> {
+    private fun tools(
+        store: WorkflowStore,
+        assets: WorkflowAssetStore? = null,
+        imageStore: InMemoryImageStore = InMemoryImageStore()
+    ): List<Tool> {
         return WorkflowTools.create(
             store = store,
             runs = mockk<WorkflowRunStore> { coEvery { active() } returns emptyList() },
             launcher = unusedLauncher(),
-            imageStore = InMemoryImageStore(),
+            imageStore = imageStore,
             assets = assets
         )
     }
