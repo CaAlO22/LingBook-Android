@@ -360,8 +360,19 @@ class AndroidToolProvider(
 
     override fun schemas(): JsonArray = scoped?.toOpenAITools() ?: registry.toOpenAITools()
 
-    override suspend fun executeTool(name: String, params: JsonObject): String =
-        scoped?.executeTool(name, params) ?: registry.executeTool(name, params)
+    /**
+     * 这里是 agent / 子代理 / 工作流节点工具执行的共同入口，所以设备操作状态在此登记。
+     * 非设备类工具（笔记、记忆、检索、wait、mcp__）由 [DeviceOperationTracker] 直接忽略，
+     * 不会把普通问答写成「正在操作手机」。
+     */
+    override suspend fun executeTool(name: String, params: JsonObject): String {
+        DeviceOperationTracker.begin(name)
+        try {
+            return scoped?.executeTool(name, params) ?: registry.executeTool(name, params)
+        } finally {
+            DeviceOperationTracker.end(name)
+        }
+    }
 }
 
 // ───────────────────────── LLM ─────────────────────────

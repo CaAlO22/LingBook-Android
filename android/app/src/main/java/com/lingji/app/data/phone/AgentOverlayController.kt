@@ -1,17 +1,11 @@
 package com.lingji.app.data.phone
 
-import android.Manifest
 import android.accessibilityservice.AccessibilityService
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
 import android.content.Context
-import android.content.Intent
-import android.content.pm.PackageManager
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.PixelFormat
@@ -24,13 +18,8 @@ import android.view.WindowManager
 import android.view.animation.LinearInterpolator
 import android.widget.TextView
 import androidx.annotation.MainThread
-import androidx.core.app.NotificationCompat
-import androidx.core.app.NotificationManagerCompat
-import androidx.core.content.ContextCompat
-import com.lingji.app.MainActivity
 import com.lingji.app.R
 import com.lingji.app.data.agent.AgentRunStatusStore
-import com.lingji.app.data.agent.AgentStopReceiver
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -61,6 +50,10 @@ import kotlin.math.roundToInt
  * 但「可点击」也带来两个副作用，都由 [withSuppressed] 这个统一入口处理：
  * 截图时会把悬浮窗一并录进画面；手势注入会被岛挡住或抢走事件。
  * 所以取帧前、以及**整段手势期间**都要临时收起，完成后再恢复。
+ * 不能用 FLAG_SECURE，否则截图里会留下黑块。
+ *
+ * 通知栏不在此处：那里需要同时看到「有没有在动手机」，已交给
+ * [com.lingji.app.data.agent.AgentRunNotifier]，避免把普通问答写成「正在操作手机」。
  */
 @Singleton
 class AgentOverlayController @Inject constructor(
@@ -86,8 +79,6 @@ class AgentOverlayController @Inject constructor(
     private var suppressionWatchdog: Job? = null
     private var stopRequested = false
     private var stopResetJob: Job? = null
-    private var notificationShown = false
-    private var lastNotificationText: String? = null
     private var currentStatus = AgentRunStatusStore.Status()
     /** 手势标注层：点按时画圆圈、滑动时画路径，动画结束后自动移除。 */
     private var markerView: GestureMarkerView? = null
@@ -102,7 +93,6 @@ class AgentOverlayController @Inject constructor(
         suppressionWatchdog = null
         suppress.releaseAll()
         windowManager = service.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        ensureChannel()
         statusJob?.cancel()
         statusJob = mainScope.launch {
             combine(
@@ -127,8 +117,8 @@ class AgentOverlayController @Inject constructor(
                         stopResetJob = null
                         hide()
                     }
-                    // 通知栏只服务于 agent 运行；工作流的停止入口在悬浮岛上
-                    updateNotification(if (agent.isRunning) agent else AgentRunStatusStore.Status())
+                    // 通知栏已移交 AgentRunNotifier：那里能同时看到设备操作状态，
+                    // 普通问答不会再被写成「正在操作手机」
                 }
         }
     }
@@ -143,7 +133,6 @@ class AgentOverlayController @Inject constructor(
         hide()
         clearMarker()
         windowManager = null
-        cancelNotification()
     }
 
     /**
@@ -464,85 +453,6 @@ class AgentOverlayController @Inject constructor(
         runCatching { windowManager?.removeViewImmediate(view) }
     }
 
-    private fun updateNotification(status: AgentRunStatusStore.Status) {
-        if (!status.isRunning) {
-            cancelNotification()
-            return
-        }
-        if (!canPostNotifications()) return
-        val text = status.title.ifBlank { context.getString(R.string.agent_overlay_running) }
-        // 流式输出每次 token 都会触发状态更新，通知只在标题变化时刷新，避免通知栏抖动
-        if (notificationShown && lastNotificationText == text) return
-        val manager = NotificationManagerCompat.from(context)
-        val stopIntent = PendingIntent.getBroadcast(
-            context,
-            REQUEST_STOP,
-            Intent(context, AgentStopReceiver::class.java).setAction(AgentStopReceiver.ACTION_STOP_AGENT),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val openIntent = PendingIntent.getActivity(
-            context,
-            REQUEST_OPEN,
-            Intent(context, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val notification = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_notification_todo)
-            .setContentTitle(context.getString(R.string.agent_overlay_notification_title))
-            .setContentText(text)
-            .setContentIntent(openIntent)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setSilent(true)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
-            .addAction(0, context.getString(R.string.agent_overlay_stop), stopIntent)
-            .build()
-        try {
-            manager.notify(NOTIFICATION_ID, notification)
-            notificationShown = true
-            lastNotificationText = text
-        } catch (_: SecurityException) {
-            // 权限可能在检查后撤销；保持未展示状态，下次状态更新再重试。
-            notificationShown = false
-            lastNotificationText = null
-        }
-    }
-
-    private fun cancelNotification() {
-        if (!notificationShown) return
-        NotificationManagerCompat.from(context).cancel(NOTIFICATION_ID)
-        notificationShown = false
-        lastNotificationText = null
-    }
-
-    private fun canPostNotifications(): Boolean {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            return false
-        }
-        return NotificationManagerCompat.from(context).areNotificationsEnabled()
-    }
-
-    private fun ensureChannel() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        val manager = context.getSystemService(NotificationManager::class.java) ?: return
-        if (manager.getNotificationChannel(CHANNEL_ID) == null) {
-            manager.createNotificationChannel(
-                NotificationChannel(
-                    CHANNEL_ID,
-                    context.getString(R.string.agent_overlay_channel_name),
-                    NotificationManager.IMPORTANCE_LOW
-                ).apply {
-                    description = context.getString(R.string.agent_overlay_channel_desc)
-                }
-            )
-        }
-    }
-
     private fun statusBarHeight(): Int {
         val id = context.resources.getIdentifier("status_bar_height", "dimen", "android")
         return if (id > 0) context.resources.getDimensionPixelSize(id) else dp(24)
@@ -552,11 +462,6 @@ class AgentOverlayController @Inject constructor(
         (value * context.resources.displayMetrics.density).roundToInt()
 
     private companion object {
-        const val CHANNEL_ID = "agent_run_status"
-        const val NOTIFICATION_ID = 0x0CB
-        const val REQUEST_STOP = 0x0C1
-        const val REQUEST_OPEN = 0x0C2
-
         /** 岛上「停止」点下去后多久没停成就重新允许点击。 */
         const val STOP_RESET_MS = 6_000L
         const val WAITING_HINT_MS = 20_000L
