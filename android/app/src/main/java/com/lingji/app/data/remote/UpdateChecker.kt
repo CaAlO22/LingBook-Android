@@ -35,6 +35,18 @@ sealed class UpdateCheckResult {
 
 enum class UpdateSource(val displayName: String) { GITHUB("GitHub"), GITEE("Gitee") }
 
+/** 单次下载尝试的结果，决定半截文件是保留给下次续传还是作废重下。 */
+private enum class DownloadOutcome {
+    /** 已完整落盘 */
+    COMPLETED,
+
+    /** 断网/超时/服务端报错：已落盘字节有效，保留等待下次续传 */
+    INTERRUPTED,
+
+    /** 本地残留字节无法与远端对上：必须清掉从头下载 */
+    RESTART_REQUIRED
+}
+
 @Singleton
 class UpdateChecker @Inject constructor(
     @ApplicationContext private val context: Context
@@ -71,6 +83,15 @@ class UpdateChecker @Inject constructor(
         .followSslRedirects(false)
         .build()
 
+    /**
+     * 下载专用 client：检查更新用的 60 秒 callTimeout 是整次调用的总时长上限，
+     * 大安装包必然超时。这里取消整体超时，只保留单次读取超时（连接卡死仍会断开）。
+     */
+    private val downloadClient: OkHttpClient = client.newBuilder()
+        .callTimeout(0, TimeUnit.MILLISECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .build()
+
     private val gson = Gson()
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -81,6 +102,11 @@ class UpdateChecker @Inject constructor(
         const val KEY_GITHUB_TOKEN = "github_token"
         const val KEY_GITEE_TOKEN = "gitee_token"
         const val KEY_TOKEN_UPDATED_AT = "tokens_updated_at"
+
+        // 断点续传
+        const val KEY_RESUME_URL = "resume_url"
+        const val APK_FILE_NAME = "lingji-update.apk"
+        const val PART_FILE_NAME = "lingji-update.apk.part"
 
         // GitHub
         const val GITHUB_API = "https://api.github.com/repos/CaAlO22/LingBook-Android/releases/latest"
@@ -514,24 +540,87 @@ class UpdateChecker @Inject constructor(
         }
     }
 
+    /**
+     * 下载安装包，支持断点续传：已下载的字节落在 ``.part`` 文件里，
+     * 中断（断网、超时、进程被杀）后再次点击「更新」会带 ``Range`` 头接着下，
+     * 而不是从零开始。返回完整落盘的 apk 文件；失败返回 null。
+     */
     suspend fun downloadApk(url: String, onProgress: (Int) -> Unit): java.io.File? = withContext(Dispatchers.IO) {
-        runCatching {
-            val request = Request.Builder()
-                .url(url)
-                .header("User-Agent", "LingBook-Android")
-                .get()
-                .build()
-            client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) return@runCatching null
-                val body = response.body ?: return@runCatching null
-                val totalBytes = body.contentLength()
-                val apkFile = java.io.File(context.cacheDir, "lingji-update.apk")
-                if (apkFile.exists()) apkFile.delete()
+        val partFile = java.io.File(context.cacheDir, PART_FILE_NAME)
+        val apkFile = java.io.File(context.cacheDir, APK_FILE_NAME)
 
-                body.byteStream().use { input ->
-                    apkFile.outputStream().use { output ->
+        // 续传只对同一个下载地址有效：换了版本或换了更新源，残留的半截文件必须作废，
+        // 否则旧版本的字节会被接到新版本的文件头上。
+        // 用 commit 而非 apply：进程被杀时若这条记录丢了，残留字节会被误当作可续传内容。
+        if (prefs.getString(KEY_RESUME_URL, "") != url) {
+            partFile.delete()
+            prefs.edit().putString(KEY_RESUME_URL, url).commit()
+        }
+
+        var resumeFrom = partFile.length()
+        repeat(2) { attempt ->
+            when (downloadInto(partFile, url, resumeFrom, onProgress)) {
+                DownloadOutcome.COMPLETED -> {
+                    apkFile.delete()
+                    if (!partFile.renameTo(apkFile)) return@withContext null
+                    prefs.edit().remove(KEY_RESUME_URL).apply()
+                    return@withContext apkFile
+                }
+                // 断网/超时/服务端报错：保留半截文件，下次点击「更新」接着下
+                DownloadOutcome.INTERRUPTED -> return@withContext null
+                // 本地残留字节服务端不认，清掉整包重下一次
+                DownloadOutcome.RESTART_REQUIRED -> {
+                    if (attempt == 1) return@withContext null
+                    partFile.delete()
+                    resumeFrom = 0L
+                }
+            }
+        }
+        null
+    }
+
+    private suspend fun downloadInto(
+        partFile: java.io.File,
+        url: String,
+        resumeFrom: Long,
+        onProgress: (Int) -> Unit
+    ): DownloadOutcome {
+        val resuming = resumeFrom > 0
+        val request = Request.Builder()
+            .url(url)
+            .header("User-Agent", "LingBook-Android")
+            // 显式禁用压缩：二进制包不该被透明解压，否则 Content-Length 与续传偏移对不上
+            .header("Accept-Encoding", "identity")
+            .apply { if (resuming) header("Range", "bytes=$resumeFrom-") }
+            .get()
+            .build()
+        return try {
+            downloadClient.newCall(request).execute().use { response ->
+                val append = when {
+                    response.code == 206 -> {
+                        // 206 必须从我们请求的偏移开始，否则接上去会拼出损坏的包
+                        val rangeStart = response.header("Content-Range")
+                            ?.let { Regex("bytes\\s+(\\d+)-").find(it)?.groupValues?.getOrNull(1) }
+                            ?.toLongOrNull()
+                        if (!resuming || rangeStart != resumeFrom) {
+                            return DownloadOutcome.RESTART_REQUIRED
+                        }
+                        true
+                    }
+                    // 服务端忽略 Range 整包重发：覆盖写，不能接在旧字节后面
+                    response.isSuccessful -> false
+                    resuming && response.code == 416 -> return DownloadOutcome.RESTART_REQUIRED
+                    else -> return DownloadOutcome.INTERRUPTED
+                }
+
+                val body = response.body ?: return DownloadOutcome.INTERRUPTED
+                val alreadyHave = if (append) resumeFrom else 0L
+                val totalBytes = body.contentLength().takeIf { it > 0 }?.let { alreadyHave + it } ?: -1L
+
+                java.io.FileOutputStream(partFile, append).use { output ->
+                    body.byteStream().use { input ->
                         val buffer = ByteArray(8192)
-                        var downloadedBytes = 0L
+                        var downloadedBytes = alreadyHave
                         var bytesRead: Int
                         while (input.read(buffer).also { bytesRead = it } != -1) {
                             output.write(buffer, 0, bytesRead)
@@ -543,9 +632,17 @@ class UpdateChecker @Inject constructor(
                         }
                     }
                 }
-                apkFile
+
+                if (totalBytes > 0 && partFile.length() != totalBytes) {
+                    DownloadOutcome.RESTART_REQUIRED
+                } else {
+                    DownloadOutcome.COMPLETED
+                }
             }
-        }.getOrNull()
+        } catch (e: java.io.IOException) {
+            // 读写中断时已落盘的字节仍然有效，留给下一次续传
+            DownloadOutcome.INTERRUPTED
+        }
     }
 
     private fun getCurrentVersionName(): String {
