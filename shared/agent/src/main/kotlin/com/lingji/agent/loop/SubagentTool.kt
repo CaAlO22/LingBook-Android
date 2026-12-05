@@ -37,7 +37,7 @@ object SubagentTool {
                 "properties" to buildJsonObject {
                     "task" to buildJsonObject {
                         "type" to "string"
-                        "description" to "交给子代理的完整任务描述，需包含必要的上下文与期望产出"
+                        "description" to "交给子代理的完整任务描述，需包含必要的上下文与期望产出；涉及时间就写明确日期（如 2026-12-08），子代理看不到当前时间，不要把「明天 / 下周」原样交给它"
                     }
                 }
                 "required" to buildJsonArray { +"task" }

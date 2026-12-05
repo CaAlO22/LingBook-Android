@@ -245,15 +245,16 @@ object TodoTools {
         override val description = "向待办（TODO）笔记末尾新增一条待办项，返回新条目的 index 与 id。" +
             "可选同时设置提醒：重复列表只传 reminder_time（HH:mm，日期按列表重复规则）；" +
             "一次性列表需传 reminder_date（yyyy-MM-dd）+ reminder_time。" +
+            "用户说「明天 / 3 天后 / 下周」时，先按【环境】的当前时间换算成明确日期：reminder_date 传换算后的 yyyy-MM-dd，待办正文也写这个日期，必要时在后面附一句说明。" +
             "内容会立即出现在 get_aggregated_note 中。仅 TODO 类型笔记可用。"
         override val parameters = buildJsonObject {
             "type" to "object"
             "properties" to buildJsonObject {
                 "subject_id" to buildJsonObject { "type" to "string"; "description" to "待办笔记 ID（也可用 subject_title 按标题定位）" }
-                "content" to buildJsonObject { "type" to "string"; "description" to "待办项正文" }
+                "content" to buildJsonObject { "type" to "string"; "description" to "待办项正文；时间写明确日期（如 2026-12-08），不要写「明天 / 下周」" }
                 "done" to buildJsonObject { "type" to "boolean"; "description" to "是否已完成，默认 false" }
                 "reminder_time" to buildJsonObject { "type" to "string"; "description" to "提醒时刻 HH:mm（24 小时制）" }
-                "reminder_date" to buildJsonObject { "type" to "string"; "description" to "一次性待办提醒日期 yyyy-MM-dd；重复列表不需要" }
+                "reminder_date" to buildJsonObject { "type" to "string"; "description" to "一次性待办提醒日期 yyyy-MM-dd（「明天 / 3 天后」等相对时间先按当前时间换算成明确日期）；重复列表不需要" }
             }
             "required" to buildJsonArray { +"subject_id"; +"content" }
         }
@@ -299,7 +300,8 @@ object TodoTools {
         override val name = "update_todo"
         override val description = "修改待办笔记中某条待办项的正文、完成状态或提醒。用 todo_id / todo_index / todo_text 三选一定位。" +
             "提醒：重复列表传 reminder_time（HH:mm）；一次性列表传 reminder_date + reminder_time；clear_reminder=true 清除提醒。" +
-            "待办列表的重复规则在创建时确定、之后不可修改；用户要求改重复规则时，如实说明并建议新建对应重复档位的列表。仅 TODO 类型笔记可用。"
+            "待办列表的重复规则在创建时确定、之后不可修改；用户要求改重复规则时，如实说明并建议新建对应重复档位的列表。" +
+            "改时间时同样先按【环境】当前时间换算成明确日期再传 reminder_date，正文里的时间也写明确日期。仅 TODO 类型笔记可用。"
         override val parameters = buildJsonObject {
             "type" to "object"
             "properties" to buildJsonObject {
@@ -307,10 +309,10 @@ object TodoTools {
                 "todo_id" to buildJsonObject { "type" to "string"; "description" to "待办项 ID（三选一）" }
                 "todo_index" to buildJsonObject { "type" to "integer"; "description" to "待办项序号，从 0 开始，取自 list_todos（三选一）" }
                 "todo_text" to buildJsonObject { "type" to "string"; "description" to "按正文文本定位（三选一），精确匹配优先，其次包含匹配" }
-                "content" to buildJsonObject { "type" to "string"; "description" to "新的待办项正文；不传表示不改文字" }
+                "content" to buildJsonObject { "type" to "string"; "description" to "新的待办项正文；不传表示不改文字；时间写明确日期（如 2026-12-08），不要写「明天 / 下周」" }
                 "done" to buildJsonObject { "type" to "boolean"; "description" to "新的完成状态；不传表示不改状态" }
                 "reminder_time" to buildJsonObject { "type" to "string"; "description" to "提醒时刻 HH:mm（24 小时制）" }
-                "reminder_date" to buildJsonObject { "type" to "string"; "description" to "一次性待办提醒日期 yyyy-MM-dd；重复列表不需要" }
+                "reminder_date" to buildJsonObject { "type" to "string"; "description" to "一次性待办提醒日期 yyyy-MM-dd（「明天 / 3 天后」等相对时间先按当前时间换算成明确日期）；重复列表不需要" }
                 "clear_reminder" to buildJsonObject { "type" to "boolean"; "description" to "传 true 清除该条提醒" }
             }
             "required" to buildJsonArray { +"subject_id" }
@@ -399,13 +401,13 @@ object TodoTools {
     /** 信息岛：整个待办列表的提醒——刷新前仍有未完成项时提醒。 */
     private class SetListReminder(private val repo: SubjectRepository) : Tool {
         override val name = "set_todo_list_reminder"
-        override val description = "设置待办（TODO）笔记整体的提醒：在列表刷新前仍有未完成待办时提醒。重复列表只传 reminder_time（HH:mm，日期由重复规则决定）；一次性列表传 reminder_date（yyyy-MM-dd）+ reminder_time；clear_reminder=true 清除提醒。"
+        override val description = "设置待办（TODO）笔记整体的提醒：在列表刷新前仍有未完成待办时提醒。重复列表只传 reminder_time（HH:mm，日期由重复规则决定）；一次性列表传 reminder_date（yyyy-MM-dd）+ reminder_time；clear_reminder=true 清除提醒。用户说「明天 / 3 天后 / 下周」时，先按【环境】当前时间换算成明确日期再传 reminder_date。"
         override val parameters = buildJsonObject {
             "type" to "object"
             "properties" to buildJsonObject {
                 "subject_id" to buildJsonObject { "type" to "string"; "description" to "待办笔记 ID" }
                 "reminder_time" to buildJsonObject { "type" to "string"; "description" to "提醒时刻 HH:mm（24 小时制）" }
-                "reminder_date" to buildJsonObject { "type" to "string"; "description" to "一次性列表提醒日期 yyyy-MM-dd；重复列表不需要" }
+                "reminder_date" to buildJsonObject { "type" to "string"; "description" to "一次性列表提醒日期 yyyy-MM-dd（相对时间先按当前时间换算成明确日期）；重复列表不需要" }
                 "clear_reminder" to buildJsonObject { "type" to "boolean"; "description" to "传 true 清除列表提醒" }
             }
             "required" to buildJsonArray { +"subject_id" }
