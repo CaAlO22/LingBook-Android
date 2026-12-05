@@ -40,6 +40,27 @@
             android:layout_marginStart="8dp"
             android:textColor="#78716C"
             android:textSize="11sp" />
+
+        <!-- 停止入口：悬浮岛自己接收点击，岛外区域仍透传给下层应用 -->
+        <TextView
+            android:id="@+id/agent_island_stop"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:background="@drawable/bg_agent_overlay_stop"
+            android:clickable="true"
+            android:focusable="false"
+            android:gravity="center"
+            android:minWidth="54dp"
+            android:minHeight="30dp"
+            android:paddingStart="12dp"
+            android:paddingTop="4dp"
+            android:paddingEnd="12dp"
+            android:paddingBottom="4dp"
+            android:text="@string/agent_overlay_stop"
+            android:textColor="#FFFFFF"
+            android:textSize="12sp"
+            android:textStyle="bold" />
     </LinearLayout>
 
     <TextView

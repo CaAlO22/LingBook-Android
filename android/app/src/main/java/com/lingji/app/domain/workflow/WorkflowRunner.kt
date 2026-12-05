@@ -26,8 +26,12 @@ import com.lingji.app.domain.tool.ToolRegistry
 import com.lingji.app.domain.tool.image.ConversationImageStore
 import com.lingji.app.data.agent.AgentRunStatusStore
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.launch
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -53,6 +57,9 @@ class WorkflowRunner @Inject constructor(
     reportNotifier: WorkflowReportNotifier,
     @ApplicationContext context: Context
 ) {
+    /** 停止按钮的取消动作跑在这里：进程级、不随界面销毁。 */
+    private val stopScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
     private val shared = com.lingji.agent.workflow.WorkflowRunner(
         llm = AndroidAgentLlm(llmService, settingsRepository),
         settings = object : SettingsSource {
@@ -86,6 +93,14 @@ class WorkflowRunner @Inject constructor(
 
     /** Agent 启动工作流后用于导航到执行页；手动列表启动不重复发事件。 */
     val runStarted: SharedFlow<String> = shared.runStarted
+
+    init {
+        // 悬浮岛/通知栏的「停止」要能在 SubjectViewModel 已销毁时也终止运行：
+        // 取消动作直接注册到状态仓库，由进程级作用域执行，不绑任何界面生命周期。
+        agentRunStatusStore.setWorkflowCanceller {
+            stopScope.launch { shared.cancelAll() }
+        }
+    }
 
     suspend fun start(
         workflowId: String,

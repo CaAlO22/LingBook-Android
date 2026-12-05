@@ -23,6 +23,7 @@ import android.view.View
 import android.view.WindowManager
 import android.view.animation.LinearInterpolator
 import android.widget.TextView
+import androidx.annotation.MainThread
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -34,7 +35,6 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
@@ -52,11 +52,15 @@ import kotlin.math.roundToInt
  *
  * 应用切到后台执行手机操作时，应用内的 Compose 运行岛不可见，用户无法判断
  * 助理是在思考还是卡住。这里用无障碍服务的 [WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY]
- * 叠加一个轻量状态条：无需悬浮窗权限，且不抢焦点、不接收触摸，因此不影响
- * get_screen 的 rootInActiveWindow 与 tap/swipe 的手势分发。
+ * 叠加一个轻量状态条：无需悬浮窗权限，不抢焦点（FLAG_NOT_FOCUSABLE，因此不会成为
+ * rootInActiveWindow），并带一个「停止」按钮可直接终止当前工作流。
  *
- * 屏幕捕获会把悬浮窗一并录进画面，所以 [withHidden] 在 screenshot 取帧前
- * 临时隐藏窗口、结束后恢复；不能用 FLAG_SECURE，否则截图里会留下黑块。
+ * 窗口只有岛那一小块矩形，且保留 [WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL]：
+ * 岛体本身接收点击（按钮可点），岛外的触摸仍然透传给下层应用，不会整屏拦截。
+ *
+ * 但「可点击」也带来两个副作用，都由 [withSuppressed] 这个统一入口处理：
+ * 截图时会把悬浮窗一并录进画面；手势注入会被岛挡住或抢走事件。
+ * 所以取帧前、以及**整段手势期间**都要临时收起，完成后再恢复。
  */
 @Singleton
 class AgentOverlayController @Inject constructor(
@@ -67,11 +71,21 @@ class AgentOverlayController @Inject constructor(
     private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var windowManager: WindowManager? = null
     private var rootView: View? = null
+
+    /** 岛窗口的参数：收起期间要在上面加减 FLAG_NOT_TOUCHABLE，需要同一个对象才能 updateViewLayout。 */
+    private var islandParams: WindowManager.LayoutParams? = null
     private var statusJob: Job? = null
     private var tickerJob: Job? = null
     private var dotAnimator: ObjectAnimator? = null
     private var visible = false
-    private var hiddenForCapture = false
+
+    /** 截图/手势的临时收起状态（引用计数 + 看门狗预算），外观由它统一决定。 */
+    private val suppress = OverlaySuppressStateMachine()
+
+    /** 看门狗：完成回调丢失时兜底恢复，避免手势失败后悬浮岛一直不回来。 */
+    private var suppressionWatchdog: Job? = null
+    private var stopRequested = false
+    private var stopResetJob: Job? = null
     private var notificationShown = false
     private var lastNotificationText: String? = null
     private var currentStatus = AgentRunStatusStore.Status()
@@ -84,6 +98,9 @@ class AgentOverlayController @Inject constructor(
             // 服务重连时窗口已失效，先清理再重建
             hide()
         }
+        suppressionWatchdog?.cancel()
+        suppressionWatchdog = null
+        suppress.releaseAll()
         windowManager = service.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         ensureChannel()
         statusJob?.cancel()
@@ -104,9 +121,13 @@ class AgentOverlayController @Inject constructor(
                     if (effective.isRunning && !foreground) {
                         showOrUpdate(effective)
                     } else {
+                        // 运行结束（含被岛上的「停止」终止的情况）：解除停止按钮的按下锁定
+                        stopRequested = false
+                        stopResetJob?.cancel()
+                        stopResetJob = null
                         hide()
                     }
-                    // 通知栏只服务于 agent 运行；工作流由悬浮岛展示，避免出现无法取消的「停止」入口
+                    // 通知栏只服务于 agent 运行；工作流的停止入口在悬浮岛上
                     updateNotification(if (agent.isRunning) agent else AgentRunStatusStore.Status())
                 }
         }
@@ -115,6 +136,10 @@ class AgentOverlayController @Inject constructor(
     fun detach() {
         statusJob?.cancel()
         statusJob = null
+        suppressionWatchdog?.cancel()
+        suppressionWatchdog = null
+        // 服务解绑时把手势/截图留下的抑制登记一并清掉，别把状态带到下一次连接
+        suppress.releaseAll()
         hide()
         clearMarker()
         windowManager = null
@@ -122,25 +147,87 @@ class AgentOverlayController @Inject constructor(
     }
 
     /**
-     * 屏幕捕获期间隐藏悬浮岛，避免被 MediaProjection 录入截图；
-     * 隐藏本身会让屏幕画面发生变化，等待几帧后取到的即干净画面。
+     * 统一的「临时收起悬浮岛 → 执行 → 恢复」入口，截图与无障碍手势共用。
+     * 生命周期契约见 [OverlaySuppressStateMachine.held]：恢复时机就是 [block] 返回的那一刻，
+     * 引用计数合并并发抑制，异常与取消也一定释放。
      */
-    suspend fun <T> withHidden(block: suspend () -> T): T {
-        if (rootView == null && markerView == null) return block()
-        hiddenForCapture = true
-        withContext(Dispatchers.Main) {
-            rootView?.visibility = View.INVISIBLE
-            markerView?.visibility = View.INVISIBLE
-        }
-        return try {
-            delay(CAPTURE_HIDE_DELAY_MS)
-            block()
-        } finally {
-            withContext(NonCancellable + Dispatchers.Main) {
-                hiddenForCapture = false
-                if (visible) showOrUpdate(currentStatus)
+    suspend fun <T> withSuppressed(
+        reason: SuppressReason,
+        holdMs: Long = OverlaySuppressPolicy.defaultHoldMs(reason),
+        block: suspend () -> T
+    ): T = suppress.held(reason, holdMs, syncAppearance = ::syncAppearance, block = block)
+
+    /**
+     * 手势专用入口：收起时长按笔画时间轴计算，覆盖到最后一段事件抬起；
+     * 真实恢复时机仍是 [block] 返回（即 dispatchGesture 的 onCompleted/onCancelled），
+     * 所以长滑、分段拖拽整个过程岛都不会挡在路上。
+     */
+    suspend fun <T> withGestureHidden(
+        strokes: List<GestureStroke>,
+        block: suspend () -> T
+    ): T = withSuppressed(
+        SuppressReason.Gesture,
+        holdMs = OverlaySuppressPolicy.gestureHoldMs(strokes),
+        block = block
+    )
+
+    /** 截图抑制是否正在进行：此时新增的标注层会直接被录进画面，跳过不画。 */
+    private fun markersBlocked(): Boolean = suppress.hidesMarkers
+
+    /**
+     * 把状态机的当前外观同步到窗口，并按剩余预算重挂看门狗。
+     *
+     * 每次都读**最新**外观而不是变化瞬间的快照，因此多个抑制并发时，
+     * 即使主线程上的同步调用先后乱序，也不会把岛留在过期的显示/拦截状态。
+     */
+    private suspend fun syncAppearance() = withContext(Dispatchers.Main) {
+        applyAppearance(suppress.appearance)
+        restartSuppressionWatchdog()
+    }
+
+    /** 看门狗：完成回调丢失（服务被解绑、系统吞事件）时兜底恢复，避免手势失败后岛不回来。 */
+    @MainThread
+    private fun restartSuppressionWatchdog() {
+        suppressionWatchdog?.cancel()
+        suppressionWatchdog = null
+        val delayMs = suppress.watchdogDelayMs() ?: return
+        suppressionWatchdog = mainScope.launch {
+            delay(delayMs)
+            // 只有预算真的用完仍未释放才强制恢复：正常路径下释放已取消本协程
+            if (suppress.expireIfOverdue()) {
+                applyAppearance(suppress.appearance)
+                restartSuppressionWatchdog()
             }
         }
+    }
+
+    /** 把状态机算出的外观落到窗口上（写操作自身幂等，可反复同步）。 */
+    @MainThread
+    private fun applyAppearance(appearance: IslandAppearance) {
+        // 岛还没挂上来时无需处理，showOrUpdate 会再应用一次当前外观
+        if (rootView != null) {
+            rootView?.visibility = if (appearance.islandVisible) View.VISIBLE else View.INVISIBLE
+            setInteractive(appearance.islandTouchable)
+        }
+        markerView?.visibility = if (appearance.markersVisible) View.VISIBLE else View.INVISIBLE
+    }
+
+    /**
+     * 岛体本身要不要接收点击。关掉时补上 FLAG_NOT_TOUCHABLE，让注入的手势直接落到下层应用；
+     * 无论开关都不会拦截岛外区域——窗口只有岛那一小块，且一直是 FLAG_NOT_TOUCH_MODAL。
+     */
+    @MainThread
+    private fun setInteractive(touchable: Boolean) {
+        val view = rootView ?: return
+        val params = islandParams ?: return
+        val wanted = if (touchable) {
+            params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        } else {
+            params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        }
+        if (wanted == params.flags) return
+        params.flags = wanted
+        runCatching { windowManager?.updateViewLayout(view, params) }
     }
 
     /**
@@ -170,6 +257,8 @@ class AgentOverlayController @Inject constructor(
         durationMs: Long
     ) {
         val wm = windowManager ?: return
+        // 截图抑制期间连标注层也不能出现，否则会被录进画面
+        if (markersBlocked()) return
         // 每次手势都会重建标记层，避免上一段动画的残留叠加
         clearMarker()
         val view = GestureMarkerView(context).apply {
@@ -214,17 +303,17 @@ class AgentOverlayController @Inject constructor(
 
     private fun showOrUpdate(status: AgentRunStatusStore.Status) {
         val wm = windowManager ?: return
-        if (rootView == null && hiddenForCapture) return
         if (rootView == null) {
             val view = LayoutInflater.from(context).inflate(R.layout.overlay_agent_island, null)
             val metrics = context.resources.displayMetrics
             val width = min(dp(360), metrics.widthPixels - dp(48))
+            // 注意没有 FLAG_NOT_TOUCHABLE：岛要接收「停止」的点击。
+            // FLAG_NOT_TOUCH_MODAL + 只有岛那一小块矩形窗口 = 岛外触摸照样落到下层应用。
             val params = WindowManager.LayoutParams(
                 width,
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT
@@ -238,23 +327,63 @@ class AgentOverlayController @Inject constructor(
             }
             view.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             view.isFocusable = false
+            bindStopButton(view)
             runCatching { wm.addView(view, params) }.onFailure {
                 windowManager = null
                 return
             }
             rootView = view
+            islandParams = params
             visible = true
             startPulse()
             startTicker()
         }
         bind(status)
-        if (!hiddenForCapture) rootView?.visibility = View.VISIBLE
+        // 截图/手势抑制期间挂上来的岛要保持收起，不能让状态刷新把它顶回屏幕
+        applyAppearance(suppress.appearance)
+    }
+
+    /**
+     * 岛上的「停止」：一次点击即终止当前工作流与 home agent 运行。
+     *
+     * 停止是异步的（取消协程 + 落库 aborted），点完先把按钮锁住并显示「正在停止…」，
+     * 运行真正结束时会随窗口一起消失；若 [STOP_RESET_MS] 后仍在运行（例如取消被吞掉），
+     * 自动解锁让用户能再点一次，而不是留下一个按不动的按钮。
+     */
+    private fun bindStopButton(view: View) {
+        view.findViewById<View>(R.id.agent_island_stop)?.setOnClickListener {
+            if (stopRequested) return@setOnClickListener
+            stopRequested = true
+            store.requestStop()
+            applyStopState()
+            stopResetJob?.cancel()
+            stopResetJob = mainScope.launch {
+                delay(STOP_RESET_MS)
+                stopRequested = false
+                applyStopState()
+            }
+        }
+    }
+
+    private fun applyStopState() {
+        val root = rootView ?: return
+        val stop = root.findViewById<TextView>(R.id.agent_island_stop) ?: return
+        stop.isEnabled = !stopRequested
+        stop.alpha = if (stopRequested) 0.45f else 1f
+        val title = root.findViewById<TextView>(R.id.agent_island_title) ?: return
+        if (stopRequested) {
+            title.text = context.getString(R.string.agent_overlay_stopping)
+        } else if (currentStatus.isRunning) {
+            // 解锁后要把标题换回真实进度：心跳刷新只走 renderHeartbeat，不重新 bind 标题
+            title.text = currentStatus.title.ifBlank { context.getString(R.string.agent_overlay_running) }
+        }
     }
 
     private fun bind(status: AgentRunStatusStore.Status) {
         val view = rootView ?: return
         view.findViewById<TextView>(R.id.agent_island_title).text =
             status.title.ifBlank { context.getString(R.string.agent_overlay_running) }
+        applyStopState()
         val lineView = view.findViewById<TextView>(R.id.agent_island_line)
         if (status.latestLine.isBlank()) {
             lineView.visibility = View.GONE
@@ -325,9 +454,13 @@ class AgentOverlayController @Inject constructor(
         tickerJob = null
         dotAnimator?.cancel()
         dotAnimator = null
+        stopResetJob?.cancel()
+        stopResetJob = null
+        stopRequested = false
         // 手势标注是独立动画，不随状态岛显隐；动画结束后自行移除
         val view = rootView ?: return
         rootView = null
+        islandParams = null
         runCatching { windowManager?.removeViewImmediate(view) }
     }
 
@@ -423,7 +556,9 @@ class AgentOverlayController @Inject constructor(
         const val NOTIFICATION_ID = 0x0CB
         const val REQUEST_STOP = 0x0C1
         const val REQUEST_OPEN = 0x0C2
-        const val CAPTURE_HIDE_DELAY_MS = 150L
+
+        /** 岛上「停止」点下去后多久没停成就重新允许点击。 */
+        const val STOP_RESET_MS = 6_000L
         const val WAITING_HINT_MS = 20_000L
         const val STUCK_HINT_MS = 60_000L
         const val NORMAL_LINE_COLOR = 0xFF57534E.toInt()

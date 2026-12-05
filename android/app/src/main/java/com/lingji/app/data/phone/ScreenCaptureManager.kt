@@ -77,7 +77,7 @@ class ScreenCaptureManager @Inject constructor(
         dismissRequest()
     }
 
-    /** 截图前临时隐藏全局运行岛，避免悬浮窗被一并录进画面。 */
+    /** 截图前临时收起全局运行岛（含标注层），避免悬浮窗被一并录进画面。 */
     suspend fun capture(): CapturedFrame? =
         captureValid { ScreenCaptureService.capture() }
 
@@ -91,7 +91,7 @@ class ScreenCaptureManager @Inject constructor(
      */
     private suspend fun captureValid(block: suspend () -> CapturedFrame?): CapturedFrame? {
         repeat(2) {
-            val frame = overlayController.withHidden { block() } ?: return null
+            val frame = overlayController.withSuppressed(SuppressReason.ScreenCapture) { block() } ?: return null
             if (frame.displayGeneration != ScreenCaptureService.displayGeneration) {
                 invalidateFrame("显示代次在取帧期间变化")
                 return@repeat
