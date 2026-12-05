@@ -30,6 +30,7 @@ class ScreenshotTool(
             "仅在 get_screen 的控件树无法反映界面内容（游戏、画布、复杂 WebView）时使用；普通界面优先 get_screen。" +
             "点击/滑动/返回可能触发界面切换或加载：需要确认跳转结果时，用 wait_ms 延迟 1000~2000ms 再截图；" +
             "若画面仍是旧的，加大 wait_ms 重拍，确认画面确实未变化前不要重复点击。" +
+            "屏幕没有变化时系统本就不会产生新帧，此时会返回同一帧并在结果里标注 from_cache，这不是失败。" +
             "需要视觉模型与用户屏幕捕获授权。截图内容会发送给当前 AI 模型，涉及隐私界面先征得用户同意。" +
             "看到截图后，用 click 的 x/y 坐标点击（坐标按这张截图的像素，工具会自动换算成屏幕坐标）。"
 
@@ -52,27 +53,20 @@ class ScreenshotTool(
                 "suggestion" to "改用 get_screen 读取控件树，或请用户在设置中切换到支持视觉的模型"
             )
         }
-        if (!captureManager.isCapturing) {
-            captureManager.requestConsent()
-            return toolError(
-                ToolErrorCode.SCREEN_CAPTURE_DISABLED,
-                "屏幕捕获未开启，已向用户弹出授权请求",
-                "suggestion" to "请用户在弹窗中允许屏幕捕获，授权完成后重试本工具"
-            )
-        }
+        captureManager.captureGateError()?.let { return it }
         // 页面切换/加载需要时间：先等待再取帧，避免截到跳转前的旧画面导致重复点击
         val waitMs = (params.paramInt("wait_ms") ?: 0).coerceIn(0, 5000)
         val startedAt = System.currentTimeMillis()
         if (waitMs > 0) delay(waitMs.toLong())
-        val frame = captureManager.capture()
-            ?: return toolError(
-                ToolErrorCode.EXECUTION_FAILED,
-                "未取到屏幕画面",
-                "suggestion" to "稍等一秒重试；若持续失败请用户从通知栏停止捕获后重新授权"
-            )
+        val frame = captureManager.capture() ?: return captureManager.captureStatusError()
         // 信息岛：整步延时 = 等待页面加载 + 取帧压缩，AI 岛据此显示「截屏延时」
         val elapsedMs = System.currentTimeMillis() - startedAt
         val number = imageStore.addImages(listOf(frame.dataUri)).first()
+        // 屏幕没变化时取不到新帧，服务会把上一帧原样回传：这不是失败，别重拍、更别改点别的。
+        val cacheNote = if (frame.fromCache) {
+            "画面自上次截图后没有变化，本次返回的是 ${frame.frameAgeMs / 1000} 秒前的同一帧（同一显示代次，坐标仍然有效），" +
+                "不必重复截图；若你刚做过点击/滑动却仍是同一帧，说明界面确实没跳转。"
+        } else ""
         return buildJsonObject {
             "success" to true
             "image_number" to number
@@ -80,8 +74,11 @@ class ScreenshotTool(
             "image_height" to frame.imageHeight
             "elapsed_ms" to elapsedMs
             "capture_ms" to frame.captureMs
+            "from_cache" to frame.fromCache
+            "frame_age_ms" to frame.frameAgeMs
             "note" to "截图已压缩为 ${frame.imageWidth}x${frame.imageHeight} 并作为图片#$number 附在下一条消息中；" +
                 "本次截屏耗时 ${elapsedMs}ms（等待 ${waitMs}ms，取帧压缩 ${frame.captureMs}ms）；" +
+                cacheNote +
                 "click/swipe 的坐标直接用这张图的像素，工具会自动换算成屏幕坐标"
         }.toString()
     }

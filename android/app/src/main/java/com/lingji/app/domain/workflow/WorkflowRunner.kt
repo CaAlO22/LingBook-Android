@@ -20,6 +20,7 @@ import com.lingji.app.data.db.dao.WorkflowDao
 import com.lingji.app.data.db.dao.WorkflowNotebookDao
 import com.lingji.app.data.db.dao.WorkflowRunDao
 import com.lingji.app.data.phone.AccessibilitySelfHealer
+import com.lingji.app.data.phone.CaptureUnavailable
 import com.lingji.app.data.phone.ScreenCaptureManager
 import com.lingji.app.data.remote.LLMService
 import com.lingji.app.data.reminder.NoticeScheduler
@@ -81,7 +82,12 @@ class WorkflowRunner @Inject constructor(
             AccessibilitySelfHealer.ensureEnabled(context)
             // 手机操作前先要屏幕共享权限——未授权时弹窗等待，避免无画面反馈盲跑
             if (!screenCaptureManager.isCapturing && !screenCaptureManager.awaitConsent()) {
-                "手机操控前需要先开启屏幕共享，请在弹窗中允许后重试"
+                // 授权是应用级的：说清「之前那次被系统收回了」，用户才知道要重新点同意
+                if (screenCaptureManager.unavailableReason() == CaptureUnavailable.EXPIRED) {
+                    "之前的屏幕共享授权已被系统收回，请在弹窗中重新点「开始捕获」后重试（屏幕共享不是每个对话单独授权）"
+                } else {
+                    "手机操控前需要先开启屏幕共享，请在弹窗中允许后重试"
+                }
             } else {
                 null
             }
