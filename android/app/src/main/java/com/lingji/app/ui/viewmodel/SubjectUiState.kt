@@ -20,6 +20,11 @@ data class HomeChatMessage(
     val versionIndex: Int = 0,
     /** 版本导航：兄弟版本总数；1 表示无其他版本。 */
     val versionCount: Int = 1,
+    /**
+     * 版本导航：本条消息所属的版本组锚点（回答取所属回合的用户消息 id，用户消息取父行 id）。
+     * 切换版本后气泡 id 会变，界面要靠它把滚动位置留在同一组版本上，而不是靠气泡 id。
+     */
+    val versionAnchorId: String? = null,
     /** 该消息所属 agent 回合是否含工具调用（重试时提示副作用不回滚）。 */
     val turnHasTools: Boolean = false,
     /** 主动消息没有用户祖先；仅限制这类消息的重试，不禁用同会话普通消息操作。 */
