@@ -98,7 +98,16 @@ data class AISettings(
     /** 信息岛：重要通知是否使用 Android 16 灵动岛（实时动态），关闭后统一走普通通知。 */
     val liveUpdateEnabled: Boolean = true,
     /** 辅助模型配置，由 [assistantModelId] 解析得到；为空表示未启用。 */
-    val assistantModel: ModelConfig? = null
+    val assistantModel: ModelConfig? = null,
+    /**
+     * 搜索工具开关。开启前必须通过 DeepSeek Key 校验 + 连接测试
+     * （共享判定逻辑见 `com.lingji.agent.search.WebSearchGate`）。
+     *
+     * 与安卓端同名字段语义一致：值由平台的设置存储注入，不参与持久化结构。
+     */
+    val webSearchEnabled: Boolean = false,
+    /** 搜索用的 DeepSeek API Key；优先复用模型配置里的 DeepSeek Key，取不到才用单独填写的值。 */
+    val webSearchApiKey: String = ""
 )
 
 data class Fragment(

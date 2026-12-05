@@ -69,6 +69,10 @@ class ToolRegistry @Inject constructor(
     private val diaryDao: DiaryDao,
     private val habitDao: HabitDao,
     private val habitMaintenance: HabitMaintenance,
+    /** 搜索路径二的执行出口（DeepSeek Search 接口）。 */
+    webSearchGateway: com.lingji.app.data.remote.DeepSeekSearchGateway,
+    /** 搜索开关与密钥（SharedPreferences）；关闭时不把 web_search 暴露给模型。 */
+    private val webSearchConfigStore: com.lingji.app.data.search.WebSearchConfigStore,
     @ApplicationContext context: Context
 ) {
     private val tools: Map<String, Tool> = buildList {
@@ -105,11 +109,35 @@ class ToolRegistry @Inject constructor(
             )
         )
         addAll(ConversationTools.create(homeChatDao))
+        // 搜索路径二：模型不支持 DeepSeek 原生联网工具时，由它自己调用 web_search 联网。
+        add(
+            com.lingji.agent.search.WebSearchTool(
+                gateway = webSearchGateway,
+                apiKeyProvider = {
+                    val current = settingsRepository.getSettingsOnce()
+                    com.lingji.agent.search.DeepSeekWebSearch.resolveSearchApiKey(
+                        current.webSearchApiKey,
+                        current.apiKey
+                    )
+                }
+            )
+        )
     }.associateBy { it.name }
 
     fun getTool(name: String): Tool? = tools[name]
 
-    fun getAllTools(): List<Tool> = tools.values.toList()
+    /**
+     * 对外暴露的工具清单。
+     *
+     * `web_search` 只在搜索开关打开时出现：关着还挂一个必然失败的工具，
+     * 只会让模型白花一轮调用。开关值来自 SharedPreferences，读取是同步的。
+     */
+    private fun exposedTools(): List<Tool> = tools.values.filter { tool ->
+        tool.name != com.lingji.agent.search.DeepSeekWebSearch.PROXY_TOOL_NAME ||
+            webSearchConfigStore.enabled
+    }
+
+    fun getAllTools(): List<Tool> = exposedTools()
 
     /**
      * 对外开放 schema 时，为所有声明 subject_id 的工具追加 subject_title 可读定位参数。
@@ -117,7 +145,7 @@ class ToolRegistry @Inject constructor(
      * 错一两个字还能靠包含匹配救回。重名时返回候选列表，绝不擅自选一个。
      */
     fun toOpenAITools(): JsonArray = JsonArray().apply {
-        tools.values.forEach { add(withSubjectTitleAlias(it.toOpenAITool())) }
+        getAllTools().forEach { add(withSubjectTitleAlias(it.toOpenAITool())) }
         addAll(mcpManager.openAITools())
     }
 

@@ -17,10 +17,14 @@ import com.lingji.agent.port.PromptHabit
 import com.lingji.agent.port.RunStatusSink
 import com.lingji.agent.port.ToolProvider
 import com.lingji.agent.prompt.SystemPromptBuilder
+import com.lingji.agent.search.DeepSeekWebSearch
+import com.lingji.agent.search.WebSearchMode
+import com.lingji.agent.search.WebSearchTool
 import com.lingji.agent.tool.Tool
 import com.lingji.agent.tool.toOpenAITools
 import com.lingji.core.agent.windows.WindowsExecutor
 import com.lingji.core.agent.windows.WindowsTools
+import com.lingji.core.llm.DeepSeekSearchGateway
 import com.lingji.core.llm.LLMService
 import com.lingji.core.model.AISettings
 import com.lingji.core.model.ModelConfig
@@ -159,7 +163,31 @@ class DesktopAgentRunner(
 ) {
 
     fun tools(): ToolProvider =
-        SimpleToolRegistry(WindowsTools.create(executor, imageStore, settings) + DesktopNoteTools.create(notes))
+        SimpleToolRegistry(WindowsTools.create(executor, imageStore, settings) + DesktopNoteTools.create(notes) + searchTools())
+
+    /**
+     * 搜索路径二的 `web_search` 工具（与安卓端同一个共享实现）。
+     *
+     * 两种情况不注册：开关关着；或当前模型本身就能走 DeepSeek 服务端原生搜索——
+     * 原生搜索不按次计费，再挂一个按次收费的工具有害无益（安卓侧由
+     * `DeepSeekWebSearch.applyTo` 在请求体里剔除，桌面这里注册时就省掉）。
+     * 开关状态与 Key 都取自 [AISettings]，由桌面设置层合并进来。
+     */
+    private fun searchTools(): List<Tool> {
+        if (!settings.webSearchEnabled) return emptyList()
+        if (DeepSeekWebSearch.resolveMode(
+                settings.provider.name,
+                settings.modelName,
+                enabled = true
+            ) == WebSearchMode.DEEPSEEK_NATIVE
+        ) return emptyList()
+        val gateway = DeepSeekSearchGateway()
+        return listOf(
+            WebSearchTool(gateway = gateway, apiKeyProvider = {
+                DeepSeekWebSearch.resolveSearchApiKey(settings.webSearchApiKey, settings.apiKey)
+            })
+        )
+    }
 
     suspend fun runConversation(
         question: String,
@@ -172,7 +200,10 @@ class DesktopAgentRunner(
         includeWorkflows: Boolean = false,
     ) {
         val registered = WindowsTools.create(executor, imageStore, settings) +
-            DesktopNoteTools.create(notes) + extraTools
+            DesktopNoteTools.create(notes) +
+            // 调用方自己塞了同名工具时以调用方为准，避免注册出两个 web_search。
+            searchTools().filter { tool -> extraTools.none { it.name == tool.name } } +
+            extraTools
         val guarded = registered.map { tool ->
             object : Tool by tool {
                 override suspend fun execute(params: JsonObject): String {

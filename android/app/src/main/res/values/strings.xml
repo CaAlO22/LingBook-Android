@@ -816,4 +816,16 @@
     <string name="sync_restore_mode_merge_hint">保留本机数据，仅当云端记录更新时间更新时覆盖；本机较新的记录会补传到云端。</string>
     <string name="sync_restore_action">开始恢复</string>
     <string name="sync_restore_failed_hint">拉取云端快照失败时本机数据不会改动，可稍后重试。</string>
+
+    <!-- 搜索工具（DeepSeek 联网） -->
+    <string name="web_search_settings_title">搜索工具</string>
+    <string name="web_search_description">开启后，AI 可联网查询最新资料。当前对话使用 DeepSeek 支持的模型时，由 DeepSeek 服务端直接联网；使用其他模型时，由灵记调用 DeepSeek 搜索接口再把结果交给模型。</string>
+    <string name="web_search_enable">开启联网搜索</string>
+    <string name="web_search_key_reuse">将复用模型配置「%1$s」的 DeepSeek API Key，无需重复填写</string>
+    <string name="web_search_key_missing">还没有可用的 DeepSeek 模型配置，请在下方填入 API Key，并通过连接测试后才能开启</string>
+    <string name="web_search_api_key_label">DeepSeek API Key</string>
+    <string name="web_search_api_key_placeholder">仅用于调用 DeepSeek 搜索接口</string>
+    <string name="web_search_test_connection">测试连接</string>
+    <string name="web_search_testing">正在测试连接…</string>
+    <string name="web_search_mode_note">DeepSeek 的 flash 系模型（含 deepseek-v4-flash、deepseek-chat 等旧名）即使这轮带了其他工具，也由 DeepSeek 服务端联网搜索：搜索不按次计费，结果只作为 token 计入本轮用量，因此此时不会把收费的搜索工具挂给模型。deepseek-v4-pro 与非 DeepSeek 模型改由灵记调用 DeepSeek 搜索接口，除 token 外另按次扣费（每 1000 次有结果 5 元，失败或无结果不计费）。</string>
 </resources>

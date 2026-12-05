@@ -10,6 +10,9 @@ import com.lingji.app.data.db.ChatContentRepair
 import com.lingji.app.data.db.dao.HomeChatDao
 import com.lingji.app.data.db.dao.SyncTombstoneDao
 import com.lingji.agent.conversation.ChatContextPolicy
+import com.lingji.agent.search.DeepSeekKeySource
+import com.lingji.agent.search.WebSearchBlockReason
+import com.lingji.agent.search.WebSearchGate
 import com.lingji.agent.workflow.WorkflowCompletionReport
 import com.lingji.app.data.agent.AgentConversation
 import com.lingji.app.data.agent.AgentRunStatusStore
@@ -29,12 +32,14 @@ import com.lingji.app.data.remote.HomeAgentService
 import com.lingji.app.data.remote.IndexService
 import com.lingji.app.data.remote.LLMService
 import com.lingji.app.data.remote.ProviderBalanceService
+import com.lingji.app.data.remote.DeepSeekSearchGateway
 import com.lingji.app.data.remote.models.ChatMessage
 import com.lingji.app.data.remote.models.ImageContentPart
 import com.lingji.app.data.remote.models.ImageUrl
 import com.lingji.app.data.remote.models.TextContentPart
 import com.lingji.app.data.remote.models.ToolCall
 import com.lingji.app.data.repository.SettingsRepository
+import com.lingji.app.data.search.WebSearchConfigStore
 import com.lingji.app.data.repository.SubjectRepository
 import com.lingji.app.data.share.SharedPayload
 import com.lingji.app.domain.model.AISettings
@@ -103,7 +108,10 @@ class SubjectViewModel @Inject constructor(
     private val workflowRunner: com.lingji.app.domain.workflow.WorkflowRunner,
     private val workflowReportNotifier: WorkflowReportNotifier,
     private val dreamScheduler: DreamScheduler,
-    private val sayDeliveryCoordinator: SayDeliveryCoordinator
+    private val sayDeliveryCoordinator: SayDeliveryCoordinator,
+    /** 搜索工具开关与密钥（SharedPreferences）；连接测试走 DeepSeek Search 接口。 */
+    private val webSearchConfigStore: WebSearchConfigStore,
+    private val webSearchGateway: DeepSeekSearchGateway
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(SubjectUiState())
@@ -146,6 +154,18 @@ class SubjectViewModel @Inject constructor(
                 )
             }
         }.launchIn(viewModelScope)
+
+        // 复用的 DeepSeek Key 被删掉或改空时，把搜索开关一起关掉，
+        // 否则用户看到「已开启」，而每一轮搜索都会以「没有可用 Key」失败。
+        viewModelScope.launch {
+            settingsRepository.getModelConfigs().collect { configs ->
+                if (webSearchConfigStore.enforceKeyAvailability(configs)) {
+                    _uiState.update {
+                        it.copy(settings = it.settings.copy(webSearchEnabled = false, webSearchApiKey = ""))
+                    }
+                }
+            }
+        }
 
         viewModelScope.launch {
             homeChatDao.observeUnreadProactiveCount().collect { count ->
@@ -1091,6 +1111,99 @@ class SubjectViewModel @Inject constructor(
         viewModelScope.launch {
             settingsRepository.save(settings)
             dreamScheduler.reconcileSettings()
+        }
+    }
+
+    /**
+     * 搜索工具开关。
+     *
+     * 关闭是即时的（不校验、不联网）；开启必须走一次连接测试，
+     * 任何一步不满足都不写 `enabled`，UI 侧的开关随之回滚并展示 [onResult] 的原因。
+     */
+    fun setWebSearchEnabled(
+        enabled: Boolean,
+        userInputKey: String,
+        onResult: (Boolean, String) -> Unit
+    ) {
+        if (!enabled) {
+            webSearchConfigStore.enabled = false
+            webSearchConfigStore.clearTestState()
+            _uiState.update {
+                it.copy(settings = it.settings.copy(webSearchEnabled = false))
+            }
+            onResult(true, "")
+            return
+        }
+        runWebSearchTest(userInputKey, autoEnable = true, onResult = onResult)
+    }
+
+    /** 设置页的「测试连接」：只验证 Key 与接口可用性，不改变开关状态。 */
+    fun testWebSearchConnection(userInputKey: String, onResult: (Boolean, String) -> Unit) {
+        runWebSearchTest(userInputKey, autoEnable = false, onResult = onResult)
+    }
+
+    /**
+     * 连接测试的共用实现：先本地校验 Key 形态，再打一次最小搜索。
+     *
+     * 形态不合法时直接返回，不发请求 —— Search 接口按成功请求计费，
+     * 也不该拿一枚明显坏的 Key 去撞供应商。
+     */
+    private fun runWebSearchTest(
+        userInputKey: String,
+        autoEnable: Boolean,
+        onResult: (Boolean, String) -> Unit
+    ) {
+        viewModelScope.launch {
+            val configs = _uiState.value.modelConfigs
+            val existingKey = webSearchConfigStore.reusableKeyFromConfigs(configs)
+            val typedKey = userInputKey.ifBlank { webSearchConfigStore.customApiKey }
+            val precheck = WebSearchGate.validate(existingKey, typedKey, connectionTested = null)
+            if (!precheck.allowed && precheck.blockReason != WebSearchBlockReason.NOT_TESTED) {
+                webSearchConfigStore.enabled = false
+                webSearchConfigStore.clearTestState()
+                onResult(false, precheck.reasonText)
+                return@launch
+            }
+            val failure = runCatching { webSearchGateway.probe(precheck.apiKey) }
+                .getOrElse { e -> "无法连接 DeepSeek 搜索接口：${e.message ?: "网络异常"}" }
+            val activation = WebSearchGate.validate(
+                existingKey = existingKey,
+                userInputKey = typedKey,
+                connectionTested = failure == null,
+                failureText = failure.orEmpty()
+            )
+            webSearchConfigStore.lastTestPassed = activation.allowed
+            webSearchConfigStore.lastTestMessage =
+                if (activation.allowed) "连接测试成功" else activation.reasonText
+            if (!activation.allowed) {
+                // 测试没过就不满足开启条件；已开启的一并关掉，避免留下必然失败的「已开启」。
+                webSearchConfigStore.enabled = false
+                _uiState.update { it.copy(settings = it.settings.copy(webSearchEnabled = false)) }
+                onResult(false, activation.reasonText)
+                return@launch
+            }
+            // 能复用模型配置的 Key 就不重复存一份，避免同一枚密钥两处漂移。
+            if (activation.keySource == DeepSeekKeySource.USER_INPUT) {
+                webSearchConfigStore.customApiKey = activation.apiKey
+            }
+            webSearchConfigStore.recordKeySource(
+                activation.keySource,
+                if (activation.keySource == DeepSeekKeySource.EXISTING_MODEL_CONFIG)
+                    webSearchConfigStore.reusableKeyConfigId(configs)
+                else ""
+            )
+            if (autoEnable) {
+                webSearchConfigStore.enabled = true
+                _uiState.update {
+                    it.copy(
+                        settings = it.settings.copy(
+                            webSearchEnabled = true,
+                            webSearchApiKey = activation.apiKey
+                        )
+                    )
+                }
+            }
+            onResult(true, webSearchConfigStore.lastTestMessage)
         }
     }
 

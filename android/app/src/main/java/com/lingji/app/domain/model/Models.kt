@@ -98,7 +98,20 @@ data class AISettings(
     /** 信息岛：重要通知是否使用 Android 16 灵动岛（实时动态），关闭后统一走普通通知。 */
     val liveUpdateEnabled: Boolean = true,
     /** 辅助模型配置，由 [assistantModelId] 解析得到；为空表示未启用。 */
-    val assistantModel: ModelConfig? = null
+    val assistantModel: ModelConfig? = null,
+    /**
+     * 搜索工具开关。开启前必须通过 DeepSeek Key 校验 + 连接测试（见 WebSearchGate）。
+     *
+     * 刻意不放进 Room 的 settings 表：值由 `WebSearchConfigStore`（SharedPreferences）提供，
+     * 在 SettingsRepository 里合并进领域模型，避免为单个开关 bump 数据库版本与迁移。
+     */
+    val webSearchEnabled: Boolean = false,
+    /**
+     * 搜索用的 DeepSeek API Key。
+     *
+     * 优先复用模型配置里已有的 DeepSeek Key；没有时才用用户在搜索设置里单独填入的值。
+     */
+    val webSearchApiKey: String = ""
 )
 
 data class Fragment(

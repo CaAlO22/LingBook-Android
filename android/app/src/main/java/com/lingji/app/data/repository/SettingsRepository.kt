@@ -6,6 +6,7 @@ import com.lingji.app.data.db.dao.SyncTombstoneDao
 import com.lingji.app.data.db.entities.ModelConfigEntity
 import com.lingji.app.data.db.entities.SettingsEntity
 import com.lingji.app.data.db.entities.SyncTombstoneEntity
+import com.lingji.app.data.search.WebSearchConfigStore
 import com.lingji.app.data.sync.SyncRepository
 import com.lingji.app.domain.model.AISettings
 import com.lingji.app.domain.model.APIProvider
@@ -24,7 +25,9 @@ import javax.inject.Singleton
 class SettingsRepository @Inject constructor(
     private val settingsDao: SettingsDao,
     private val modelConfigDao: ModelConfigDao,
-    private val tombstoneDao: SyncTombstoneDao
+    private val tombstoneDao: SyncTombstoneDao,
+    /** 搜索开关与密钥走 SharedPreferences，不进 Room，以免 bump 数据库版本。 */
+    private val webSearchConfigStore: WebSearchConfigStore
 ) {
     /** 设置与模型配置合并后输出：主模型字段由 [AISettings.primaryModelId] 解析得到。 */
     fun getSettings(): Flow<AISettings> = combine(
@@ -91,7 +94,10 @@ class SettingsRepository @Inject constructor(
             dndEndMinutes = dndEndMinutes,
             dreamDebounceMinutes = dreamDebounceMinutes,
             liveUpdateEnabled = liveUpdateEnabled,
-            assistantModel = assistant
+            assistantModel = assistant,
+            // 搜索开关不落 Room：从 SharedPreferences 读取，并把生效的 DeepSeek Key 一起解析出来。
+            webSearchEnabled = webSearchConfigStore.enabled,
+            webSearchApiKey = webSearchConfigStore.resolveApiKey(configs).orEmpty()
         )
     }
 

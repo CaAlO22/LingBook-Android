@@ -84,6 +84,7 @@ import com.lingji.app.domain.provider.ProviderRegistry
 import com.lingji.app.ui.components.DeleteConfirmDialog
 import com.lingji.app.ui.screens.changelog.ChangelogDialog
 import com.lingji.app.ui.settings.ModelConfigEditorDialog
+import com.lingji.app.ui.settings.WebSearchSettingsContent
 import com.lingji.app.ui.settings.components.ModelBalanceRow
 import com.lingji.app.ui.settings.components.ModelConfigPicker
 import com.lingji.app.ui.settings.components.ModelConfigRow
@@ -527,6 +528,21 @@ fun SettingsScreen(
                                 onCheckedChange = { viewModel.saveSettings(settings.copy(liveUpdateEnabled = it)) }
                             )
                         }
+                        // 搜索工具：开启前必须校验 DeepSeek Key 并测试连接通过
+                        SettingsCard(title = stringResource(R.string.web_search_settings_title)) {
+                            WebSearchSettingsContent(
+                                settings = settings,
+                                modelConfigs = uiState.modelConfigs,
+                                enabled = settings.webSearchEnabled,
+                                onSetEnabled = { enabled, keyInput, onResult ->
+                                    viewModel.setWebSearchEnabled(enabled, keyInput, onResult)
+                                },
+                                onTest = { keyInput, onResult ->
+                                    viewModel.testWebSearchConnection(keyInput, onResult)
+                                }
+                            )
+                        }
+
                         // 3.0 助理能力：工作流 / 记忆 / MCP 三个管理入口
                         SettingsCard(title = stringResource(R.string.settings_group_assistant)) {
                             OutlinedButton(

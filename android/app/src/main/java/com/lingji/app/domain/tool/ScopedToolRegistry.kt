@@ -65,7 +65,9 @@ class ScopedToolRegistry(
             "remember", "search_memory", "forget_memory",
             "query_diary", "search_habits", "revise_habit", "retire_habit",
             "list_conversations", "get_conversation", "search_conversations",
-            "notice", "list_notices", "cancel_notice"
+            "notice", "list_notices", "cancel_notice",
+            // 联网搜索与笔记作用域无关，单笔记问答同样需要；开关关闭时不会出现在 getAllTools() 里。
+            "web_search"
         )
     }
 
