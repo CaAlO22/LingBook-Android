@@ -57,6 +57,7 @@ import com.lingji.app.domain.model.PageIndexEntry
 import com.lingji.app.domain.model.SearchResult
 import com.lingji.app.domain.model.Subject
 import com.lingji.app.domain.model.SubjectType
+import com.lingji.app.domain.model.TempTodo
 import com.lingji.app.domain.model.TodoRepeat
 import com.lingji.app.domain.model.currentPeriodStart
 import com.lingji.app.domain.model.fullNoteContent
@@ -82,6 +83,8 @@ import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
@@ -599,6 +602,53 @@ class SubjectViewModel @Inject constructor(
                 subjectRepository.resetTodoDone(subject.id, now)
             }
             subjectRepository.setTodoItemDone(itemId, true)
+        }
+    }
+
+    // ───────────────── 聚合页：临时代办 ─────────────────
+
+    /**
+     * 临时代办载体笔记的创建锁。
+     *
+     * [SubjectRepository.insert] 会按笔记里的条目重写 `todo_items`，若并发里第二次插入带空
+     * 条目列表的载体笔记，会把刚写入的临时代办清掉，因此创建必须串行且以**库里的实际行**为准。
+     */
+    private val tempTodoCreation = Mutex()
+
+    /**
+     * 聚合页新增一条临时代办：写入固定 id 的普通待办笔记，笔记不存在时先惰性创建。
+     * 提醒由 [SubjectRepository.addTodoItem] 内部的 [com.lingji.app.data.reminder.TodoReminderScheduler]
+     * 统一排定，这里不再另起调度。
+     */
+    fun addTempTodo(
+        content: String,
+        reminderEnabled: Boolean = false,
+        reminderMinutes: Int = -1,
+        reminderAt: Long = 0
+    ) {
+        val trimmed = content.trim()
+        if (trimmed.isEmpty()) return
+        viewModelScope.launch {
+            ensureTempTodoSubject()
+            subjectRepository.addTodoItem(
+                subjectId = TempTodo.SUBJECT_ID,
+                content = trimmed,
+                reminderEnabled = reminderEnabled,
+                reminderMinutes = reminderMinutes,
+                reminderAt = reminderAt
+            )
+        }
+    }
+
+    /** 确保临时代办载体笔记存在（普通 TODO 笔记，一次性重复规则；笔记列表侧已过滤不展示）。 */
+    private suspend fun ensureTempTodoSubject() {
+        if (subjectRepository.getSubjectByIdOnce(TempTodo.SUBJECT_ID) != null) return
+        tempTodoCreation.withLock {
+            // 双重检查：等锁期间另一条添加可能已经把笔记建好了。
+            if (subjectRepository.getSubjectByIdOnce(TempTodo.SUBJECT_ID) != null) return
+            subjectRepository.insert(
+                Subject.create(TempTodo.TITLE, SubjectType.TODO).copy(id = TempTodo.SUBJECT_ID)
+            )
         }
     }
 
@@ -1466,6 +1516,22 @@ class SubjectViewModel @Inject constructor(
     /** UI 消费跳页请求后复位，避免返回首页时再次执行旧动画。 */
     fun consumeLingentNavRequest() {
         _uiState.update { it.copy(lingentNavRequest = 0) }
+    }
+
+    /**
+     * 信息岛：请求聚合页定位到某个分区 / 条目（点待办提醒通知进来时用）。
+     *
+     * 计数器只递增不复位：聚合页此刻可能还没被组合（冷启动、刚返回首页），
+     * 复位会让定位请求在页面出现前消失；页面按计数器变化滚动，重复滚动同一位置无副作用。
+     */
+    fun requestAggregationFocus(section: String, itemId: String?) {
+        _uiState.update {
+            it.copy(
+                aggregationFocusRequest = it.aggregationFocusRequest + 1,
+                aggregationFocusSection = section,
+                aggregationFocusItemId = itemId
+            )
+        }
     }
 
     private fun loadHomeFragments() {

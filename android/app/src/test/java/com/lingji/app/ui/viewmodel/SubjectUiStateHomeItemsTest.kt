@@ -4,6 +4,7 @@ import com.lingji.app.domain.model.Folder
 import com.lingji.app.domain.model.HomeItem
 import com.lingji.app.domain.model.Subject
 import com.lingji.app.domain.model.SubjectType
+import com.lingji.app.domain.model.TempTodo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -56,5 +57,39 @@ class SubjectUiStateHomeItemsTest {
 
         val titles = state.homeItems.filterIsInstance<HomeItem.NoteItem>().map { it.subject.title }
         assertEquals(setOf("无归属", "悬空归属"), titles.toSet())
+    }
+
+    // ─────────────── 聚合页临时代办的载体笔记 ───────────────
+
+    private val stateWithTempCarrier = SubjectUiState(
+        subjects = listOf(
+            Subject(id = "s1", title = "购物清单", type = SubjectType.TODO),
+            Subject(id = TempTodo.SUBJECT_ID, title = TempTodo.TITLE, type = SubjectType.TODO),
+            Subject(id = "f1note", title = "文件夹内笔记", type = SubjectType.NOTEBOOK, folderId = "f1")
+        ),
+        folders = listOf(Folder(id = "f1", name = "英语"))
+    )
+
+    @Test
+    fun `temp todo carrier note is hidden from home items but kept in subjects`() {
+        val titles = stateWithTempCarrier.homeItems.filterIsInstance<HomeItem.NoteItem>().map { it.subject.title }
+        assertTrue(titles.none { it == TempTodo.TITLE })
+        // 数据层不动它：Agent 工具与提醒调度依旧能读到这篇笔记
+        assertEquals(1, stateWithTempCarrier.subjects.count { it.id == TempTodo.SUBJECT_ID })
+        assertEquals(2, stateWithTempCarrier.visibleSubjects.size)
+    }
+
+    @Test
+    fun `temp todo carrier note is hidden from folder contents too`() {
+        val state = SubjectUiState(
+            subjects = listOf(
+                Subject(id = "n1", title = "正常笔记", type = SubjectType.NOTEBOOK, folderId = "f1"),
+                Subject(id = TempTodo.SUBJECT_ID, title = TempTodo.TITLE, type = SubjectType.TODO, folderId = "f1")
+            ),
+            folders = listOf(Folder(id = "f1", name = "英语"))
+        )
+
+        val titles = state.folderContents("f1").filterIsInstance<HomeItem.NoteItem>().map { it.subject.title }
+        assertEquals(listOf("正常笔记"), titles)
     }
 }

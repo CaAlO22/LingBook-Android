@@ -45,6 +45,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.lingji.app.data.reminder.TodoReminderLanding
 import com.lingji.app.data.share.SharedPayload
 import com.lingji.app.ui.components.AiRunningIsland
 import com.lingji.app.ui.screens.FolderScreen
@@ -257,7 +258,9 @@ fun LingjiNavigation(
     openNoticeConversation: String? = null,
     onNoticeConversationConsumed: () -> Unit = {},
     sharedPayload: SharedPayload? = null,
-    onSharedPayloadConsumed: () -> Unit = {}
+    onSharedPayloadConsumed: () -> Unit = {},
+    openTodoReminder: TodoReminderLanding? = null,
+    onTodoReminderConsumed: () -> Unit = {}
 ) {
     val navController = rememberNavController()
     val viewModel: SubjectViewModel = hiltViewModel()
@@ -282,6 +285,10 @@ fun LingjiNavigation(
     // 信息岛：点助理通知时无论当前在哪个二级页，都先回到首页再打开对应主动会话
     LaunchedEffect(openNoticeConversation) {
         if (!openNoticeConversation.isNullOrBlank()) navController.popBackStack("gallery", inclusive = false)
+    }
+    // 信息岛：点待办提醒通知同样先回到首页，再由首页跳到聚合页并定位分区
+    LaunchedEffect(openTodoReminder) {
+        if (openTodoReminder != null) navController.popBackStack("gallery", inclusive = false)
     }
     // 信息岛：是否手势导航——手势返回没有应用内按下记录，用于决定返回终点
     val context = LocalContext.current
@@ -461,7 +468,9 @@ fun LingjiNavigation(
                         },
                         onOpenSettings = { navController.navigate("settings") },
                         openNoticeConversation = openNoticeConversation,
-                        onNoticeConversationConsumed = onNoticeConversationConsumed
+                        onNoticeConversationConsumed = onNoticeConversationConsumed,
+                        openTodoReminder = openTodoReminder,
+                        onTodoReminderConsumed = onTodoReminderConsumed
                     )
                 }
             }

@@ -5,6 +5,7 @@ import com.lingji.app.data.db.dao.SubjectSummaryDao
 import com.lingji.app.data.repository.SubjectRepository
 import com.lingji.app.domain.model.Subject
 import com.lingji.app.domain.model.SubjectType
+import com.lingji.app.domain.model.TempTodo
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.mockk
@@ -43,6 +44,23 @@ class SubjectToolsTest {
         assertTrue(result.contains("\"id\":\"s1\""))
         assertTrue(result.contains("\"title\":\"Math\""))
         assertTrue(result.contains("\"type\":\"NOTEBOOK\""))
+    }
+
+    /**
+     * 临时代办的载体笔记只在界面展示层被过滤，工具层读的是仓储原始列表，
+     * 所以 agent 仍能在笔记列表里看到并定位它（用户说「看下我的临时代办」时可用）。
+     */
+    @Test
+    fun list_subjects_still_includes_temp_todo_carrier_note() = runTest {
+        coEvery { repo.getAllSubjects() } returns flowOf(
+            listOf(
+                Subject(id = "s1", title = "Math", type = SubjectType.NOTEBOOK),
+                Subject(id = TempTodo.SUBJECT_ID, title = TempTodo.TITLE, type = SubjectType.TODO)
+            )
+        )
+        val result = toolMap["list_subjects"]!!.execute(JsonObject())
+        assertTrue(result, result.contains("\"id\":\"${TempTodo.SUBJECT_ID}\""))
+        assertTrue(result, result.contains("\"title\":\"${TempTodo.TITLE}\""))
     }
 
     @Test

@@ -106,6 +106,7 @@ import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
 import com.lingji.app.R
 import com.lingji.app.data.file.SubjectImportResult
+import com.lingji.app.data.reminder.TodoReminderLanding
 import com.lingji.app.domain.model.Folder
 import com.lingji.app.domain.model.HomeItem
 import com.lingji.app.domain.model.HomePageMode
@@ -156,6 +157,9 @@ fun SubjectGalleryScreen(
     onOpenSettings: () -> Unit,
     openNoticeConversation: String? = null,
     onNoticeConversationConsumed: () -> Unit = {},
+    /** 信息岛：点待办提醒通知进来——跳到聚合页并定位到对应分区/条目。 */
+    openTodoReminder: TodoReminderLanding? = null,
+    onTodoReminderConsumed: () -> Unit = {},
     impressionViewModel: ImpressionViewModel = hiltViewModel()
 ) {
     val uiState by viewModel.uiState.collectAsState()
@@ -179,6 +183,13 @@ fun SubjectGalleryScreen(
         viewModel.openNoticeConversationChat(conversationId)
         pagerState.scrollToPage(0)
         onNoticeConversationConsumed()
+    }
+    // 信息岛：点待办提醒通知落到聚合页（pager 第 2 页），分区内的滚动由聚合页完成。
+    LaunchedEffect(openTodoReminder) {
+        val landing = openTodoReminder ?: return@LaunchedEffect
+        pagerState.scrollToPage(2)
+        viewModel.requestAggregationFocus(landing.section, landing.itemId)
+        onTodoReminderConsumed()
     }
     // ViewModel 请求跳转 Lingent 页（分享接力、碎片整理等）
     LaunchedEffect(uiState.lingentNavRequest) {
@@ -478,7 +489,8 @@ fun SubjectGalleryScreen(
                             onCorrectImpression = { impressionViewModel.correct(it) }
                         )
                     } else if (page == 1) {
-                        if (uiState.subjects.isEmpty() && uiState.folders.isEmpty()) {
+                        // 临时代办的载体笔记不进笔记列表，判断"首页有没有东西"时要排除它。
+                        if (uiState.visibleSubjects.isEmpty() && uiState.folders.isEmpty()) {
                             EmptySubjectState(onCreate = { showAddDialog = true })
                         } else {
                             // 信息岛：网格与拖拽浮层必须放进同一个 Box，
@@ -747,7 +759,23 @@ fun SubjectGalleryScreen(
                                 if (!uiState.homeChatExpanded) {
                                     viewModel.toggleHomeChat()
                                 }
-                            }
+                            },
+                            // 临时代办：条目写进隐藏的待办笔记，增删改与提醒全部在页内完成
+                            onTempTodoAdd = { content, enabled, minutes, at ->
+                                viewModel.addTempTodo(content, enabled, minutes, at)
+                            },
+                            onTempTodoToggle = { itemId, done ->
+                                viewModel.setTodoItemDone(itemId, done)
+                            },
+                            onTempTodoUpdate = { itemId, content, enabled, minutes, at ->
+                                viewModel.updateTodoItem(itemId, content, enabled, minutes, at)
+                            },
+                            onTempTodoDelete = { itemId ->
+                                viewModel.deleteTodoItem(itemId)
+                            },
+                            focusRequest = uiState.aggregationFocusRequest,
+                            focusSection = uiState.aggregationFocusSection,
+                            focusItemId = uiState.aggregationFocusItemId
                         )
                     }
                 }

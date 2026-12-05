@@ -22,10 +22,22 @@ import com.lingji.app.data.repository.SettingsRepository
 import com.lingji.app.domain.model.TodoRepeat
 import com.lingji.app.domain.model.TodoRepeatType
 import com.lingji.app.domain.model.currentPeriodStart
+import com.lingji.app.domain.model.isTempTodoSubjectId
 import com.lingji.app.domain.model.nextReminderAt
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import javax.inject.Singleton
+
+/**
+ * 信息岛：点待办提醒通知后要在聚合页落到的位置。
+ *
+ * [section] 取 [TodoReminderScheduler.SECTION_TEMP] / [SECTION_TODO]，
+ * [itemId] 为单条待办提醒的条目 id；整表提醒没有具体条目，为 null。
+ */
+data class TodoReminderLanding(
+    val section: String,
+    val itemId: String?
+)
 
 /**
  * 信息岛：待办提醒调度。
@@ -51,6 +63,23 @@ class TodoReminderScheduler @Inject constructor(
         const val EXTRA_AT = "reminder_at"
         const val KIND_ITEM = "item"
         const val KIND_LIST = "list"
+
+        /**
+         * 信息岛：点提醒通知的落点——聚合页及其分区。
+         *
+         * 通知点击 intent 一直带着 open_subject_id，但导航层从未消费它（点开只是把应用带到前台）。
+         * 这里改为落进聚合页：临时代办定位到「临时代办」分区，普通待办定位到「未完成待办」分区，
+         * 单条提醒还能进一步滚到那一行；闹钟调度不受影响。
+         */
+        const val EXTRA_TARGET_SECTION = "todo_reminder_section"
+        const val EXTRA_TARGET_ITEM_ID = "todo_reminder_item_id"
+        const val SECTION_TEMP = "temp"
+        const val SECTION_TODO = "todo"
+
+        /** 载体笔记（临时代办）落在临时代办分区，其余待办笔记落在未完成待办分区。 */
+        fun reminderTapSection(subjectId: String): String =
+            if (isTempTodoSubjectId(subjectId)) SECTION_TEMP else SECTION_TODO
+
         private const val CHANNEL_ID = "todo_reminders"
         private const val TAG = "TodoReminder"
     }
@@ -114,6 +143,7 @@ class TodoReminderScheduler @Inject constructor(
                 title = subject.title.ifBlank { context.getString(R.string.todo_reminder_channel) },
                 text = item.content,
                 openSubjectId = subject.id,
+                targetItemId = item.id,
                 chipText = context.getString(R.string.todo_live_chip_item)
             )
         }
@@ -234,7 +264,14 @@ class TodoReminderScheduler @Inject constructor(
 
     private fun notificationId(kind: String, id: String): Int = ("todo:$kind:$id").hashCode()
 
-    private suspend fun notify(notificationId: Int, title: String, text: String, openSubjectId: String, chipText: String) {
+    private suspend fun notify(
+        notificationId: Int,
+        title: String,
+        text: String,
+        openSubjectId: String,
+        chipText: String,
+        targetItemId: String? = null
+    ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
@@ -246,6 +283,9 @@ class TodoReminderScheduler @Inject constructor(
         val tapIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra("open_subject_id", openSubjectId)
+            // 信息岛：点通知落到聚合页对应分区，单条提醒再精确到那一行
+            putExtra(EXTRA_TARGET_SECTION, reminderTapSection(openSubjectId))
+            targetItemId?.let { putExtra(EXTRA_TARGET_ITEM_ID, it) }
             // 信息岛：灵动岛通知常驻状态栏，点开即撤销，避免胶囊残留
             putExtra(ImportantNotification.EXTRA_DISMISS_NOTIFICATION_ID, notificationId)
         }
