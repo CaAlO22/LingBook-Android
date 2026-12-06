@@ -396,7 +396,7 @@ class DesktopSyncLocalStore(private val db: LingjiDesktopDb) : SyncLocalStore {
             idField = "id",
             columns = listOf(
                 "id", "subjectId", "content", "isDone", "sortOrder", "createdAt", "updatedAt",
-                "reminderEnabled", "reminderMinutes", "reminderAt",
+                "reminderEnabled", "reminderMinutes", "reminderAt", "completedAt",
             ),
             textColumns = setOf("id", "subjectId", "content"),
             booleanColumns = setOf("isDone", "reminderEnabled"),

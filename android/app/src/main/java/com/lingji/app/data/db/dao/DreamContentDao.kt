@@ -15,8 +15,12 @@ interface DreamContentDao {
     @Query("SELECT id, content AS text, updatedAt FROM fragments WHERE updatedAt > :since AND updatedAt <= :snapshotAt ORDER BY updatedAt ASC")
     suspend fun fragmentsSince(since: Long, snapshotAt: Long): List<DreamTextRow>
 
-    @Query("SELECT id, content AS text, updatedAt FROM todo_items WHERE updatedAt > :since AND updatedAt <= :snapshotAt ORDER BY updatedAt ASC")
-    suspend fun todosSince(since: Long, snapshotAt: Long): List<DreamTextRow>
+    /**
+     * 待办素材额外带上完成状态与完成时刻：dream 要把「用户什么时候勾掉的」写进条目。
+     * 其余表共用 [DreamTextRow]，这里单独一个行类型，不去污染通用形状。
+     */
+    @Query("SELECT id, content AS text, updatedAt, isDone, completedAt FROM todo_items WHERE updatedAt > :since AND updatedAt <= :snapshotAt ORDER BY updatedAt ASC")
+    suspend fun todosSince(since: Long, snapshotAt: Long): List<DreamTodoRow>
 
     @Query("SELECT id, content AS text, updatedAt FROM home_messages WHERE updatedAt > :since AND updatedAt <= :snapshotAt AND role IN ('user','assistant') AND conversation_id != 'agent-notice-inbox' AND conversation_id NOT LIKE 'proactive:%' ORDER BY updatedAt ASC")
     suspend fun messagesSince(since: Long, snapshotAt: Long): List<DreamTextRow>
@@ -65,3 +69,12 @@ interface DreamContentDao {
 data class DreamSubjectRow(val id: String, val text: String, val updatedAt: Long)
 data class DreamTextRow(val id: String, val text: String, val updatedAt: Long)
 data class DreamTextOnlyRow(val text: String)
+
+/** 待办行：completedAt = 0 表示没有完成时刻（未完成、取消过勾选、或迁移前的历史行）。 */
+data class DreamTodoRow(
+    val id: String,
+    val text: String,
+    val updatedAt: Long,
+    val isDone: Boolean,
+    val completedAt: Long
+)

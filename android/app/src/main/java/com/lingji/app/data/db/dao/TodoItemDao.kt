@@ -27,8 +27,9 @@ interface TodoItemDao {
     @Query("DELETE FROM todo_items WHERE id = :id")
     suspend fun deleteById(id: String)
 
-    @Query("UPDATE todo_items SET isDone = :isDone, updatedAt = :updatedAt WHERE id = :id")
-    suspend fun updateDone(id: String, isDone: Boolean, updatedAt: Long)
+    /** 勾选/取消勾选。[completedAt] 由调用方给：勾选时是完成那一刻，取消时传 0（不保留旧值）。 */
+    @Query("UPDATE todo_items SET isDone = :isDone, updatedAt = :updatedAt, completedAt = :completedAt WHERE id = :id")
+    suspend fun updateDone(id: String, isDone: Boolean, updatedAt: Long, completedAt: Long)
 
     @Query("UPDATE todo_items SET content = :content, updatedAt = :updatedAt WHERE id = :id")
     suspend fun updateContent(id: String, content: String, updatedAt: Long)
@@ -74,7 +75,8 @@ interface TodoItemDao {
     @Query("UPDATE todo_items SET sortOrder = :sortOrder, updatedAt = :updatedAt WHERE id = :id")
     suspend fun updateSortOrder(id: String, sortOrder: Int, updatedAt: Long)
 
-    @Query("UPDATE todo_items SET isDone = 0, updatedAt = :updatedAt WHERE subjectId = :subjectId AND isDone = 1")
+    /** 新周期重置：勾选与完成时间一起清零，否则上一周期的「完成于」会留到本周期。 */
+    @Query("UPDATE todo_items SET isDone = 0, updatedAt = :updatedAt, completedAt = 0 WHERE subjectId = :subjectId AND isDone = 1")
     suspend fun resetDoneBySubject(subjectId: String, updatedAt: Long)
 
     // ── 云同步 ──

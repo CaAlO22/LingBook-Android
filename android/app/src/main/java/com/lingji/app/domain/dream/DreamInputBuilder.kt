@@ -1,5 +1,7 @@
 package com.lingji.app.domain.dream
 
+import com.lingji.app.util.TimeFormat
+
 /** 预算内组装 dream 输入：笔记全文优先，长对话取首尾，工作流取摘要。 */
 data class DreamInputItem(
     val type: String,
@@ -23,6 +25,21 @@ object DreamInputBuilder {
 
     /** 图片二进制不参与整理：base64 只会吃掉预算，模型也读不出内容。 */
     fun sanitize(text: String): String = dataUriImageRegex.replace(text, "〔图示〕")
+
+    /**
+     * 待办条目进 dream 素材的写法，状态一律写明白：
+     * `买牛奶（未完成）`、`买牛奶（已完成，用户完成于 2026-12-06 21:14）`、`买牛奶（已完成）`。
+     *
+     * 完成时刻是**事件自己的时间**，跟「应用凌晨几点跑整理」是两回事，可以进 prompt；
+     * 后者仍然只给日期（见 DreamPrompt）。
+     * 没有完成时刻就只写状态、不写时间：取消过勾选、以及迁移前的历史行都是 completedAt = 0，
+     * 此时凭空补一个时刻、或写出「未完成于」这种说法，都比留空更糟。
+     */
+    fun todoText(content: String, isDone: Boolean, completedAt: Long): String = when {
+        !isDone -> "$content（未完成）"
+        completedAt > 0L -> "$content（已完成，用户完成于 ${TimeFormat.at(completedAt)}）"
+        else -> "$content（已完成）"
+    }
 
     /**
      * 按时间顺序选择完整条目，绝不截断后推进水位线。

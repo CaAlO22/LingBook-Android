@@ -392,7 +392,15 @@ class DreamCoordinator @Inject constructor(
             add(DreamInputItem("碎片", it.id, it.updatedAt, it.text))
         }
         contentDao.todosSince(since, snapshotAt).forEach {
-            add(DreamInputItem("待办", it.id, it.updatedAt, it.text))
+            // 完成时刻写进正文，dream 才知道这件事是「什么时候被勾掉的」
+            add(
+                DreamInputItem(
+                    "待办",
+                    it.id,
+                    it.updatedAt,
+                    DreamInputBuilder.todoText(it.text, it.isDone, it.completedAt)
+                )
+            )
         }
         contentDao.messagesSince(since, snapshotAt).forEach {
             add(DreamInputItem("对话", it.id, it.updatedAt, it.text))

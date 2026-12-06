@@ -18,6 +18,7 @@ import com.lingji.app.domain.tool.paramString
 import com.lingji.app.domain.tool.subjectNotFound
 import com.lingji.app.domain.tool.toolError
 import com.lingji.app.domain.tool.unsupportedForSubjectType
+import com.lingji.app.util.TimeFormat
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.LocalTime
@@ -149,6 +150,10 @@ object TodoTools {
         "id" to item.id
         "content" to item.content
         "is_done" to item.isDone
+        // 0 = 从未完成或取消过勾选（含迁移前的历史行），此时一个字的时间都不提，免得模型当成事实。
+        if (item.completedAt > 0L) {
+            "completed_at" to formatAt(item.completedAt)
+        }
         if (item.reminderEnabled) {
             if (repeat.type == TodoRepeatType.ONCE) {
                 "reminder_at" to formatAt(item.reminderAt)
@@ -194,19 +199,18 @@ object TodoTools {
     private fun formatMinutes(minutes: Int): String =
         String.format("%02d:%02d", minutes / 60, minutes % 60)
 
-    private fun formatAt(at: Long): String =
-        LocalDateTime.ofInstant(java.time.Instant.ofEpochMilli(at), ZoneId.systemDefault())
-            .format(AT_FORMATTER)
+    private fun formatAt(at: Long): String = TimeFormat.at(at)
 
     private val TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
     private val DATE_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd")
-    private val AT_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
 
     private class ListTodos(private val repo: SubjectRepository) : Tool {
         override val name = "list_todos"
         override val description = "列出待办（TODO）笔记的全部待办项，返回 {repeat, count, items}。" +
             "items 每项含 index（从 0 开始，可直接用于 update_todo / delete_todo）、id、content、is_done；" +
-            "已设提醒的条目额外返回 reminder_time（重复列表）或 reminder_at（一次性列表）。" +
+            "已设提醒的条目额外返回 reminder_time（重复列表）或 reminder_at（一次性列表）；" +
+            "已完成的条目额外返回 completed_at（用户勾选完成的时刻，yyyy-MM-dd HH:mm）——" +
+            "取消勾选、以及升级前勾上的老条目都没有这个字段，别据此推断完成时间。" +
             "repeat 是整篇待办列表的重复设置（创建后不可修改）：type/label/auto_reset/current_period_start/reset_pending；" +
             "auto_reset=true 表示新周期会自动清空全部勾选，reset_pending=true 表示还有上一周期遗留的勾选未被清空，" +
             "此时不要把 is_done=true 当成「本周期已完成」。仅 TODO 类型笔记可用。"

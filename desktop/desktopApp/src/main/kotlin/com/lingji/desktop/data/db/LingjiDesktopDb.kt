@@ -9,7 +9,7 @@ import java.sql.DriverManager
  *
  * 表结构对齐 Android Room 实体（subjects / fragments / notebook_pages / folders /
  * todo_items 及全部列名），方便后续 .ling / 同步互通；新库直接建表，不背 Android 的
- * 36 版迁移链。所有访问串行化在一把锁内，避免多线程写冲突。
+ * 36 版迁移链。老库加列走 [ensureColumns]。所有访问串行化在一把锁内，避免多线程写冲突。
  */
 class LingjiDesktopDb(val dbFile: File) {
 
@@ -124,7 +124,8 @@ class LingjiDesktopDb(val dbFile: File) {
                     updatedAt INTEGER NOT NULL DEFAULT 0,
                     reminderEnabled INTEGER NOT NULL DEFAULT 0,
                     reminderMinutes INTEGER NOT NULL DEFAULT -1,
-                    reminderAt INTEGER NOT NULL DEFAULT 0
+                    reminderAt INTEGER NOT NULL DEFAULT 0,
+                    completedAt INTEGER NOT NULL DEFAULT 0
                 )
                 """.trimIndent()
             )
@@ -197,6 +198,27 @@ class LingjiDesktopDb(val dbFile: File) {
                 )
                 """.trimIndent()
             )
+        }
+        ensureColumns(c)
+    }
+
+    /**
+     * 给已存在的库补上新增列。
+     *
+     * 本文件全靠 `CREATE TABLE IF NOT EXISTS` 建表（不背 Android 的迁移链），代价是老库
+     * 不会因为某列被写进建表语句就长出这一列 —— 新增列必须在这里显式补一次。
+     * SQLite 没有 `ADD COLUMN IF NOT EXISTS`，先读 table_info 再决定。
+     * 历史行统一取默认值 0（= 从未完成），与 Android 端 39→40 一样不回填 updatedAt。
+     */
+    private fun ensureColumns(c: Connection) {
+        c.createStatement().use { st ->
+            val todoColumns = mutableSetOf<String>()
+            st.executeQuery("PRAGMA table_info(todo_items)").use { rs ->
+                while (rs.next()) todoColumns += rs.getString("name")
+            }
+            if ("completedAt" !in todoColumns) {
+                st.executeUpdate("ALTER TABLE todo_items ADD COLUMN completedAt INTEGER NOT NULL DEFAULT 0")
+            }
         }
     }
 }

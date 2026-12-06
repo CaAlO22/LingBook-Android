@@ -248,7 +248,9 @@ class LibraryStore(
     fun toggleTodo(itemId: String) {
         val editor = _state.value.editor ?: return
         val item = editor.subject.todoItems.firstOrNull { it.id == itemId } ?: return
-        val updated = item.copy(isDone = !item.isDone)
+        // 勾上时落下完成时刻，取消时清回 0（与手机端 setTodoItemDone 同一口径）
+        val done = !item.isDone
+        val updated = item.copy(isDone = done, completedAt = if (done) System.currentTimeMillis() else 0L)
         val subject = editor.subject.copy(todoItems = editor.subject.todoItems.map {
             if (it.id == itemId) updated else it
         })
