@@ -1,6 +1,7 @@
 package com.lingji.app.domain.tool.memory
 
 import com.google.gson.JsonObject
+import com.lingji.agent.tool.MemoryToolSupport
 import com.lingji.app.data.db.dao.AgentMemoryDao
 import com.lingji.app.data.db.dao.MemoryInsertResult
 import com.lingji.app.data.db.entities.AgentMemoryEntity
@@ -14,6 +15,7 @@ import com.lingji.app.domain.tool.objectNotFound
 import com.lingji.app.domain.tool.paramInt
 import com.lingji.app.domain.tool.paramString
 import com.lingji.app.domain.tool.toolError
+import kotlinx.coroutines.CancellationException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -130,7 +132,9 @@ object MemoryTools {
         override val description =
             "按关键词检索与用户相关的过往记忆，返回按相关度排序的条目及时间。" +
                 "query 用自然语言描述想回忆的事。用户提到「上次/之前/我说过」，" +
-                "或话题涉及用户的计划、偏好、人际关系时，应先检索再回答；检索不到就坦率说印象不深，不要编造。"
+                "或话题涉及用户的计划、偏好、人际关系时，应先检索再回答；" +
+                "没有命中时返回体里会写明「${MemoryToolSupport.SEARCH_EMPTY_HINT}」，" +
+                "检索本身失败时写明「${MemoryToolSupport.SEARCH_FAILED_HINT}」——两种情况都照实说明，不要编造。"
         override val parameters: JsonObject = buildJsonObject {
             "type" to "object"
             "properties" to buildJsonObject {
@@ -150,7 +154,21 @@ object MemoryTools {
             val query = params.paramString("query") ?: return missingParameter("query")
             val limit = (params.paramInt("limit") ?: 5).coerceIn(1, 20)
             val grams = bigrams(query)
-            val scored = dao.getAllOnce().mapNotNull { memory ->
+            // 读取失败与「读到了但没有命中」是两回事：都返回空数组会让模型自己补一段回忆，
+            // 因此异常走带原因的失败文案，空结果走明确的「未搜索到」提示。
+            val memories = try {
+                dao.getAllOnce()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                return toolError(
+                    ToolErrorCode.EXECUTION_FAILED,
+                    MemoryToolSupport.searchFailedMessage(e.message),
+                    "tool_name" to "search_memory",
+                    "suggestion" to "如实告知用户暂时无法确认，不要编造记忆内容；必要时稍后重试"
+                )
+            }
+            val scored = memories.mapNotNull { memory ->
                 var score = grams.count { it in memory.content }
                 if (query in memory.content) score += 5
                 if (score > 0) memory to score else null
@@ -159,7 +177,7 @@ object MemoryTools {
             if (scored.isEmpty()) {
                 return buildJsonObject {
                     "results" to buildJsonArray { }
-                    "message" to "没有找到相关记忆"
+                    "message" to MemoryToolSupport.SEARCH_EMPTY_MESSAGE
                 }.toString()
             }
             return buildJsonObject {

@@ -4,6 +4,7 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.lingji.agent.image.ImageStore
+import com.lingji.agent.tool.MemoryToolSupport
 import com.lingji.agent.tool.Tool
 import com.lingji.agent.tool.ToolErrorCode
 import com.lingji.agent.tool.missingParameter
@@ -27,8 +28,16 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-/** 独立于全局导航和 agent runner；主入口负责构造、刷新、注入工具及应用退出时 close。 */
-class DesktopAgentExtras(val repository: AgentExtrasRepository) : AutoCloseable {
+/**
+ * 独立于全局导航和 agent runner；主入口负责构造、刷新、注入工具及应用退出时 close。
+ *
+ * [memoryRows] 是记忆检索的数据源，默认取仓储的内存快照；抽成参数只为了能把「读不到」
+ * 这条异常分支测出来（桌面检索走内存 StateFlow，正常跑几乎不会抛，代码不能因此假设它不会抛）。
+ */
+class DesktopAgentExtras(
+    val repository: AgentExtrasRepository,
+    private val memoryRows: () -> List<AgentMemory> = { repository.memories.value }
+) : AutoCloseable {
     data class ServerState(val status: String, val message: String = "", val toolCount: Int = 0)
     private data class Connection(val server: McpServer, val client: DesktopMcpClient, val generation: Long, val tools: List<McpToolDef> = emptyList())
     private val lock = Any()
@@ -203,20 +212,35 @@ class DesktopAgentExtras(val repository: AgentExtrasRepository) : AutoCloseable 
             }.toString()
         },
         memoryTool("search_memory",
-            "按关键词检索过往记忆，返回按相关度排序的条目及时间。用户提到上次/之前/我说过，或涉及计划、偏好、人际关系时，先检索再回答；查不到时如实说明，不要编造。",
+            "按关键词检索过往记忆，返回按相关度排序的条目及时间。用户提到上次/之前/我说过，或涉及计划、偏好、人际关系时，先检索再回答；" +
+                "没有命中时返回体会写明「${MemoryToolSupport.SEARCH_EMPTY_HINT}」，检索失败时写明「${MemoryToolSupport.SEARCH_FAILED_HINT}」，" +
+                "两种情况都照实说明，不要编造。",
             """{"type":"object","properties":{"query":{"type":"string","description":"想回忆的内容"},"limit":{"type":"integer","description":"默认 5，最大 20"}},"required":["query"]}"""
         ) { params ->
             val query = params.paramString("query") ?: return@memoryTool missingParameter("query")
             val limit = (params.paramInt("limit") ?: 5).coerceIn(1, 20)
             val clean = query.filterNot(Char::isWhitespace)
             val grams = if (clean.length < 2) setOf(clean) else clean.windowed(2).toSet()
-            val rows = memories.value.mapNotNull { memory ->
+            // 读取失败与「读到了但没命中」分别给不同文案，避免模型把空数组当成可以自己补的留白。
+            val source = try {
+                memoryRows()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                return@memoryTool toolError(
+                    ToolErrorCode.EXECUTION_FAILED,
+                    MemoryToolSupport.searchFailedMessage(e.message),
+                    "tool_name" to "search_memory",
+                    "suggestion" to "如实告知用户暂时无法确认，不要编造记忆内容；必要时稍后重试"
+                )
+            }
+            val rows = source.mapNotNull { memory ->
                 val score = grams.count { it in memory.content } + if (query in memory.content) 5 else 0
                 if (score > 0) memory to score else null
             }.sortedWith(compareByDescending<Pair<AgentMemory, Int>> { it.second }.thenByDescending { it.first.updatedAt }).take(limit)
             JsonObject().apply {
                 add("results", JsonArray().apply { rows.forEach { add(memoryJson(it.first)) } })
-                if (rows.isEmpty()) addProperty("message", "没有找到相关记忆")
+                if (rows.isEmpty()) addProperty("message", MemoryToolSupport.SEARCH_EMPTY_MESSAGE)
             }.toString()
         },
         memoryTool("forget_memory",
