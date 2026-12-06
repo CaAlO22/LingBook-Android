@@ -28,9 +28,6 @@ import kotlinx.coroutines.sync.withLock
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.ZoneId
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -50,7 +47,6 @@ class DeepSleepCoordinator @Inject constructor(
     private val executionGate: DreamExecutionGate
 ) {
     private val gson = Gson()
-    private val timeFormat = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
 
     suspend fun run(now: Long = System.currentTimeMillis()): DeepSleepRunResult = executionGate.mutex.withLock {
         val settings = settingsRepository.getSettingsOnce()
@@ -82,7 +78,7 @@ class DeepSleepCoordinator @Inject constructor(
         val activeHabits = habitDao.getActiveTop(HabitPolicy.ACTIVE_TOP_K)
         val mergeCandidates = buildMergeCandidates(activeHabits)
         val prompt = DreamPrompt.deepSleepUser(
-            nowText = timeFormat.format(Date(now)),
+            runDate = today.toString(),
             diaries = diaries.joinToString("\n") { "- [${it.date}] ${it.body}" },
             activeHabits = activeHabits.joinToString("\n") {
                 "- [${it.key}] score=${"%.2f".format(it.score)}；last_seen=${it.lastSeen}；${it.statement}；触发=${it.triggerJson}"

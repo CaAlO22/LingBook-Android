@@ -89,7 +89,6 @@ class DreamPolicyTest {
         )
         val light = DreamPrompt.user(
             input = "- 【碎片】今天买了两斤苹果",
-            nowText = "2026-12-04 21:00",
             diaryDate = "2026-12-04",
             quota = 1,
             daily = false,
@@ -101,7 +100,6 @@ class DreamPolicyTest {
 
         val withoutContext = DreamPrompt.user(
             input = "- 【碎片】今天买了两斤苹果",
-            nowText = "2026-12-04 21:00",
             diaryDate = "2026-12-04",
             quota = 1,
             daily = false
