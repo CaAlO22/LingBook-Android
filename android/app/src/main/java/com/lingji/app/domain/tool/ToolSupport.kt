@@ -28,6 +28,8 @@ object ToolErrorCode {
     const val SCREEN_CAPTURE_DISABLED = "SCREEN_CAPTURE_DISABLED"
     // 屏幕共享曾授权、现已被系统回收：要的是「重新点一次同意」，不是「等一下重试」。
     const val SCREEN_CAPTURE_EXPIRED = "SCREEN_CAPTURE_EXPIRED"
+    // 用户刚点完「开始共享」，会话就中断/没建起来：与「用久了被回收」不同，需要明确说明并再点一次。
+    const val SCREEN_CAPTURE_INTERRUPTED = "SCREEN_CAPTURE_INTERRUPTED"
     const val APP_NOT_FOUND = "APP_NOT_FOUND"
     const val MCP_NOT_CONNECTED = "MCP_NOT_CONNECTED"
     const val MCP_CALL_FAILED = "MCP_CALL_FAILED"

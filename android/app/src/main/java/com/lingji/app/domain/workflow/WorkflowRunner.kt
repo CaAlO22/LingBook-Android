@@ -90,10 +90,14 @@ class WorkflowRunner @Inject constructor(
             // 手机操作前先要屏幕共享权限——未授权时弹窗等待，避免无画面反馈盲跑
             if (!screenCaptureManager.isCapturing && !screenCaptureManager.awaitConsent()) {
                 // 授权是应用级的：说清「之前那次被系统收回了」，用户才知道要重新点同意
-                if (screenCaptureManager.unavailableReason() == CaptureUnavailable.EXPIRED) {
-                    "之前的屏幕共享授权已被系统收回，请在弹窗中重新点「开始捕获」后重试（屏幕共享不是每个对话单独授权）"
-                } else {
-                    "手机操控前需要先开启屏幕共享，请在弹窗中允许后重试"
+                when (screenCaptureManager.unavailableReason()) {
+                    CaptureUnavailable.AUTHORIZATION_INTERRUPTED ->
+                        "刚才的屏幕共享在开始后立刻被系统中断，请在弹窗中再点一次「开始捕获」后重试"
+                    CaptureUnavailable.USER_DECLINED ->
+                        "用户取消了屏幕共享授权，请先与用户确认后再重试手机操控"
+                    CaptureUnavailable.EXPIRED ->
+                        "之前的屏幕共享授权已被系统收回，请在弹窗中重新点「开始捕获」后重试（屏幕共享不是每个对话单独授权）"
+                    else -> "手机操控前需要先开启屏幕共享，请在弹窗中允许后重试"
                 }
             } else {
                 null

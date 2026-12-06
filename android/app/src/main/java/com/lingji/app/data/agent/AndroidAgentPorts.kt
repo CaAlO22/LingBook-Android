@@ -475,6 +475,7 @@ class AndroidPhoneProfile(
 
         private const val PHONE_RULES = """【手机操控】
 - 手机操作前需要先开启屏幕共享：工具返回 SCREEN_CAPTURE_DISABLED 时已弹授权窗，等用户允许后再重试，授权前不要盲操作。
+- 返回 SCREEN_CAPTURE_INTERRUPTED 说明用户已经点了「开始捕获」，但系统在共享开始后立刻把它停了（interrupt_reason 给的是具体原因）：请用户再点一次弹窗里的「开始捕获」，不要连续重试消耗弹窗，也不要凭记忆盲操作。
 - 默认直接 click 点击；怀疑坐标没点中，或点击后页面明显不是预期页面时，先用 pre_click 确认或微调坐标，再 click。
 - 点击、滑动、返回都可能触发界面切换或加载：需要确认跳转结果时，截图必须带 wait_ms=1000~2000 延时，等界面稳定后再看。
 - 若截图仍是旧画面，加大 wait_ms 重拍，直到确认画面确实变化或稳定；确认画面未变化之前不要补点同一位置。

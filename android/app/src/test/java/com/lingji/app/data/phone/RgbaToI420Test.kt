@@ -9,10 +9,11 @@ import java.nio.ByteOrder
 /**
  * RGBA → I420 的纯 JVM 单测。
  *
- * 这段转换只在录制的**降级编码路**上用（首选路是编码器 input surface，零拷贝）。
+ * 统一采集链路之后这里是**唯一**的编码路：一路显示只有一条输出 Surface，它必须留给
+ * ImageReader（截图与自愈探针都靠它），编码器只能吃 byte-buffer。
  * 它在模拟器上验不了画面——MuMu 的 MediaCodec 收不到应用写进去的字节，
- * 所以颜色空间的正确性只能靠这里的系数、色度取样、stride 填充与奇数边界钉住：
- * 一旦算错，真机上拿到的就是偏色或带绿边的录屏，而现场很难一眼看出来源。
+ * 所以颜色空间的正确性只能靠这里的系数、色度取样、stride 填充、旋转摆位与奇数边界钉住：
+ * 一旦算错，真机上拿到的就是偏色、带绿边、或者转屏后躺着的录屏，而现场很难一眼看出来源。
  *
  * 参考值取自 BT.601 有限范围的整数近似式（各项系数和 220/0/0，`shr 8` + 偏移 16/128）：
  * 白 235/128/128、黑 16/128/128、红 82/90/240、黄 210/16/146。
@@ -241,6 +242,73 @@ class RgbaToI420Test {
         assertEquals(128, out[23].toInt() and 0xff)
     }
 
+    // ------------------------------------------------------------ 统一链路的摆位
+
+    /**
+     * 帧几何与编码几何一致（正常情况）时逐行整块搬：
+     * 必须**每个像素都被覆写**，否则静止屏幕上的旧帧残影会混进新画面。
+     */
+    @Test
+    fun `几何一致时整块搬运且不残留上一帧`() {
+        val width = 6
+        val height = 4
+        val src = IntArray(width * height) { (it % 255) or (0xFF shl 24) }
+        val dst = IntArray(width * height) { 0x12345678 }
+        RgbaToI420.fitPixels(
+            src, width, height, dst, width, height,
+            ScreenRecordingPolicy.FitRect(0, 0, width, height)
+        )
+        assertEquals(src.toList(), dst.toList())
+        assertTrue("不能有未覆写的残影像素", dst.none { it == 0x12345678 })
+    }
+
+    /** 摆位带偏移时：内容落在矩形内，矩形外一律是确定的填充色（不能是上一帧的垃圾）。 */
+    @Test
+    fun `居中偏移的内容两侧填黑`() {
+        // 2x1 的画面摆进 4x1 画布：等比且高度已满，只能左右各留一格
+        val src = intArrayOf(RED, BLUE)
+        val dst = IntArray(4) { 0x12345678 }
+        RgbaToI420.fitPixels(src, 2, 1, dst, 4, 1, ScreenRecordingPolicy.FitRect(1, 0, 2, 1))
+        assertEquals(0xFF000000.toInt(), dst[0])
+        assertEquals(RED, dst[1])
+        assertEquals(BLUE, dst[2])
+        assertEquals(0xFF000000.toInt(), dst[3])
+    }
+
+    /**
+     * 旋转后的帧（宽高对调）等比居中摆进固定画布，上下留黑边。
+     * 这是统一链路里唯一的重采样场景：编码尺寸起录后不能再改（切段被禁止）。
+     */
+    @Test
+    fun `旋转后的帧等比摆进固定画布且黑边是纯黑`() {
+        val frame = 8 to 4
+        val canvas = ScreenRecordingPolicy.EncoderSize(4, 8)
+        val src = IntArray(frame.first * frame.second) { WHITE }
+        val dst = IntArray(canvas.pixels) { 0x12345678 }
+        val fit = ScreenRecordingPolicy.fitForFrameSize(canvas.width, canvas.height, frame.first, frame.second)
+        RgbaToI420.fitPixels(src, frame.first, frame.second, dst, canvas.width, canvas.height, fit)
+        // 内容区必须全白
+        for (y in fit.y until fit.y + fit.height) {
+            for (x in fit.x until fit.x + fit.width) {
+                assertEquals("内容区 ($x,$y) 丢了", WHITE, dst[y * canvas.width + x])
+            }
+        }
+        // 顶边留黑，且转成 I420 后是有限范围的黑（Y=16、U=V=128），不是 0
+        assertEquals(0xFF000000.toInt(), dst[0])
+        val out = ByteArray(canvas.width * canvas.height * 3 / 2)
+        RgbaToI420.writeI420(dst, canvas.width, canvas.height, canvas.width, canvas.height, out)
+        assertEquals(16, out[0].toInt() and 0xff)
+        assertEquals(128, out[canvas.width * canvas.height].toInt() and 0xff)
+    }
+
+    /** 摆位退化（非法尺寸）时整块画布都是填充色，不会写出未初始化像素。 */
+    @Test
+    fun `空帧只留下确定的填充色`() {
+        val dst = IntArray(6) { 0x12345678 }
+        RgbaToI420.fitPixels(IntArray(0), 0, 0, dst, 3, 2, ScreenRecordingPolicy.FitRect(0, 0, 0, 0))
+        assertTrue(dst.all { it == 0xFF000000.toInt() })
+    }
+
     // ------------------------------------------------------------ 辅助
 
     private fun convertSolid(width: Int, height: Int, argb: Int, stride: Int, sliceHeight: Int): ByteArray {
@@ -268,6 +336,7 @@ class RgbaToI420Test {
         val WHITE: Int = 0xFFFFFFFF.toInt()
         val BLACK: Int = 0xFF000000.toInt()
         val RED: Int = 0xFFFF0000.toInt()
+        val BLUE: Int = 0xFF0000FF.toInt()
         val YELLOW: Int = 0xFFFFFF00.toInt()
     }
 }
