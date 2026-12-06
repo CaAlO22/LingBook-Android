@@ -185,9 +185,106 @@ class WorkflowSubFlowTest {
         )
     }
 
+    /** 编辑器生成的子流程节点默认写「结束」，父流程后面仍有节点时必须续跑而不是收尾。 */
     @Test
-    fun childFailurePropagatesAsTopLevelFailure() = runBlocking {
+    fun endTargetAfterSubWorkflowContinuesToFollowingParentNode() = runBlocking {
         val store = FakeStore(
+            listOf(main, child),
+            mapOf(
+                "a" to listOf(
+                    node("a", 0, "调用子流程", subMd("b", "子流程")),
+                    node("a", 1, "收尾", normalMd("结束"))
+                ),
+                "b" to listOf(node("b", 0, "填表单", normalMd("结束")))
+            )
+        )
+        val runs = FakeRuns()
+        val reports = CopyOnWriteArrayList<WorkflowCompletionReport>()
+        val runner = runner(
+            store, runs, reports,
+            QueueLlm(listOf(goNextReply("结束", "已提交"), goNextReply("结束", "收尾完成")))
+        )
+
+        val runId = runner.start("a", origin = WorkflowRunOrigin.AGENT, originRef = "conv-1")
+
+        await { runs.run(runId)?.status == "done" }
+        Thread.sleep(80)
+        assertEquals(1, reports.size)
+        val logs = runs.messages.map { it.content }
+        assertTrue(logs.any { it.contains("按顺序进入「收尾」") }, "应记录「结束」按顺序续跑：$logs")
+        assertTrue(logs.any { it.contains("▶ 节点「收尾」") }, "子流程之后的节点应继续执行：$logs")
+        assertTrue(logs.none { it.contains("工作流在节点「调用子流程」后正常结束") }, "不应提前收尾：$logs")
+        assertTrue(reports.single().summary.contains("工作流在节点「收尾」后正常结束"), reports.single().summary)
+        assertTrue(reports.single().summary.contains("子流程"), "回执仍应保留子流程结果：${reports.single().summary}")
+    }
+
+    /**
+     * 顶层节点自己写「结束」= 整个运行结束，即使后面还有节点；
+     * 只有「子工作流跑完返回」才按父节点的下个节点名称顺位继续（见上一条测试）。
+     */
+    @Test
+    fun endTargetOnTopLevelNodeEndsWholeRun() = runBlocking {
+        val store = FakeStore(
+            listOf(main),
+            mapOf(
+                "a" to listOf(
+                    node("a", 0, "第一段", normalMd("结束")),
+                    node("a", 1, "第二段", normalMd("结束"))
+                )
+            )
+        )
+        val runs = FakeRuns()
+        val reports = CopyOnWriteArrayList<WorkflowCompletionReport>()
+        val runner = runner(
+            store, runs, reports,
+            QueueLlm(listOf(goNextReply("结束", "第一段完成")))
+        )
+
+        val runId = runner.start("a", origin = WorkflowRunOrigin.AGENT, originRef = "conv-1")
+
+        await { runs.run(runId)?.status == "done" }
+        Thread.sleep(80)
+        val logs = runs.messages.map { it.content }
+        assertTrue(logs.none { it.contains("▶ 节点「第二段」") }, "顶层「结束」不应续跑后续节点：$logs")
+        assertEquals(1, reports.size)
+        assertTrue(
+            reports.single().summary.contains("工作流在节点「第一段」后正常结束"),
+            reports.single().summary
+        )
+    }
+
+    /** 显式命名的跳转目标优先于顺序，续跑逻辑不得把它改成相邻节点。 */
+    @Test
+    fun explicitTargetAfterSubWorkflowStillJump() = runBlocking {
+        val store = FakeStore(
+            listOf(main, child),
+            mapOf(
+                "a" to listOf(
+                    node("a", 0, "调用子流程", subMd("b", "子流程", next = "收尾")),
+                    node("a", 1, "中间", normalMd("收尾")),
+                    node("a", 2, "收尾", normalMd("结束"))
+                ),
+                "b" to listOf(node("b", 0, "填表单", normalMd("结束")))
+            )
+        )
+        val runs = FakeRuns()
+        val reports = CopyOnWriteArrayList<WorkflowCompletionReport>()
+        val runner = runner(
+            store, runs, reports,
+            QueueLlm(listOf(goNextReply("结束", "已提交"), goNextReply("结束", "收尾完成")))
+        )
+
+        val runId = runner.start("a", origin = WorkflowRunOrigin.AGENT, originRef = "conv-1")
+
+        await { runs.run(runId)?.status == "done" }
+        Thread.sleep(80)
+        val logs = runs.messages.map { it.content }
+        assertTrue(logs.any { it.contains("▶ 节点「收尾」") }, "应跳到显式目标：$logs")
+        assertTrue(logs.none { it.contains("▶ 节点「中间」") }, "显式目标不应按顺序执行相邻节点：$logs")
+    }
+
+    @Test
+    fun childFailurePropagatesAsTopLevelFailure() = runBlocking {        val store = FakeStore(
             listOf(main, child),
             mapOf(
                 "a" to listOf(node("a", 0, "调用子流程", subMd("b", "子流程"))),

@@ -136,6 +136,7 @@ object WorkflowMarkdown {
     /**
      * 生成子工作流节点的标准 Markdown。
      * 名称快照只用于展示与引用失效提示，执行以 [SubWorkflowRef.workflowId] 为准。
+     * [next] 默认「结束」只表示子流程跑完；父流程在该节点后仍有节点时，编排器会按顺序续跑。
      */
     fun subWorkflowMarkdown(
         ref: SubWorkflowRef,

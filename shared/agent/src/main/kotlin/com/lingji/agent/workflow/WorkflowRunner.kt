@@ -555,8 +555,9 @@ class WorkflowRunner(
      * 推进一个流程（顶层或子流程）。
      *
      * 顶层按节点的「下个节点名称」跳转；子流程按 orderIndex 顺序执行，
-     * 只有「结束」会提前结束子流程，其他跳转目标被忽略并记录。暂停/失败/终止
-     * 全部向上返回，由 [executeRun] 统一落库，避免子流程单独回执。
+     * 只有「结束」会提前结束子流程，其他跳转目标被忽略并记录。子流程节点完成后，
+     * 父节点的「结束」只在父流程末尾才结束整个运行，否则按顺序进入下一个节点。
+     * 暂停/失败/终止全部向上返回，由 [executeRun] 统一落库，避免子流程单独回执。
      */
     private suspend fun executeFlow(
         runId: String,
@@ -680,16 +681,27 @@ class WorkflowRunner(
                         if (depth == 0) {
                             val target = parsed.nextTargets.firstOrNull()
                                 ?: return FlowOutcome.Failed("子工作流节点「$currentName」未配置 #下个节点名称")
+                            val index = nodes.indexOf(node)
                             if (target == WorkflowMarkdown.END) {
-                                return FlowOutcome.Done("工作流在节点「$currentName」后正常结束", handoff)
-                            }
-                            if (parsed.nextTargets.size > 1) {
+                                if (index >= nodes.lastIndex) {
+                                    return FlowOutcome.Done("工作流在节点「$currentName」后正常结束", handoff)
+                                }
+                                // 子流程节点默认写「结束」，后面还有节点时只代表本子流程结束，按顺序续跑
+                                val followUp = nodes[index + 1].name
                                 log(
                                     runId, node.orderIndex, "system",
-                                    "⚠ 子工作流节点有多个下个节点，按第一个「$target」继续", depth = depth
+                                    "（「结束」后面还有节点，按顺序进入「$followUp」）", depth = depth
                                 )
+                                currentName = followUp
+                            } else {
+                                if (parsed.nextTargets.size > 1) {
+                                    log(
+                                        runId, node.orderIndex, "system",
+                                        "⚠ 子工作流节点有多个下个节点，按第一个「$target」继续", depth = depth
+                                    )
+                                }
+                                currentName = target
                             }
-                            currentName = target
                             answer = null
                         } else {
                             val index = nodes.indexOf(node)
@@ -727,6 +739,10 @@ class WorkflowRunner(
                 is NodeSignal.Next -> {
                     handoff = signal.handoff
                     answer = null
+                    // 这里的「结束」来自本层节点自己，只收尾本层：
+                    // 顶层结束整个运行；子流程结束自己、把控制权交回上层。
+                    // 「子工作流跑完」走的是上面的 isSubWorkflow 分支（FlowOutcome.Done），
+                    // 那条路径才需要按父节点的 #下个节点名称 顺位继续，两者不能混在一起判断。
                     if (signal.target == WorkflowMarkdown.END) {
                         return FlowOutcome.Done(
                             if (depth == 0) "工作流在节点「$currentName」后正常结束"
@@ -738,17 +754,15 @@ class WorkflowRunner(
                         currentName = signal.target
                     } else {
                         // 子流程严格按顺序执行，显式跳转目标只用于结束判断
-                        val index = nodes.indexOf(node)
-                        if (index >= nodes.lastIndex) {
-                            return FlowOutcome.Done(
+                        val followUp = nodes.getOrNull(nodes.indexOf(node) + 1)
+                            ?: return FlowOutcome.Done(
                                 "在节点「$currentName」后完成（共 ${nodes.size} 个节点）", handoff
                             )
-                        }
                         log(
                             runId, node.orderIndex, "system",
                             "（子工作流按顺序执行，忽略跳转目标「${signal.target}」）", depth = depth
                         )
-                        currentName = nodes[index + 1].name
+                        currentName = followUp.name
                     }
                 }
                 is NodeSignal.Paused -> return FlowOutcome.Paused(
@@ -844,7 +858,7 @@ class WorkflowRunner(
         }
 
         var budget = NODE_MAX_ITERATIONS
-        // 节点内模型的思考与输出实时同步到运行岛（节流 ~120ms，只取最新一行）
+        // 节点内模型的思考与输出实时同步到运行岛（节流 ~120ms，只保留最近一段）
         var lastStreamPushAt = 0L
         while (budget > 0 && control.signal == null) {
             budget--
@@ -856,8 +870,8 @@ class WorkflowRunner(
                     lastStreamPushAt = now
                     status.syncWorkflowStream(
                         runId,
-                        lastNonBlankLine(reasoningBuffer),
-                        lastNonBlankLine(contentBuffer)
+                        WorkflowIslandText.tail(reasoningBuffer),
+                        WorkflowIslandText.tail(contentBuffer)
                     )
                 }
             }
@@ -870,8 +884,8 @@ class WorkflowRunner(
             // 本轮收尾补一次同步，避免节流丢掉最后一行
             status.syncWorkflowStream(
                 runId,
-                lastNonBlankLine(reasoningBuffer),
-                lastNonBlankLine(contentBuffer)
+                WorkflowIslandText.tail(reasoningBuffer),
+                WorkflowIslandText.tail(contentBuffer)
             )
             val toolCalls = message?.tool_calls
             if (toolCalls.isNullOrEmpty()) {
@@ -1127,10 +1141,6 @@ class WorkflowRunner(
     private fun parseImageNumber(result: String): Int? = runCatching {
         gson.fromJson(result, JsonObject::class.java)?.get("image_number")?.asInt
     }.getOrNull()
-
-    /** 流式文本的最后一行非空内容，用于运行岛展示；只扫尾部避免长文本全量遍历。 */
-    private fun lastNonBlankLine(text: CharSequence): String =
-        text.takeLast(2000).lineSequence().map { it.trim() }.lastOrNull { it.isNotEmpty() }.orEmpty()
 
     /** 截屏工具在结果里回报的整步延时（含 wait_ms 等待与取帧压缩）。 */
     private fun parseToolElapsedMs(result: String): Long? = runCatching {
