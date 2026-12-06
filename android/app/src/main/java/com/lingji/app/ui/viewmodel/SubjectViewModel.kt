@@ -192,8 +192,9 @@ class SubjectViewModel @Inject constructor(
         // 全局悬浮岛：把应用内的运行岛状态同步出去（应用退到后台后仍可展示）
         viewModelScope.launch {
             uiState.collect { state ->
-                // 信息岛：外部悬浮岛只展示最后一行。仅思考、尚未生成正文时，
-                // 末尾的空正文行会盖掉思考内容，用户只能盲等；这里取最后一条非空行。
+                // 信息岛：外部悬浮岛只展示最后一行。时间线按到达顺序排，所以这里取到的最后一条
+                // 非空行就是最新到达的那条——长时间思考期间即最新一段思考，isReasoning 为 true，
+                // 悬浮岛仍按思考样式（斜体/弱化色）渲染；工具行只在它刚到、下一段思考还没来时露一下。
                 val lastLine = state.aiIslandLines.lastOrNull { it.text.isNotBlank() }
                 agentRunStatusStore.sync(
                     running = state.isProcessing,
@@ -1440,10 +1441,8 @@ class SubjectViewModel @Inject constructor(
             val newText = it.processingStreamLine + token
             it.copy(
                 processingStreamLine = newText,
-                aiIslandLines = buildIslandLines(
-                    reasoning = it.aiIslandReasoning,
-                    content = newText
-                ),
+                // 时间线：工具行与正文按到达顺序追加，不再统一排到思考块后面
+                aiIslandLines = AiIslandTimeline.append(it.aiIslandLines, token, isReasoning = false),
                 processingLastUpdate = System.currentTimeMillis()
             )
         }
@@ -1454,10 +1453,8 @@ class SubjectViewModel @Inject constructor(
             val newText = it.aiIslandReasoning + token
             it.copy(
                 aiIslandReasoning = newText,
-                aiIslandLines = buildIslandLines(
-                    reasoning = newText,
-                    content = it.processingStreamLine
-                ),
+                // 时间线：新一轮思考追加在工具行之后，会把较早的工具行顶出可见区
+                aiIslandLines = AiIslandTimeline.append(it.aiIslandLines, token, isReasoning = true),
                 processingLastUpdate = System.currentTimeMillis()
             )
         }
@@ -1477,15 +1474,10 @@ class SubjectViewModel @Inject constructor(
     }
 
     private fun buildIslandLines(reasoning: String, content: String): List<AiIslandLine> {
-        // 信息岛：过滤空行。思考/正文任一侧为空时，split 会产生一个空字符串条目，
-        // 它会成为"最后一行"，让外部悬浮岛显示空白、看不到思考内容。
-        val reasoningLines = reasoning.lineSequence()
-            .filter { it.isNotBlank() }
-            .map { line -> AiIslandLine(line, isReasoning = true) }
-        val contentLines = content.lineSequence()
-            .filter { it.isNotBlank() }
-            .map { line -> AiIslandLine(line, isReasoning = false) }
-        return reasoningLines.toList() + contentLines.toList()
+        // 只用于一次性进度文案（整段替换，不存在思考与工具行交错到达）。
+        // 信息岛：思考/正文任一侧为空时，split 会产生一个空字符串条目，它会成为"最后一行"，
+        // 让外部悬浮岛显示空白、看不到思考内容，这里照旧过滤空行。
+        return AiIslandTimeline.of(reasoning, content)
     }
 
     private fun AISettings.isConfigured(): Boolean {

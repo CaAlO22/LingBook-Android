@@ -76,7 +76,7 @@ data class SubjectUiState(
     val aiWarningMessage: String? = null,
     /** 模型思考内容（仅用于 AI 运行岛展示，不写入最终生成内容）。 */
     val aiIslandReasoning: String = "",
-    /** 供 AI 运行岛展示的最新文本行（按换行拆分），包含普通输出与思考内容。 */
+    /** 供 AI 运行岛展示的文本行，按到达顺序排列（思考行与工具行/正文行交错在同一条时间线上）。 */
     val aiIslandLines: List<AiIslandLine> = emptyList(),
     /** 各碎片笔记与 AI 的对话历史，按 subjectId 索引；退出笔记后仍保留。 */
     val noteChatHistories: Map<String, List<Pair<String, String>>> = emptyMap(),
@@ -183,8 +183,11 @@ data class SubjectUiState(
  *
  * @param text 行文本。
  * @param isReasoning 是否为模型思考内容；思考内容只在岛上展示，不会写入最终生成结果。
+ * @param streaming 该行还在接收流式增量（后面没有再来换行），同通道的下一段增量会续写这一行；
+ *                  为 false 表示已经写完，只读展示，不参与续写。
  */
 data class AiIslandLine(
     val text: String,
-    val isReasoning: Boolean = false
+    val isReasoning: Boolean = false,
+    val streaming: Boolean = false
 )
