@@ -666,6 +666,11 @@
     <string name="screen_capture_start">开始捕获</string>
     <string name="screen_capture_interrupted_title">刚才的屏幕共享被中断了，请再点一次</string>
     <string name="screen_capture_interrupted_text">你已经点过「开始捕获」，但系统在共享刚开始就停止了这次投屏（通知栏那条共享提示会跟着消失），灵记因此拿不到画面。常见原因是省电/后台管控回收了投屏，或其它应用正在使用屏幕共享。再点一次即可恢复，所有对话共用这一次授权；若反复中断，请在系统设置里允许灵记后台运行。</string>
+    <!-- 读屏总开关：关掉即「不要看我的屏幕」，停止会话并不再自动弹授权窗 -->
+    <string name="screen_read_settings_title">读屏（屏幕共享）</string>
+    <string name="screen_read_switch_title">允许助理读屏</string>
+    <string name="screen_read_switch_desc">关闭后立即停止屏幕共享，助理不会再弹授权窗</string>
+    <string name="screen_read_settings_hint">助理操控手机时需要看到屏幕。关掉本开关后：正在进行的屏幕共享立刻停止，手机操作类工具会直接告知你「读屏已关闭」，应用也不会再自动弹出授权窗——需要重新打开本开关，或在对话里明确要求开启后才能继续。开启时系统仍会弹一次授权确认，屏幕内容会发送给 AI 模型；不需要助理操作手机时建议关闭。</string>
     <!-- 设备操作录制：随采集会话连续录屏，单文件落本机 Movies/灵记/ -->
     <string name="screen_record_settings_title">设备操作录制</string>
     <string name="screen_record_switch_title">开启设备操作录制</string>

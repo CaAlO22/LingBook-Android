@@ -50,7 +50,13 @@ enum class CaptureUnavailable {
     AUTHORIZATION_INTERRUPTED,
 
     /** 用户刚刚在授权弹窗里点了取消，短期内不再重复弹，避免变成催命弹窗。 */
-    USER_DECLINED
+    USER_DECLINED,
+
+    /**
+     * 读屏总开关处于关闭状态：这不是「授权失效」，是用户明确不想要画面能力。
+     * 任何自动路径都不许因此弹授权窗，工具也要立刻返回可读的不可用错误。
+     */
+    SCREEN_READ_OFF
 }
 
 /**
@@ -108,6 +114,153 @@ class ScreenCaptureManager @Inject constructor(
     @Volatile
     private var failureAtMs: Long? = null
 
+    /**
+     * 用户**自己**停止共享的时刻（通知栏「停止」、关掉读屏开关、或授权弹窗里取消）。
+     *
+     * 与 [declinedAtMs] 分开记，是因为两者要各自归因给 agent：一个是「已经同意的会话被叫停」，
+     * 一个是「这次同意没给」。[CaptureAvailabilityPolicy.DECLINE_HOLD_MS] 之内一律不再自动弹窗。
+     */
+    @Volatile
+    private var userStoppedAtMs: Long? = null
+
+    /** 本轮（= 用户一次明确发起）已经弹过几次授权说明，配合退避与上限见 [askUserForConsent]。 */
+    @Volatile
+    private var promptsInRound: Int = 0
+
+    @Volatile
+    private var lastPromptAtMs: Long? = null
+
+    /** 读屏总开关的当前状态。关掉它等于用户说「不要看我的屏幕」，优先级最高。 */
+    private fun readSwitchOn(): Boolean = ScreenReadSettings.isEnabled(context)
+
+    /** 已经应用过的「重新打开开关」时刻，保证同一笔只生效一次。 */
+    @Volatile
+    private var appliedEnabledAtMs: Long = 0L
+
+    /**
+     * 用户在设置里**重新打开**读屏 = 明确再次发起：把更早的取消/主动停止记录，连同本轮弹窗
+     * 预算一起清掉。
+     *
+     * 不做这件事的话，「关掉再打开」等于什么都没发生——30 分钟静默期还在、本轮已弹过 2 次还在，
+     * 开关就成了摆设。判据是偏好设置里记下的打开时刻，因此不依赖任何内存状态，进程重启也认。
+     */
+    private fun applySwitchReopen() {
+        val enabledAt = ScreenReadSettings.enabledAtMs(context)
+        if (enabledAt <= appliedEnabledAtMs) return
+        appliedEnabledAtMs = enabledAt
+        declinedAtMs?.takeIf { it < enabledAt }?.let { declinedAtMs = null }
+        userStoppedAtMs?.takeIf { it < enabledAt }?.let { userStoppedAtMs = null }
+        promptsInRound = 0
+        lastPromptAtMs = null
+        PointerTrace.log { "screen-read-reopened at=$enabledAt: suppression and prompt budget reset" }
+    }
+
+    /**
+     * 本轮是否「已经发起、还没有结论」。
+     *
+     * 结算期也算：用户刚点完「开始捕获」，此刻再推一个弹窗，就是他抱怨的
+     * 「刚授权完又跳出来问一遍」。
+     */
+    private fun roundInFlight(nowMs: Long): Boolean {
+        if (_consentRequest.value != null) return true
+        val answered = answeredAtMs ?: return false
+        return nowMs - answered < ScreenCaptureConsentPolicy.SETTLE_WINDOW_MS
+    }
+
+    /**
+     * 弹窗判据要用的事实：**一次**服务读数同时喂给归因与记账。
+     *
+     * 原先 `closeSourceNow` / `ledgerNow` 各读各的，两次读数之间服务可能已经换了一轮收尾，
+     * 于是「来源」和「压制依据」会错位——正是要避免的那种不确定。
+     */
+    private fun promptLedger(nowMs: Long): CaptureAvailabilityPolicy.PromptLedger {
+        val signal = ScreenCaptureService.stopSignal()
+        val snapshot = ScreenCaptureService.snapshot(consentRequested = _consentRequest.value != null)
+        val settingsOff = !readSwitchOn()
+        // 通知栏「停止共享」只有服务侧知道：第一次读到时把时刻记进本地账本，
+        // 之后那段「先别问」都以这一刻为准（signal 里的时刻会被下一次收尾覆盖）。
+        val stopped = userStoppedAtMs
+            ?: signal.stoppedAtMs?.takeIf {
+                signal.closeReason == CaptureAvailabilityPolicy.USER_STOP_REASON
+            }
+        if (stopped != null && stopped != userStoppedAtMs) userStoppedAtMs = stopped
+        // 用户重新打开开关 = 明确再次发起：更早的取消/停止记录与本轮预算都已在此作废。
+        applySwitchReopen()
+        val enabledAt = ScreenReadSettings.enabledAtMs(context)
+        val source = CaptureAvailabilityPolicy.closeSource(
+            settingsOff = settingsOff,
+            sessionUsable = ScreenCaptureSessionPolicy.isSessionUsable(snapshot),
+            everAuthorized = ScreenCaptureSessionPolicy.hadPriorAuthorization(snapshot),
+            stopKind = signal.stopKind,
+            closeReason = signal.closeReason,
+            declinedAtMs = declinedAtMs,
+            userStoppedAtMs = userStoppedAtMs,
+            enabledAtMs = enabledAt,
+            nowMs = nowMs
+        )
+        return CaptureAvailabilityPolicy.PromptLedger(
+            nowMs = nowMs,
+            source = source,
+            settingsOff = settingsOff,
+            declinedAtMs = declinedAtMs,
+            userStoppedAtMs = userStoppedAtMs,
+            promptsInRound = promptsInRound,
+            lastPromptAtMs = lastPromptAtMs,
+            roundInFlight = roundInFlight(nowMs),
+            enabledAtMs = enabledAt
+        )
+    }
+
+    /**
+     * **唯一**的弹窗出口：所有自动路径想问用户，都必须经过这里过一遍预算。
+     *
+     * 之前 `requestConsent()` 有五个调用点各自判断「该不该弹」，判据还都不一样
+     * （有的看 15 秒冷却、有的什么都不看），于是取消之后 300ms 就能再弹一次。
+     * 现在判据只有 [CaptureAvailabilityPolicy.decidePrompt] 一处。
+     *
+     * @return 这次弹窗的裁定；[CaptureAvailabilityPolicy.PromptVerdict.ALLOW] 表示真的弹了
+     */
+    private fun askUserForConsent(failure: ScreenCaptureConsentPolicy.FailureKind? = null):
+        CaptureAvailabilityPolicy.PromptVerdict {
+        val now = System.currentTimeMillis()
+        val ledger = promptLedger(now)
+        val verdict = CaptureAvailabilityPolicy.decidePrompt(ledger)
+        if (!CaptureAvailabilityPolicy.mayPrompt(verdict)) {
+            PointerTrace.log {
+                "consent-suppressed verdict=$verdict source=${ledger.source} prompts=$promptsInRound " +
+                    "waitMs=${CaptureAvailabilityPolicy.waitHintMs(verdict, ledger)}"
+            }
+            return verdict
+        }
+        promptsInRound += 1
+        lastPromptAtMs = now
+        requestConsent(failure)
+        return verdict
+    }
+
+    /**
+     * 用户明确再次发起：清掉「先别问」的记忆并把预算归零。
+     *
+     * 只有三种情形算：把读屏开关打开、在授权弹窗里点了「开始捕获」、以及在系统授权页真的同意。
+     * 模型重试、工作流下一步、结算期探针都**不算**——否则「取消后不再弹」根本挡不住。
+     */
+    fun noteUserInitiated() {
+        promptsInRound = 0
+        lastPromptAtMs = null
+        declinedAtMs = null
+        userStoppedAtMs = null
+    }
+
+    /** 待转达给 agent 的「读屏已关闭」说明；由工具层在返回体上带走，取一次即清。 */
+    fun pendingAgentNotice(): String? = CaptureNoticeRelay.drain()
+
+    /**
+     * 把待转达的话挂到工具返回上（见 [CaptureAvailabilityPolicy.decorateToolResult]）。
+     * 非采集类工具也走这里：模型是从同一段对话里读到这句话的，才会知道之前的画面已经不算数了。
+     */
+    fun decorateToolResult(result: String): String =
+        CaptureAvailabilityPolicy.decorateToolResult(result, pendingAgentNotice())
+
     /** 结算期主动取帧时置位：取不到帧由等待策略归类，不要顺手再推一次授权弹窗。 */
     private val probing = java.util.concurrent.atomic.AtomicBoolean(false)
 
@@ -135,6 +288,13 @@ class ScreenCaptureManager @Inject constructor(
 
     /** 采集不可用的原因；返回 null 表示当前可用。用于把「没开过」和「已失效」分开提示。 */
     fun unavailableReason(): CaptureUnavailable? {
+        // 措辞与判据要同源：先让「重新打开开关」作废取消记录，否则这里还会报「用户刚取消」，
+        // 而下面 `askUserForConsent` 已经按新一轮准备弹窗了。
+        applySwitchReopen()
+        // 读屏总开关排在「会话可用」之前：万一停服务的广播还没落地，
+        // 也不能让工具把「用户已经明确关掉」的状态报成「正常采集中」。
+        // 这一档同时是「不得发起授权」的硬闸——下面所有会弹窗的分支都到不了这里。
+        if (!readSwitchOn()) return CaptureUnavailable.SCREEN_READ_OFF
         val pending = _consentRequest.value != null
         val snapshot = ScreenCaptureService.snapshot(consentRequested = pending)
         if (ScreenCaptureSessionPolicy.isSessionUsable(snapshot)) {
@@ -171,13 +331,19 @@ class ScreenCaptureManager @Inject constructor(
     /**
      * 弹出授权说明。带 `failure` 时是「上一轮没成、请再点一次」的重试弹窗，
      * UI 与工具措辞都据此换成明确说明中断原因的版本。
+     *
+     * 刻意 **private**：这是唯一的弹窗出口，「该不该弹」由 [askUserForConsent] 统一决定。
+     * 之前它有五个调用点，每个都自带一套判断，其中三个把「刚被拒绝」当成「可以再问」。
+     *
+     * 这里不再清 `declinedAtMs`：原实现每次弹窗都把拒绝记录抹掉，于是正在轮询的等待逻辑
+     * 下一轮又算出「没请求过」，形成无限弹窗（见 [CaptureAvailabilityPolicy] 的因果链）。
+     * 只有用户明确再次发起时（[noteUserInitiated]）才清。
      */
-    fun requestConsent(failure: ScreenCaptureConsentPolicy.FailureKind? = null) {
+    private fun requestConsent(failure: ScreenCaptureConsentPolicy.FailureKind? = null) {
         // 每次都发一个新的请求对象：旧实现用 Boolean，上一个对话残留的 true
         // 会让新对话的授权请求不再触发弹窗，用户根本看不到要他点什么。
         requestedAtMs = System.currentTimeMillis()
         answeredAtMs = null
-        declinedAtMs = null
         _consentRequest.value = CaptureConsentRequest(
             id = requestSeq.incrementAndGet(),
             expired = ScreenCaptureSessionPolicy.hadPriorAuthorization(
@@ -188,12 +354,29 @@ class ScreenCaptureManager @Inject constructor(
         )
     }
 
-    /** 弹窗关闭：用户取消或按返回。记下时刻，短期内不再重复弹。 */
+    /**
+     * 弹窗关闭：用户点取消或按返回。
+     *
+     * 除了记下时刻，还要把「用户自己关掉了读屏授权」立刻说给 agent：
+     * 否则模型只知道自己那一次调用失败，会按「再试一次」继续走采集路径。
+     */
     fun dismissRequest() {
         declinedAtMs = System.currentTimeMillis()
         requestedAtMs = null
         answeredAtMs = null
         _consentRequest.value = null
+        CaptureNoticeRelay.offer(
+            // 代次位用弹窗序号：同一次取消只说一遍（UI 的 onDismissRequest 与取消按钮会重复触发），
+            // 下一次弹窗再取消则是新事实，必须再说一次。
+            key = CaptureAvailabilityPolicy.noticeKey(
+                CaptureAvailabilityPolicy.CaptureCloseSource.USER_DECLINED,
+                requestSeq.get()
+            ),
+            text = CaptureAvailabilityPolicy.noticeFor(
+                source = CaptureAvailabilityPolicy.CaptureCloseSource.USER_DECLINED,
+                detail = "用户在授权弹窗里选择了取消"
+            )
+        )
     }
 
     /** 这轮授权有了结果（成功带回），弹窗职责结束——注意这与「用户取消」是两回事。 */
@@ -202,22 +385,15 @@ class ScreenCaptureManager @Inject constructor(
     }
 
     /**
-     * 工具执行前的采集门禁。可用返回 null；不可用则发起授权请求并给出对应错误串。
+     * 工具执行前的采集门禁。可用返回 null；不可用则给出对应错误串，并**经唯一出口**决定是否弹窗。
      *
      * 「已失效」与「未开启」必须分开说：前者用户以为自己在设置里漏开了开关，
      * 实际只需在弹窗里重新点一次同意，而且同意之后所有对话共用同一个会话。
+     * 但「说了已请求授权」就必须真的请求了——被预算挡下的时候，措辞要如实写成没弹。
      */
     fun captureGateError(): String? {
         val reason = unavailableReason() ?: return null
-        // 只问一次：弹窗还挂着、正在结算、或用户刚取消过时不再重复推，
-        // 否则用户正看着的对话框会被重置，甚至变成刚点完同意又弹一次。
-        if (reason != CaptureUnavailable.PENDING_CONSENT &&
-            reason != CaptureUnavailable.USER_DECLINED &&
-            _consentRequest.value == null
-        ) {
-            requestConsent(lastFailureIfFresh())
-        }
-        return captureErrorText(reason)
+        return captureErrorText(reason, askUserForConsent(lastFailureIfFresh()))
     }
 
     /** 仍在窗口期内的上一轮失败原因，用来把重试弹窗写成「刚才那次被中断」而不是「未开启」。 */
@@ -235,46 +411,101 @@ class ScreenCaptureManager @Inject constructor(
      * 等待超时之后——那时弹窗已经问过一轮，再推一次只会把用户正看着的弹窗重置。
      * 会话仍可用时给出的是「画面静止、带 wait_ms 重试」。
      */
-    fun captureStatusError(): String = captureErrorText(unavailableReason())
+    fun captureStatusError(): String {
+        val reason = unavailableReason() ?: return captureErrorText(null)
+        return captureErrorText(reason, promptStateNow())
+    }
 
-    private fun captureErrorText(reason: CaptureUnavailable?): String = when (reason) {
-        CaptureUnavailable.AUTHORIZATION_INTERRUPTED -> toolError(
-            ToolErrorCode.SCREEN_CAPTURE_INTERRUPTED,
-            "屏幕共享授权成功后采集会话没能保持（${captureInterruptDetail(lastFailure)}），已重新向用户请求授权",
-            "interrupt_reason" to (lastFailure?.name ?: "UNKNOWN"),
-            "suggestion" to "告诉用户刚才那次「开始捕获」没有生效、系统在共享开始后立刻把它停了，" +
-                "请在弹窗里再点一次「开始捕获」；在会话恢复前不要盲操作，也不要反复调用本工具"
-        )
-        CaptureUnavailable.USER_DECLINED -> toolError(
-            ToolErrorCode.SCREEN_CAPTURE_DISABLED,
-            "用户刚刚取消了屏幕共享授权",
-            "suggestion" to "先向用户确认是否愿意开启手机操作能力，不要连续弹窗催促；" +
-                "用户同意后再重试本工具，或改用不依赖屏幕画面的方式"
-        )
-        CaptureUnavailable.EXPIRED -> toolError(
-            ToolErrorCode.SCREEN_CAPTURE_EXPIRED,
-            "屏幕共享授权已失效（系统回收了之前建立的投影），已向用户重新请求授权",
-            "suggestion" to "告诉用户屏幕共享不是每个对话单独授权，之前那次已被系统收回，" +
-                "请在弹窗里重新点「开始捕获」；同意后所有对话共用同一个采集会话。授权前不要继续盲操作"
-        )
-        CaptureUnavailable.PENDING_CONSENT -> toolError(
-            ToolErrorCode.SCREEN_CAPTURE_DISABLED,
-            "屏幕共享正在生效中：授权弹窗可能还在等用户点，或用户刚点完「开始捕获」、系统正在建立采集会话",
-            "suggestion" to "不要重复要求授权（连着弹窗只会把用户正看着的说明框重置）；" +
-                "提醒用户回到灵记点「开始捕获」，稍后带 wait_ms 重试本工具。" +
-                "灵记在后台时授权弹窗不可见，需要先回到灵记"
-        )
-        CaptureUnavailable.NEVER_AUTHORIZED -> toolError(
-            ToolErrorCode.SCREEN_CAPTURE_DISABLED,
-            "屏幕捕获未开启，已向用户弹出授权请求",
-            "suggestion" to "请用户在弹窗中允许屏幕捕获，授权完成后重试本工具"
-        )
-        null -> toolError(
-            ToolErrorCode.EXECUTION_FAILED,
-            "未取到屏幕画面：这次投影还没送出过任何一帧，也没有可复用的上一帧",
-            "suggestion" to "带 wait_ms 等界面刷新后重试一次；仍取不到就改用 get_screen 读控件树，" +
-                "并提示用户屏幕共享虽然还挂着但已不送帧，需要在弹窗里重新授权"
-        )
+    /**
+     * 只读地回答「此刻有没有在问用户」，**不弹新窗**。
+     *
+     * 返回 null 表示这一轮压根没问过：措辞里就不能出现「已弹出授权请求」，
+     * 否则模型会以为用户在弹窗前磨蹭，其实是应用自己放弃了请求。
+     */
+    private fun promptStateNow(): CaptureAvailabilityPolicy.PromptVerdict? {
+        val ledger = promptLedger(System.currentTimeMillis())
+        val verdict = CaptureAvailabilityPolicy.decidePrompt(ledger)
+        return if (verdict == CaptureAvailabilityPolicy.PromptVerdict.ALLOW && ledger.promptsInRound == 0) {
+            null
+        } else {
+            verdict
+        }
+    }
+
+    private fun captureErrorText(
+        reason: CaptureUnavailable?,
+        verdict: CaptureAvailabilityPolicy.PromptVerdict? = null
+    ): String {
+        val asked = promptPhrasing(verdict)
+        val tail = promptSuggestionTail(verdict)
+        return when (reason) {
+            CaptureUnavailable.SCREEN_READ_OFF -> toolError(
+                ToolErrorCode.SCREEN_CAPTURE_CLOSED,
+                "读屏已由用户在设置里关闭，屏幕采集不可用，且不会自动弹授权窗",
+                "suggestion" to "告诉用户「设置 → 助理能力 → 读屏」是关的，需要他本人重新打开；" +
+                    "在打开之前不要调用任何需要屏幕画面的工具，也不要声称看到了屏幕。" +
+                    "如需读控件，可改用无障碍控件树（get_screen）"
+            )
+            CaptureUnavailable.AUTHORIZATION_INTERRUPTED -> toolError(
+                ToolErrorCode.SCREEN_CAPTURE_INTERRUPTED,
+                "屏幕共享授权成功后采集会话没能保持（${captureInterruptDetail(lastFailure)}），$asked",
+                "interrupt_reason" to (lastFailure?.name ?: "UNKNOWN"),
+                "suggestion" to ("告诉用户刚才那次「开始捕获」没有生效、系统在共享开始后立刻把它停了" +
+                    "；在会话恢复前不要盲操作，也不要反复调用本工具$tail")
+            )
+            CaptureUnavailable.USER_DECLINED -> toolError(
+                ToolErrorCode.SCREEN_CAPTURE_DISABLED,
+                "用户刚刚取消了屏幕共享授权，$asked",
+                "suggestion" to ("先向用户确认是否愿意开启手机操作能力，不要连续弹窗催促；" +
+                    "用户同意后再重试本工具，或改用不依赖屏幕画面的方式$tail")
+            )
+            CaptureUnavailable.EXPIRED -> toolError(
+                ToolErrorCode.SCREEN_CAPTURE_EXPIRED,
+                "屏幕共享授权已失效（系统回收了之前建立的投影），$asked",
+                "suggestion" to ("屏幕共享不是每个对话单独授权，之前那次已被系统收回，" +
+                    "同意后所有对话共用同一个采集会话；授权前不要继续盲操作$tail")
+            )
+            CaptureUnavailable.PENDING_CONSENT -> toolError(
+                ToolErrorCode.SCREEN_CAPTURE_DISABLED,
+                "屏幕共享正在生效中：授权弹窗可能还在等用户点，或用户刚点完「开始捕获」、系统正在建立采集会话",
+                "suggestion" to "不要重复要求授权（连着弹窗只会把用户正看着的说明框重置）；" +
+                    "提醒用户回到灵记点「开始捕获」，稍后带 wait_ms 重试本工具。" +
+                    "灵记在后台时授权弹窗不可见，需要先回到灵记"
+            )
+            CaptureUnavailable.NEVER_AUTHORIZED -> toolError(
+                ToolErrorCode.SCREEN_CAPTURE_DISABLED,
+                "屏幕捕获未开启，$asked",
+                "suggestion" to "请用户在弹窗中允许屏幕捕获，授权完成后重试本工具$tail"
+            )
+            null -> toolError(
+                ToolErrorCode.EXECUTION_FAILED,
+                "未取到屏幕画面：这次投影还没送出过任何一帧，也没有可复用的上一帧",
+                "suggestion" to "带 wait_ms 等界面刷新后重试一次；仍取不到就改用 get_screen 读控件树，" +
+                    "并提示用户屏幕共享虽然还挂着但已不送帧，需要在弹窗里重新授权"
+            )
+        }
+    }
+
+    /** 「到底有没有去问用户」——过去这几句一律写「已弹出授权请求」，被预算挡下时就是谎报。 */
+    private fun promptPhrasing(verdict: CaptureAvailabilityPolicy.PromptVerdict?): String = when (verdict) {
+        CaptureAvailabilityPolicy.PromptVerdict.ALLOW -> "已向用户弹出授权请求"
+        CaptureAvailabilityPolicy.PromptVerdict.IN_FLIGHT -> "授权请求已在进行中，未重复弹窗"
+        CaptureAvailabilityPolicy.PromptVerdict.BACKOFF -> "本轮已问过，此刻在退避期内未再弹窗"
+        CaptureAvailabilityPolicy.PromptVerdict.EXHAUSTED ->
+            "本轮已问过 ${CaptureAvailabilityPolicy.MAX_PROMPTS_PER_ROUND} 次，未再弹窗"
+        CaptureAvailabilityPolicy.PromptVerdict.BLOCKED_BY_USER -> "未弹窗：用户刚明确取消或停止过共享"
+        CaptureAvailabilityPolicy.PromptVerdict.BLOCKED_BY_SWITCH -> "未弹窗：读屏总开关处于关闭状态"
+        null -> "本轮未向用户发起授权请求"
+    }
+
+    /** 被压制时给模型一条明确出路，否则它只会重复调用本工具、把弹窗预算继续耗光。 */
+    private fun promptSuggestionTail(verdict: CaptureAvailabilityPolicy.PromptVerdict?): String = when (verdict) {
+        CaptureAvailabilityPolicy.PromptVerdict.EXHAUSTED,
+        CaptureAvailabilityPolicy.PromptVerdict.BLOCKED_BY_USER ->
+            "；应用不会再自动弹授权窗，请用户自己在「设置 → 助理能力 → 读屏」打开，或在对话里明确要求开启后再试"
+        CaptureAvailabilityPolicy.PromptVerdict.BACKOFF ->
+            "；约 ${CaptureAvailabilityPolicy.PROMPT_BACKOFF_BASE_MS / 1000} 秒后才允许再问，期间改用不依赖画面的方式"
+        else -> ""
     }
 
     /** 中断原因的可读细节，进工具错误串和现场日志，让「为什么没成」可归因。 */
@@ -302,13 +533,20 @@ class ScreenCaptureManager @Inject constructor(
      * 1) 弹窗在等用户：只等，绝不重复推。
      * 2) 用户已同意、正在结算：**不再推弹窗**，过一会儿主动探一帧（只看标志位会把
      *    「建好却一帧不来的会话」误判成成功，通知栏挂着但读不到屏就是这种）。
-     * 3) 确定失败：记因，并推一个写明中断原因的重试弹窗——
+     * 3) 确定失败：记因，并在预算内推一个写明中断原因的重试弹窗——
      *    恢复路径交回用户手里，而不是让 UI 永久停在「等待授权」。
+     * 4) **问不到人**（读屏开关关着 / 刚被取消 / 本轮已弹够）：直接返回 false。
+     *    这一档是新增的：旧实现会对着一个永远不会再出现的弹窗空转满 60 秒。
      *
      * @return true 表示采集会话确认可用；false 表示本轮已明确失败并已向用户说明
      */
     suspend fun awaitConsent(timeoutMs: Long = CONSENT_TIMEOUT_MS): Boolean {
+        // 总开关是第一道硬闸：即使此刻还挂着一条旧会话，也不给继续用它操作手机。
+        if (!readSwitchOn()) return false
         if (isCapturing) return true
+        // 先过一次预算：被压制时既不发起授权，也不进入等待。
+        val entry = askUserForConsent(lastFailureIfFresh())
+        if (!CaptureAvailabilityPolicy.shouldWaitForConsent(entry)) return false
         val deadline = System.currentTimeMillis() + timeoutMs
         var probeDone = false
         var probeFailed = false
@@ -342,12 +580,14 @@ class ScreenCaptureManager @Inject constructor(
                         probeDone = true
                         probeFailed = !probeFrame()
                     }
-                // 用户还在系统弹窗前：不打扰，只等
-                ScreenCaptureConsentPolicy.AttemptStage.AWAITING_USER ->
-                    if (_consentRequest.value == null) requestConsent(lastFailureIfFresh())
-                // 从没发起过（或上一轮已收尾）：发起一次，之后只看结果
-                ScreenCaptureConsentPolicy.AttemptStage.NOT_REQUESTED ->
-                    if (_consentRequest.value == null) requestConsent(lastFailureIfFresh())
+                // 「用户还在系统弹窗前」与「这轮还没发起过」走同一个出口：过一遍预算再决定弹不弹。
+                // 旧代码在这里直接 requestConsent()，用户点完取消后 300ms 就又能看到弹窗——
+                // 这就是「取消还继续弹」的那条腿。
+                ScreenCaptureConsentPolicy.AttemptStage.AWAITING_USER,
+                ScreenCaptureConsentPolicy.AttemptStage.NOT_REQUESTED -> {
+                    val again = askUserForConsent(lastFailureIfFresh())
+                    if (!CaptureAvailabilityPolicy.shouldWaitForConsent(again)) return false
+                }
             }
             delay(CONSENT_POLL_MS)
         }
@@ -380,9 +620,14 @@ class ScreenCaptureManager @Inject constructor(
         lastFailure = null
         failureAtMs = null
         declinedAtMs = null
+        userStoppedAtMs = null
+        promptsInRound = 0
+        lastPromptAtMs = null
         answeredAtMs = null
         requestedAtMs = null
         if (_consentRequest.value != null) clearRequest()
+        // 会话已经真的在送帧，那条「看不到屏幕」就不用再转达了。
+        CaptureNoticeRelay.clearForSession()
     }
 
     /**
@@ -405,7 +650,9 @@ class ScreenCaptureManager @Inject constructor(
         }
         // 统一采集链路之后这里**不再有任何让录制的动作**：录制只是同一条帧源的订阅者，
         // 建不了第二条显示，也就不可能再把这次授权搞失败。attempt.recorderAttached 只留作日志。
-        requestConsent(failure)
+        // 重试弹窗要过预算：用户从通知栏点「停止」也会被归到这一档失败，
+        // 无条件再问一次就成了「我刚关掉你又弹」。
+        askUserForConsent(failure)
     }
 
     fun consentIntent(): Intent {
@@ -418,17 +665,40 @@ class ScreenCaptureManager @Inject constructor(
      *
      * 必须在 `dismissRequest()` 之前把「已回答」的时刻记下来：`awaitConsent` 靠它区分
      * 「正在结算」与「用户还没点」，否则就会在用户刚同意完时又弹一次窗。
+     *
+     * 这一步同时算「用户明确再次发起」：清掉取消/停止留下的静默期，并给下一轮留出弹窗预算。
      */
     fun startCapture(resultCode: Int, data: Intent) {
+        // 读屏已经关了（用户在系统授权页停留期间去设置里关掉）：不记「已回答」、不建会话，
+        // 否则后面 6 秒的结算窗口会让工具一直等一个被自己拒绝的授权。服务侧同样会拒收，
+        // 这里先挡是为了不把 `answeredAtMs` 写脏。
+        if (!readSwitchOn()) {
+            PointerTrace.log { "start-capture-ignored reason=screen-read-off" }
+            clearRequest()
+            return
+        }
         val now = System.currentTimeMillis()
         answeredAtMs = now
         if (requestedAtMs == null) requestedAtMs = now
-        declinedAtMs = null
+        noteUserInitiated()
         lastFailure = null
         failureAtMs = null
         clearRequest()
         ScreenCaptureService.start(context, resultCode, data)
     }
+
+    /** 读屏总开关当前状态，供设置页与工具层读取。 */
+    fun isScreenReadEnabled(): Boolean = readSwitchOn()
+
+    /**
+     * 开关的写入口（设置页调用的是 [ScreenReadSettings.setEnabled]，这里只是给同一处逻辑
+     * 留一个带管理器状态的入口：把帧作废掉，别让后续坐标换算继续用已经不算数的画面）。
+     */
+    fun setScreenReadEnabled(enabled: Boolean) {
+        ScreenReadSettings.setEnabled(context, enabled)
+        if (!enabled) invalidateFrame("读屏已关闭")
+    }
+
     /**
      * 截图前临时收起全局运行岛（含标注层），避免悬浮窗被一并录进画面。
      * 屏幕静止时服务回传上一帧并标 `fromCache`，不再把它当成失败。
@@ -445,6 +715,9 @@ class ScreenCaptureManager @Inject constructor(
      * 旧代次的帧不能用于后续坐标换算，否则仍会按旧尺寸点击。
      */
     private suspend fun captureValid(block: suspend () -> CapturedFrame?): CapturedFrame? {
+        // 读屏关着时连「兜底的上一帧」也不给：用户已经明确说不看屏幕了，
+        // 再回一帧旧画面等于让助理继续按已经不算数的布局操作。
+        if (!readSwitchOn()) return null
         repeat(2) {
             val frame = overlayController.withSuppressed(SuppressReason.ScreenCapture) { block() }
                 ?: return onFrameMiss()
@@ -482,7 +755,8 @@ class ScreenCaptureManager @Inject constructor(
         if (probing.get()) return null
         if (_consentRequest.value != null) return null
         when (unavailableReason()) {
-            CaptureUnavailable.EXPIRED, CaptureUnavailable.NEVER_AUTHORIZED -> requestConsent(lastFailureIfFresh())
+            CaptureUnavailable.EXPIRED, CaptureUnavailable.NEVER_AUTHORIZED ->
+                askUserForConsent(lastFailureIfFresh())
             else -> Unit
         }
         return null

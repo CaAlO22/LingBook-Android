@@ -73,6 +73,7 @@ import com.lingji.app.R
 import com.lingji.app.data.file.SubjectImportResult
 import com.lingji.app.data.permissions.StartupPermissionGuide
 import com.lingji.app.data.phone.AccessibilitySelfHealer
+import com.lingji.app.data.phone.ScreenReadSettings
 import com.lingji.app.data.phone.ScreenRecordSettings
 import com.lingji.app.data.phone.ScreenRecorder
 import com.lingji.app.data.remote.UpdateSource
@@ -646,6 +647,31 @@ fun SettingsScreen(
                             }
                             Text(
                                 text = stringResource(R.string.settings_accessibility_hint),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                                modifier = Modifier.padding(top = 8.dp)
+                            )
+                        }
+
+                        // 读屏总开关：关掉 = 「不要看我的屏幕」。关后不再弹授权窗、正在跑的
+                        // 采集会话当场收尾，助理也会在下一次工具结果里收到「画面已不可用」。
+                        SettingsCard(title = stringResource(R.string.screen_read_settings_title)) {
+                            var readEnabled by remember {
+                                mutableStateOf(ScreenReadSettings.isEnabled(context))
+                            }
+                            DreamSwitchRow(
+                                title = stringResource(R.string.screen_read_switch_title),
+                                subtitle = stringResource(R.string.screen_read_switch_desc),
+                                checked = readEnabled,
+                                onCheckedChange = {
+                                    readEnabled = it
+                                    // 只写偏好值不够：旧会话必须此刻拆掉，否则用户以为关了、
+                                    // 助理其实还在读屏（见 ScreenReadSettings.setEnabled）。
+                                    ScreenReadSettings.setEnabled(context, it)
+                                }
+                            )
+                            Text(
+                                text = stringResource(R.string.screen_read_settings_hint),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
                                 modifier = Modifier.padding(top = 8.dp)

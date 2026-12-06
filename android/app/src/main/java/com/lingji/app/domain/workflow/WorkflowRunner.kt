@@ -87,10 +87,14 @@ class WorkflowRunner @Inject constructor(
         device = AndroidPhoneProfile {
             // 信息岛：系统强停清空无障碍开关后，工作流启动前自动写回
             AccessibilitySelfHealer.ensureEnabled(context)
-            // 手机操作前先要屏幕共享权限——未授权时弹窗等待，避免无画面反馈盲跑
-            if (!screenCaptureManager.isCapturing && !screenCaptureManager.awaitConsent()) {
+            // 读屏关着就直接失败返回：这一路既不弹授权窗，也不进 60 秒等待。
+            if (!screenCaptureManager.isScreenReadEnabled()) {
+                "读屏已在设置中关闭，手机操控无法进行。请用户在「设置 → 助理能力 → 读屏」重新打开后再运行本流程"
+            } else if (!screenCaptureManager.isCapturing && !screenCaptureManager.awaitConsent()) {
                 // 授权是应用级的：说清「之前那次被系统收回了」，用户才知道要重新点同意
                 when (screenCaptureManager.unavailableReason()) {
+                    CaptureUnavailable.SCREEN_READ_OFF ->
+                        "读屏已在设置中关闭，手机操控无法进行。请用户在「设置 → 助理能力 → 读屏」重新打开后再重试"
                     CaptureUnavailable.AUTHORIZATION_INTERRUPTED ->
                         "刚才的屏幕共享在开始后立刻被系统中断，请在弹窗中再点一次「开始捕获」后重试"
                     CaptureUnavailable.USER_DECLINED ->

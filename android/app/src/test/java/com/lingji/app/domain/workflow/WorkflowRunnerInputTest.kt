@@ -20,6 +20,7 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkObject
 import io.mockk.unmockkObject
+import io.mockk.verify
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
@@ -68,6 +69,9 @@ class WorkflowRunnerInputTest {
         every { StartupPermissionGuide.accessibilityEnabled(any()) } returns true
         val captureManager = mockk<ScreenCaptureManager>(relaxed = true)
         every { captureManager.isCapturing } returns true
+        // 读屏总开关默认开（真机上偏好值默认 true）；relaxed mock 会把 Boolean 判成 false，
+        // 不显式桩一下就会走进「开关关闭直接失败」那条新分支。
+        every { captureManager.isScreenReadEnabled() } returns true
         val runner = WorkflowRunner(
             llmService = mockk(relaxed = true),
             settingsRepository = mockk<SettingsRepository>(relaxed = true),
@@ -94,6 +98,49 @@ class WorkflowRunnerInputTest {
                 it.input == "分享原文" && it.inputImagesJson.contains("data:image/png;base64,img")
             })
         }
+    }
+
+    /**
+     * 工作流这一路也要「关着就不问」：读屏总开关关闭时启动流程直接失败返回，
+     * 既不弹授权窗，也不进 60 秒等待（旧实现会照常 awaitConsent 并弹窗）。
+     */
+    @Test
+    fun startFailsFastWhenScreenReadSwitchIsOff() = runTest {
+        mockkObject(StartupPermissionGuide)
+        every { StartupPermissionGuide.accessibilityEnabled(any()) } returns true
+        val captureManager = mockk<ScreenCaptureManager>(relaxed = true)
+        every { captureManager.isCapturing } returns false
+        every { captureManager.isScreenReadEnabled() } returns false
+        val runner = WorkflowRunner(
+            llmService = mockk(relaxed = true),
+            settingsRepository = mockk<SettingsRepository>(relaxed = true),
+            toolRegistry = mockk<ToolRegistry>(relaxed = true),
+            workflowDao = mockk<WorkflowDao>(relaxed = true),
+            runDao = mockk<WorkflowRunDao>(relaxed = true),
+            notebookDao = mockk(relaxed = true),
+            homeChatDao = mockk(relaxed = true),
+            noticeScheduler = mockk<NoticeScheduler>(relaxed = true),
+            agentRunStatusStore = mockk<AgentRunStatusStore>(relaxed = true),
+            imageStore = mockk<ConversationImageStore>(relaxed = true),
+            workflowAssets = mockk(relaxed = true),
+            screenCaptureManager = captureManager,
+            reportNotifier = mockk(relaxed = true),
+            context = mockk(relaxed = true)
+        )
+
+        val message = try {
+            runner.start("w1")
+            null
+        } catch (e: IllegalStateException) {
+            e.message
+        }
+
+        assertEquals(
+            "读屏已在设置中关闭，手机操控无法进行。请用户在「设置 → 助理能力 → 读屏」重新打开后再运行本流程",
+            message
+        )
+        coVerify(exactly = 0) { captureManager.awaitConsent(any()) }
+        verify(exactly = 0) { captureManager.captureGateError() }
     }
 
     @Test

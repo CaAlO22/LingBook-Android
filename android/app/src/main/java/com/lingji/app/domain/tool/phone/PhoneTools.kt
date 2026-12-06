@@ -210,6 +210,9 @@ internal class RequireScreenCapture(
     override val parameters: JsonObject get() = delegate.parameters
 
     override suspend fun execute(params: JsonObject): String {
+        // 读屏总开关是第一道硬闸：此刻旧会话可能还没来得及拆掉，`isCapturing` 仍为真，
+        // 但用户已经说过「不要看我的屏幕」，必须立刻返回不可用，而不是继续按画面操作。
+        if (!captureManager.isScreenReadEnabled()) return captureManager.captureStatusError()
         if (!captureManager.isCapturing && !captureManager.awaitConsent()) {
             // 等待结束仍未拿到可用会话：按「从没开过」「授权已失效」「刚授权就被中断」「用户取消」
             // 分别给出可执行提示，否则用户只会看到「未授权」，不明白自己明明同意过。
