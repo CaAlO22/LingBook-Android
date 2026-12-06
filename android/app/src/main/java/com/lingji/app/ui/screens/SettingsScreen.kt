@@ -518,34 +518,6 @@ fun SettingsScreen(
                     }
 
                     SettingsPage.ASSISTANT -> {
-                        DreamSettingsCard(
-                            settings = settings,
-                            onSave = { viewModel.saveSettings(it) }
-                        )
-                        // 信息岛：Android 16 灵动岛开关，关闭后重要通知统一走普通通知
-                        SettingsCard(title = stringResource(R.string.notification_settings_title)) {
-                            DreamSwitchRow(
-                                title = stringResource(R.string.notification_live_update_enabled),
-                                subtitle = stringResource(R.string.notification_live_update_desc),
-                                checked = settings.liveUpdateEnabled,
-                                onCheckedChange = { viewModel.saveSettings(settings.copy(liveUpdateEnabled = it)) }
-                            )
-                        }
-                        // 搜索工具：开启前必须校验 DeepSeek Key 并测试连接通过
-                        SettingsCard(title = stringResource(R.string.web_search_settings_title)) {
-                            WebSearchSettingsContent(
-                                settings = settings,
-                                modelConfigs = uiState.modelConfigs,
-                                enabled = settings.webSearchEnabled,
-                                onSetEnabled = { enabled, keyInput, onResult ->
-                                    viewModel.setWebSearchEnabled(enabled, keyInput, onResult)
-                                },
-                                onTest = { keyInput, onResult ->
-                                    viewModel.testWebSearchConnection(keyInput, onResult)
-                                }
-                            )
-                        }
-
                         // 3.0 助理能力：工作流 / 记忆 / MCP 三个管理入口
                         SettingsCard(title = stringResource(R.string.settings_group_assistant)) {
                             OutlinedButton(
@@ -594,6 +566,34 @@ fun SettingsScreen(
                                     modifier = Modifier.padding(start = 8.dp)
                                 )
                             }
+                        }
+
+                        DreamSettingsCard(
+                            settings = settings,
+                            onSave = { viewModel.saveSettings(it) }
+                        )
+                        // 信息岛：Android 16 灵动岛开关，关闭后重要通知统一走普通通知
+                        SettingsCard(title = stringResource(R.string.notification_settings_title)) {
+                            DreamSwitchRow(
+                                title = stringResource(R.string.notification_live_update_enabled),
+                                subtitle = stringResource(R.string.notification_live_update_desc),
+                                checked = settings.liveUpdateEnabled,
+                                onCheckedChange = { viewModel.saveSettings(settings.copy(liveUpdateEnabled = it)) }
+                            )
+                        }
+                        // 搜索工具：开启前必须校验 DeepSeek Key 并测试连接通过
+                        SettingsCard(title = stringResource(R.string.web_search_settings_title)) {
+                            WebSearchSettingsContent(
+                                settings = settings,
+                                modelConfigs = uiState.modelConfigs,
+                                enabled = settings.webSearchEnabled,
+                                onSetEnabled = { enabled, keyInput, onResult ->
+                                    viewModel.setWebSearchEnabled(enabled, keyInput, onResult)
+                                },
+                                onTest = { keyInput, onResult ->
+                                    viewModel.testWebSearchConnection(keyInput, onResult)
+                                }
+                            )
                         }
 
                         // 信息岛：无障碍自愈——adb 授权后可一键写回被系统强停清空的开关
