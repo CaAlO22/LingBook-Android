@@ -13,6 +13,7 @@ import com.lingji.agent.llm.ToolCall
 import com.lingji.agent.llm.ToolCallFunction
 import com.lingji.agent.llm.UrlCitation
 import com.lingji.agent.loop.AgentCallbacks
+import com.lingji.agent.loop.AgentInterruption
 import com.lingji.agent.loop.AgentLoop
 import com.lingji.agent.loop.AgentRunConfig
 import com.lingji.agent.loop.AgentTurnSummary
@@ -450,10 +451,14 @@ class AgentTurnTraceTest {
         assertEquals(1_000L, summaries.first().thinkingMillis)
     }
 
-    /** 用户打断：不落库（共享层不发 summary），异常照常向外抛。 */
+    /**
+     * 用户打断：取消照常向外抛，但抛之前要把已实测的思考用时和「没有半截正文」这件事交给平台
+     * （见 [AgentInterruptionTest]：落库与否由平台按 `worthPersisting` 决定）。
+     */
     @Test
-    fun `agent loop rethrows cancellation without inventing a summary`() = runBlocking {
+    fun `agent loop rethrows cancellation after handing over the elapsed thinking`() = runBlocking {
         val summaries = mutableListOf<AgentTurnSummary>()
+        val interruptions = mutableListOf<AgentInterruption>()
 
         assertFailsWith<CancellationException> {
             AgentLoop(
@@ -465,11 +470,18 @@ class AgentTurnTraceTest {
                 priorMessages = emptyList(),
                 tools = FakeTools(),
                 config = AgentRunConfig(SystemPromptBuilder.Scope.GLOBAL, maxIterations = 3, maxTotalIterations = 3),
-                callbacks = AgentCallbacks(onToken = { }, onTurnSummary = { summaries.add(it) })
+                callbacks = AgentCallbacks(
+                    onToken = { },
+                    onTurnSummary = { summaries.add(it) },
+                    onInterrupted = { interruptions.add(it) }
+                )
             )
         }
 
-        assertTrue(summaries.isEmpty())
+        assertEquals(1, summaries.size)
+        // 只流了推理就断：半截正文为空，平台不该为此写一条只有标记的回答。
+        assertTrue(interruptions.single().partial.isBlank())
+        assertFalse(interruptions.single().worthPersisting(intermediateRows = 0))
     }
 
     // ───────────────── DeepSeek 原生联网（路径一）─────────────────

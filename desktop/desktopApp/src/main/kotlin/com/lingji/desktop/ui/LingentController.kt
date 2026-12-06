@@ -8,7 +8,9 @@ import com.lingji.agent.llm.ImageContentPart
 import com.lingji.agent.llm.ImageUrl
 import com.lingji.agent.llm.TextContentPart
 import com.lingji.agent.loop.AgentCallbacks
+import com.lingji.agent.loop.AgentInterruption
 import com.lingji.agent.loop.AgentTurnSummary
+import com.lingji.agent.conversation.ChatInterruption
 import com.lingji.agent.port.PromptContext
 import com.lingji.agent.port.PromptHabit
 import com.lingji.agent.port.WorkflowAssetStore
@@ -32,6 +34,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -298,8 +301,34 @@ class LingentController(
         val visible = mutableListOf<Pair<String, String>>()
         var answer: String? = null
         var failure: String? = null
-        // 共享层在 onComplete / onError 之前交出的回合派生数据（实测思考用时 + 引用链接）
+        // 共享层在 onComplete / onInterrupted / onError 之前交出的回合派生数据（实测思考用时 + 引用链接）
         var summary: AgentTurnSummary? = null
+
+        /**
+         * 被打断的半截回答落库：走和完整回答同一条 [ConversationRepository.appendTurn] 路径，
+         * 只是末条 assistant 行的正文换成带中断标记的半截，两端规则一致。
+         *
+         * 调用点是共享层的 `onInterrupted`（suspend）。此刻取消已经在传下来，
+         * 普通 `withContext(Dispatchers.IO)` 会在第一次挂起就被丢弃，必须 NonCancellable 写完再返回。
+         */
+        suspend fun preserveInterruption(info: AgentInterruption) {
+            // 一个字都没流出来、也没有中间行时不落库：那只是「没连上」，不是「答了一半」。
+            if (!info.worthPersisting(visible.size)) return
+            val content = ChatInterruption.mark(info.partial, info.reason)
+            withContext(NonCancellable + Dispatchers.IO) {
+                // 半截保存失败不去顶掉真正的中断归因，静默即可（错误提示由 onError / 调用方负责）。
+                runCatching {
+                    repository.appendTurn(
+                        user.conversationId, turnParent(user), visible + ("assistant" to content),
+                        assistantCitationsJson = summary?.citationsJson,
+                        assistantThinkingMs = summary?.thinkingMillis ?: 0L
+                    )
+                }
+                // 流式行已被 stop()/清场抹掉，这条半截现在才是正式消息：只要界面还停在这条会话就重载。
+                // 放在 NonCancellable 里是因为 loadNow 自己也要挂起，取消作用域里它跑不到读库。
+                runCatching { loadNow(user.conversationId) }
+            }
+        }
         val prompts = object : PromptContext {
             override val device = WindowsDeviceProfile()
             override suspend fun memories() = this@LingentController.memories()
@@ -358,6 +387,9 @@ class LingentController(
                     },
                     onTurnSummary = { value -> summary = value },
                     onComplete = { answer = it },
+                    // 停止按钮、网络断开、异常都会走到这里：把已经流出来的半截按中断形态落库，
+                    // 别让它在下一次发消息时凭空消失。
+                    onInterrupted = { preserveInterruption(it) },
                     onError = { failure = it },
                     onAssessment = { decision, reason, extra ->
                         visible += "system" to "监督者：$decision · $reason · 追加 $extra 轮"

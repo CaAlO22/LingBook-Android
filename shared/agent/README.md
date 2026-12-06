@@ -17,6 +17,7 @@
 | `prompt` | `SystemPromptBuilder`（GLOBAL / SINGLE_NOTE 两种作用域）、`PromptHabit` |
 | `workflow` | 工作流 Markdown 四字段协议（`WorkflowMarkdown`）、节点控制工具（`NodeControlTools`）、工作流 CRUD/运行工具（`WorkflowTools`）、`WorkflowRunner` |
 | `loop` | `AgentLoop` + `AgentRunConfig` / `AgentCallbacks`、评审（`AgentLoopAssessor`）、`SubagentTool`、工具图片注入 |
+| `conversation` | 会话消息树规则：`ChatContextPolicy`（落库行 → 上下文角色、分支与 leaf 归属）、`ChatAnswerVersions`（同轮多版本归组）、`ChatInterruption`（流式中断时半截正文的中断标记，落库即进上下文） |
 | `computeruse` | 跨端点击体系：`ClickTool` / `PreClickTool` + `PointerDevice` 平台适配接口 |
 | `llm` | OpenAI 兼容的 Chat 数据模型、`Sanitize` 输出净化 |
 | `tool` | `Tool` 协议与 schema DSL、统一错误码，以及跨端共用的文件夹解析 `FolderTreeSupport` |

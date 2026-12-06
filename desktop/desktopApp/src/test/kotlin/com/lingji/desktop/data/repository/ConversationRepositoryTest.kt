@@ -2,6 +2,8 @@ package com.lingji.desktop.data.repository
 
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import com.lingji.agent.conversation.ChatContextPolicy
+import com.lingji.agent.conversation.ChatInterruption
 import com.lingji.agent.search.WebCitation
 import com.lingji.agent.search.WebCitations
 import com.lingji.agent.workflow.WorkflowCompletionReport
@@ -498,6 +500,70 @@ class ConversationRepositoryTest {
             assertNull(peerRepo.conversation(conversation.id))
             assertTrue(peerRepo.messages(conversation.id).isEmpty())
         } finally { peerDb.close() }
+    }
+
+    /**
+     * 中断落库的半截回答：和完整回答走同一条写入路径，因此结构上与旧数据同形。
+     *
+     * 回归的是「再发一句，那半截从屏幕上消失、也没进上下文」。桌面没有专门的中断分支：
+     * [LingentController] 在 onInterrupted 里把带标记的正文交给 `appendTurn`，
+     * 所以这里验的是「这条行留在活动路径上 → 下一轮挂在它后面 → 内容原样进历史」。
+     */
+    @Test
+    fun `interrupted half answer stays on the active path and feeds the next turn`() {
+        val conv = repo.create("中断")
+        val user = repo.append(conv.id, "user", "讲讲灵记的版本", null)
+        val partial = ChatInterruption.mark("灵记的历史可以追溯到三个版本，第一个", "已停止生成")
+        val turn = repo.appendTurn(
+            conv.id, user.id,
+            listOf("tool" to "查询版本表", "assistant" to partial),
+            assistantThinkingMs = 1_200L
+        )
+        val half = turn.last()
+        val rawBefore = raw("home_messages", half.id)
+
+        assertEquals(half.id, repo.conversation(conv.id)!!.activeLeafId)
+        assertEquals(listOf(user.id, turn[0].id, half.id), ConversationRepository.path(repo.messages(conv.id), half.id).map { it.id })
+        assertTrue(ChatInterruption.isInterrupted(half.content))
+        // 思考用时照旧落库：半截和完整回答共用同一套派生字段
+        assertEquals(1_200L, half.thinkingMs)
+
+        // 再发一句：新问题挂在半截后面，半截既不被覆盖也不被丢弃
+        val followUp = repo.append(conv.id, "user", "接着说", half.id)
+        assertEquals(rawBefore, raw("home_messages", half.id))
+        val history = ConversationRepository.path(repo.messages(conv.id), followUp.id)
+        assertEquals(listOf(user.id, turn[0].id, half.id, followUp.id), history.map { it.id })
+        assertTrue(ChatInterruption.isInterrupted(history[2].content))
+        assertEquals("灵记的历史可以追溯到三个版本，第一个", ChatInterruption.strip(history[2].content))
+        // 中间行不进模型上下文，半截进：不会和过程记录重复一遍
+        assertEquals(
+            listOf("user", "assistant", "user"),
+            history.mapNotNull { ChatContextPolicy.modelRole(it.role, "", WorkflowCompletionReport.isContextMessage(it.role, it.content)) }
+        )
+
+        restart()
+        assertEquals(half.id, ConversationRepository.path(repo.messages(conv.id), repo.conversation(conv.id)!!.activeLeafId!!)[2].id)
+    }
+
+    /** 重试那半截：新版是同一回合的兄弟版本，活动路径只有一条回答，不会半截与全文平铺。 */
+    @Test
+    fun `retry after an interruption versions the answer instead of appending a second half`() {
+        val conv = repo.create("中断重试")
+        val user = repo.append(conv.id, "user", "讲讲版本", null)
+        val half = repo.append(conv.id, "assistant", ChatInterruption.mark("说到第二个版本", "连接被重置"), user.id)
+        val retried = repo.appendTurn(conv.id, user.id, listOf("assistant" to "这次写完了，一共三个版本。")).single()
+
+        assertEquals(listOf(half.id, retried.id), ConversationRepository.siblings(repo.messages(conv.id), retried.id).map { it.id })
+        assertEquals(retried.id, repo.conversation(conv.id)!!.activeLeafId)
+        assertEquals(listOf(user.id, retried.id), ConversationRepository.path(repo.messages(conv.id), retried.id).map { it.id })
+        assertTrue(repo.messages(conv.id).any { it.id == half.id && ChatInterruption.isInterrupted(it.content) })
+
+        // 切回上一版时半截仍然完整可见，不会重排或丢失
+        repo.switchVersion(conv.id, half.id, 1)
+        assertEquals(retried.id, repo.conversation(conv.id)!!.activeLeafId)
+        repo.switchVersion(conv.id, retried.id, -1)
+        assertEquals(half.id, repo.conversation(conv.id)!!.activeLeafId)
+        assertEquals(2, repo.messages(conv.id).count { it.role == "assistant" })
     }
 
     private fun restart() {

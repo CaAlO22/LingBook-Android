@@ -11,6 +11,7 @@ import com.lingji.app.data.db.dao.HomeChatDao
 import com.lingji.app.data.db.dao.SyncTombstoneDao
 import com.lingji.agent.conversation.ChatAnswerVersions
 import com.lingji.agent.conversation.ChatContextPolicy
+import com.lingji.agent.conversation.ChatInterruption
 import com.lingji.agent.conversation.ChatTurnRow
 import com.lingji.agent.loop.AgentTurnSummary
 import com.lingji.agent.search.DeepSeekKeySource
@@ -2395,9 +2396,12 @@ class SubjectViewModel @Inject constructor(
         // 避免「任务完成就只剩最后一句」。
         val visibleMessages = mutableListOf<HomeChatMessage>()
         // 回合收尾时共享层交出的派生数据（实测思考用时 + 引用链接）。
-        // 收尾回调一定先于 onComplete / onError，所以落库时它已经就绪；
-        // 被打断（CancellationException）时不会赋值，本轮也就不写这两列。
+        // 收尾回调一定先于 onComplete / onInterrupted / onError，所以三条落库路径都拿得到它，
+        // 被打断留下的那半截同样带得上思考用时与已经攒到的引用。
         var turnSummary: AgentTurnSummary? = null
+        // 被打断的半截回答有没有真正写进库。写成后才允许跳过 restoreFailureLeaf，
+        // 否则那条路径会把 leaf 拽回上一版，刚落的半截又从界面和上下文里消失——正是本 bug 的成因。
+        var turnPreserved = false
         // 回复落库是 onComplete 里另起的协程；等它结束再返回，工作流回执汇报的排队
         // 才能严格接在本轮回答之后，避免两者并发抢 active leaf。
         val persistenceDone = CompletableDeferred<Unit>()
@@ -2425,6 +2429,81 @@ class SubjectViewModel @Inject constructor(
                 val persistedLeaf = homeChatDao.getConversationById(convId)?.active_leaf_id
                 if (persistedLeaf == from) {
                     homeChatDao.updateConversationLeaf(convId, fallback, System.currentTimeMillis())
+                }
+            }
+        }
+        /**
+         * 整回合落库：完成、失败、被打断三条收尾路径共用这一份消息树与 leaf 规则，
+         * 不给「半截回答」另开一套分支。
+         *
+         * @param answer 末条 assistant 行的正文；被打断时传 [ChatInterruption.mark] 的结果
+         * @param summary 共享层交出的思考用时与引用，只挂末条
+         */
+        suspend fun persistTurn(answer: String, summary: AgentTurnSummary?) {
+            val assistantId = UUID.randomUUID().toString()
+            // 保存用户可见的消息：工具调用描述 + 中途发言 + 最终回答（跳过原始 tool 结果和空内容消息）
+            // 消息树：回合内行沿 parent 线性链（用户消息 → tool₁ → note₁ → … → assistant）
+            val assistantTimestamp = System.currentTimeMillis()
+            try {
+                // 后台消息（工作流回执、定时提醒等）可能在生成期间先落库并推进 leaf；
+                // 只要它接在本回合父节点后面，就把回答接在其后，避免本回合落到兄弟分支。
+                // 重试期间 DB leaf 停在被替换的旧答案上，那不是后台消息：靠 supersededLeafIds
+                // 排除，新答案才会成为同一回合的兄弟版本（否则挂在旧答案下面，两条回答平铺）。
+                var chainParent = turnParentId
+                val persistedLeaf = homeChatDao.getConversationById(convId)?.active_leaf_id
+                if (persistedLeaf != null && persistedLeaf != turnParentId) {
+                    val entities = homeChatDao.getMessagesOnce(convId)
+                    chainParent = ChatContextPolicy.replyParent(
+                        currentLeaf = turnParentId,
+                        persistedLeaf = persistedLeaf,
+                        pathFromPersistedLeaf = resolvePath(entities, persistedLeaf).map { it.id },
+                        visibleTailId = turnParentId,
+                        supersededLeafIds = supersededLeafIds
+                    )
+                }
+                val visibleEntities = visibleMessages.map { msg ->
+                    val eid = UUID.randomUUID().toString()
+                    val e = HomeMessageEntity(id = eid, conversation_id = convId, role = msg.role, content = msg.content, tool_calls_json = null, timestamp = msg.timestamp, parent_id = chainParent)
+                    chainParent = eid
+                    e
+                }
+                val turnEntities = visibleEntities + listOf(HomeMessageEntity(
+                    id = assistantId, conversation_id = convId, role = "assistant", content = answer,
+                    tool_calls_json = null, timestamp = assistantTimestamp, parent_id = chainParent,
+                    // 引用只在真的引用到时写值，没搜索的轮次与旧数据同形（null / 0）
+                    citations_json = summary?.citationsJson,
+                    thinking_ms = summary?.thinkingMillis ?: 0L
+                ))
+                // 先推进活动 leaf 再落库：消息 Flow 重发射时路径解析必须已指向新回合，
+                // 否则 UI 会短暂（甚至持续）停留在旧路径上。
+                if (isActiveConversation(convId)) activeLeafId = assistantId
+                homeChatDao.insertMessagesAndAdvanceLeaf(
+                    messages = turnEntities,
+                    conversationId = convId,
+                    title = conversationTitle.take(50).replace("\n", " "),
+                    updatedAt = System.currentTimeMillis(),
+                    leafId = assistantId
+                )
+                turnPreserved = true
+                // 新版本已经落库、DB leaf 已事务推进，恢复正常的后台消息跟随。
+                // 比身份是因为落库协程不在 processingJob 下：期间用户可能又点了一次重试，
+                // 那一轮的新快照不能被这里清掉。
+                if (supersededLeafIds === retrySupersededLeafIds) retrySupersededLeafIds = emptySet()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("HomeChat", "insertMessagesAndAdvanceLeaf FAILED: ${e.message}", e)
+                if (failureFallbackFromLeafId != null) {
+                    restoreFailureLeaf()
+                } else if (isActiveConversation(convId)) {
+                    activeLeafId = turnParentId
+                    val entities = homeChatDao.getMessagesOnce(convId)
+                    currentEntities = entities
+                    rebuildAgentContext(entities, resolvePath(entities, turnParentId))
+                    _uiState.update { it.copy(homeMessages = buildUiMessages(entities)) }
+                }
+                if (isActiveConversation(convId)) {
+                    _uiState.update { it.copy(aiErrorMessage = "回复保存失败，请重试") }
                 }
             }
         }
@@ -2491,82 +2570,51 @@ class SubjectViewModel @Inject constructor(
                             homeMessageCache[convId] = _uiState.value.homeMessages
                         }
                         // 即使已切走，回答仍归属原会话，照常落库
-                        // 保存用户可见的消息：工具调用描述 + 中途发言 + 最终回答（跳过原始 tool 结果和空内容消息）
-                        // 消息树：回合内行沿 parent 线性链（用户消息 → tool₁ → note₁ → … → assistant）
-                        val assistantId = UUID.randomUUID().toString()
-                        val assistantTimestamp = System.currentTimeMillis()
                         persistenceStarted = true
                         viewModelScope.launch {
                             try {
-                                // 后台消息（工作流回执、定时提醒等）可能在生成期间先落库并推进 leaf；
-                                // 只要它接在本回合父节点后面，就把回答接在其后，避免本回合落到兄弟分支。
-                                // 重试期间 DB leaf 停在被替换的旧答案上，那不是后台消息：靠 supersededLeafIds
-                                // 排除，新答案才会成为同一回合的兄弟版本（否则挂在旧答案下面，两条回答平铺）。
-                                var chainParent = turnParentId
-                                val persistedLeaf = homeChatDao.getConversationById(convId)?.active_leaf_id
-                                if (persistedLeaf != null && persistedLeaf != turnParentId) {
-                                    val entities = homeChatDao.getMessagesOnce(convId)
-                                    chainParent = ChatContextPolicy.replyParent(
-                                        currentLeaf = turnParentId,
-                                        persistedLeaf = persistedLeaf,
-                                        pathFromPersistedLeaf = resolvePath(entities, persistedLeaf).map { it.id },
-                                        visibleTailId = turnParentId,
-                                        supersededLeafIds = supersededLeafIds
-                                    )
-                                }
-                                val visibleEntities = visibleMessages.map { msg ->
-                                    val eid = UUID.randomUUID().toString()
-                                    val e = HomeMessageEntity(id = eid, conversation_id = convId, role = msg.role, content = msg.content, tool_calls_json = null, timestamp = msg.timestamp, parent_id = chainParent)
-                                    chainParent = eid
-                                    e
-                                }
-                                val turnEntities = visibleEntities + listOf(HomeMessageEntity(
-                                    id = assistantId, conversation_id = convId, role = "assistant", content = answer,
-                                    tool_calls_json = null, timestamp = assistantTimestamp, parent_id = chainParent,
-                                    // 引用只在真的引用到时写值，没搜索的轮次与旧数据同形（null / 0）
-                                    citations_json = summary?.citationsJson,
-                                    thinking_ms = summary?.thinkingMillis ?: 0L
-                                ))
-                                // 先推进活动 leaf 再落库：消息 Flow 重发射时路径解析必须已指向新回合，
-                                // 否则 UI 会短暂（甚至持续）停留在旧路径上。
-                                if (isActiveConversation(convId)) activeLeafId = assistantId
-                                homeChatDao.insertMessagesAndAdvanceLeaf(
-                                    messages = turnEntities,
-                                    conversationId = convId,
-                                    title = conversationTitle.take(50).replace("\n", " "),
-                                    updatedAt = System.currentTimeMillis(),
-                                    leafId = assistantId
-                                )
-                                // 新版本已经落库、DB leaf 已事务推进，恢复正常的后台消息跟随。
-                                // 比身份是因为落库协程不在 processingJob 下：期间用户可能又点了一次重试，
-                                // 那一轮的新快照不能被这里清掉。
-                                if (supersededLeafIds === retrySupersededLeafIds) retrySupersededLeafIds = emptySet()
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (e: Exception) {
-                                Log.e("HomeChat", "insertMessagesAndAdvanceLeaf FAILED: ${e.message}", e)
-                                if (failureFallbackFromLeafId != null) {
-                                    restoreFailureLeaf()
-                                } else if (isActiveConversation(convId)) {
-                                    activeLeafId = turnParentId
-                                    val entities = homeChatDao.getMessagesOnce(convId)
-                                    currentEntities = entities
-                                    rebuildAgentContext(entities, resolvePath(entities, turnParentId))
-                                    _uiState.update { it.copy(homeMessages = buildUiMessages(entities)) }
-                                }
-                                if (isActiveConversation(convId)) {
-                                    _uiState.update { it.copy(aiErrorMessage = "回复保存失败，请重试") }
-                                }
+                                persistTurn(answer, summary)
                             } finally {
                                 persistenceDone.complete(Unit)
                             }
+                        }
+                    },
+                    // 被打断（停止按钮、网络断开、切走会话、进程收尾）：把已经流出来的半截连同中断标记落库，
+                    // 让它留在气泡上并作为上一条 assistant 进入后续上下文。
+                    onInterrupted = onInterrupted@{ info ->
+                        val summary = turnSummary
+                        if (!info.worthPersisting(visibleMessages.size)) return@onInterrupted
+                        val content = ChatInterruption.mark(info.partial, info.reason)
+                        // 取消已经传到这里，作用域是 cancelled 的：普通 launch 会在第一次挂起就被丢弃，
+                        // 必须 NonCancellable 写完再返回；共享层正是因此把本回调声明成 suspend。
+                        withContext(NonCancellable + Dispatchers.IO) { persistTurn(content, summary) }
+                        if (isActiveConversation(convId)) {
+                            // 清掉流式行：半截已经变成一条正式气泡，两边都显示就会重复。
+                            setProcessing(false)
+                            _uiState.update {
+                                it.copy(
+                                    homeStreamLine = "",
+                                    homeMessages = it.homeMessages + HomeChatMessage(
+                                        role = "assistant", content = content,
+                                        citations = summary?.citations.orEmpty(),
+                                        thinkingMillis = summary?.thinkingMillis ?: 0L
+                                    ),
+                                    homeThinkingMillis = 0L,
+                                    homeIsLoading = false
+                                )
+                            }
+                            homeMessageCache[convId] = _uiState.value.homeMessages
                         }
                     },
                     onError = onError@{ msg ->
                         if (!isActiveConversation(convId)) return@onError
                         setProcessing(false)
                         _uiState.update { it.copy(aiErrorMessage = msg, homeIsLoading = false, homeStreamLine = "", homeThinkingMillis = 0L) }
-                        viewModelScope.launch { restoreFailureLeaf() }
+                        viewModelScope.launch {
+                            // 异常前 onInterrupted 已经把半截落库了：这时再把 leaf 回退到上一版，
+                            // 刚写的那半截就又被藏起来（只有重试路径才需要回退）。
+                            if (!turnPreserved) restoreFailureLeaf()
+                        }
                     },
                     onAssessment = onAssessment@{ decision, reason, extraSteps ->
                         if (!isActiveConversation(convId)) return@onAssessment
@@ -2586,7 +2634,9 @@ class SubjectViewModel @Inject constructor(
                 withTimeoutOrNull(15_000) { persistenceDone.await() }
             }
         } catch (e: CancellationException) {
-            restoreFailureLeaf()
+            // 共享层的 onInterrupted 是 suspend 的：半截回答写完才让取消传下来。
+            // 已经写成就不回退 leaf（回退会把刚落的半截从活动路径上藏掉），只有没落成才走原回退。
+            if (!turnPreserved) restoreFailureLeaf()
             throw e
         }
     }
