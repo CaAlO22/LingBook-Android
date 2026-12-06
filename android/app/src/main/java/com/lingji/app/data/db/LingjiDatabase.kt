@@ -100,7 +100,7 @@ import org.json.JSONObject
         ProfileClueEntity::class
     ],
     // 23→24、24→25 已在 v2.4.0/v2.5.0 发布，3.0 的新表从 25 之后继续编号
-    version = 38,
+    version = 39,
     exportSchema = false
 )
 abstract class LingjiDatabase : RoomDatabase() {
@@ -1028,6 +1028,20 @@ abstract class LingjiDatabase : RoomDatabase() {
                         "PRIMARY KEY(runId, entryKey))"
                 )
                 db.execSQL("CREATE INDEX IF NOT EXISTS index_workflow_notebook_entries_runId ON workflow_notebook_entries(runId)")
+            }
+        }
+
+        /**
+         * 38→39：回答气泡的两项派生数据（引用链接、思考用时）。
+         *
+         * 都是「一轮回答」的展示附件，不是新的事实来源：旧行留 null/0，
+         * 界面按「没有就不显示」处理，因此不需要搬迁历史数据。
+         * 引用 JSON 由共享层 `WebCitations.encode` 产出，两端读同一份格式。
+         */
+        val MIGRATION_38_39 = object : Migration(38, 39) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE home_messages ADD COLUMN citations_json TEXT")
+                db.execSQL("ALTER TABLE home_messages ADD COLUMN thinking_ms INTEGER NOT NULL DEFAULT 0")
             }
         }
     }

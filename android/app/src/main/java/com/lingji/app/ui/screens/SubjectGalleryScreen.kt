@@ -461,6 +461,7 @@ fun SubjectGalleryScreen(
                         LingentPage(
                             messages = uiState.homeMessages,
                             streamLine = uiState.homeStreamLine,
+                            streamThinkingMillis = uiState.homeThinkingMillis,
                             isLoading = uiState.homeIsLoading,
                             conversations = uiState.homeConversations,
                             currentConversationId = uiState.homeCurrentConversationId,

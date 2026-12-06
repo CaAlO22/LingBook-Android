@@ -1,5 +1,6 @@
 package com.lingji.app.ui.viewmodel
 
+import com.lingji.agent.search.WebCitation
 import com.lingji.app.data.db.entities.HomeConversationEntity
 import com.lingji.app.domain.model.AISettings
 import com.lingji.app.domain.model.Folder
@@ -35,7 +36,14 @@ data class HomeChatMessage(
     /** 主动级别：CHAT / URGENT / SYSTEM。 */
     val proactiveLevel: String = "",
     /** 稳定事件键，用于「这条不紧急」反馈与去重。 */
-    val eventKey: String? = null
+    val eventKey: String? = null,
+    /**
+     * 本轮回答引用到的网页链接（来自 `web_search` 的真实返回值，共享层去重挑选）。
+     * 空表示本轮没搜索或没有可信链接 → 气泡末尾不显示引用段。
+     */
+    val citations: List<WebCitation> = emptyList(),
+    /** 本轮实测的思考毫秒数；0 表示没开启思考 → 气泡不显示「思考 xx 秒」。 */
+    val thinkingMillis: Long = 0
 )
 
 data class HomeFragmentData(
@@ -90,6 +98,13 @@ data class SubjectUiState(
     val homeConversations: List<HomeConversationEntity> = emptyList(),
     val homeMessages: List<HomeChatMessage> = emptyList(),
     val homeStreamLine: String = "",
+    /**
+     * 正在生成的这条回答累计到的实测思考毫秒数（共享层每个推理增量都在刷新）。
+     *
+     * 只在「回合开始」归零：回合中途发言把流式行清空时保留累计值，
+     * 因为同一次运行的思考时长是整回合累计的。
+     */
+    val homeThinkingMillis: Long = 0L,
     val homeIsLoading: Boolean = false,
     /** Lingent 胶囊未读点：只统计主动会话中的主动消息。 */
     val unreadProactiveCount: Int = 0,

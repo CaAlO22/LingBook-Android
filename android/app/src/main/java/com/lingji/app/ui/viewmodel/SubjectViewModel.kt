@@ -12,7 +12,9 @@ import com.lingji.app.data.db.dao.SyncTombstoneDao
 import com.lingji.agent.conversation.ChatAnswerVersions
 import com.lingji.agent.conversation.ChatContextPolicy
 import com.lingji.agent.conversation.ChatTurnRow
+import com.lingji.agent.loop.AgentTurnSummary
 import com.lingji.agent.search.DeepSeekKeySource
+import com.lingji.agent.search.WebCitations
 import com.lingji.agent.search.WebSearchBlockReason
 import com.lingji.agent.search.WebSearchGate
 import com.lingji.agent.workflow.WorkflowCompletionReport
@@ -240,7 +242,7 @@ class SubjectViewModel @Inject constructor(
         processingJob?.cancel()
         processingJob = null
         setProcessing(false)
-        _uiState.update { it.copy(homeIsLoading = false, homeStreamLine = "") }
+        _uiState.update { it.copy(homeIsLoading = false, homeStreamLine = "", homeThinkingMillis = 0L) }
         // 通知栏停止同时覆盖工作流运行，否则只有 home Agent 会被取消
         viewModelScope.launch { workflowRunner.cancelAll() }
     }
@@ -269,7 +271,7 @@ class SubjectViewModel @Inject constructor(
         if (active) {
             setProcessing(true, "正在汇报工作流结果…")
             _uiState.update {
-                it.copy(homeIsLoading = true, homeStreamLine = "", aiErrorMessage = null)
+                it.copy(homeIsLoading = true, homeStreamLine = "", homeThinkingMillis = 0L, aiErrorMessage = null)
             }
         }
         lateinit var job: Job
@@ -290,7 +292,7 @@ class SubjectViewModel @Inject constructor(
                 if (workflowReportJob === job) workflowReportJob = null
                 if (isActiveConversation(conversationId)) {
                     setProcessing(false)
-                    _uiState.update { it.copy(homeIsLoading = false, homeStreamLine = "") }
+                    _uiState.update { it.copy(homeIsLoading = false, homeStreamLine = "", homeThinkingMillis = 0L) }
                 }
                 viewModelScope.launch { drainWorkflowReports() }
             }
@@ -1579,6 +1581,7 @@ class SubjectViewModel @Inject constructor(
             homeCurrentConversationId = null,
             homeMessages = emptyList(),
             homeStreamLine = "",
+            homeThinkingMillis = 0L,
             homeFragments = emptyList(),
             homeIsLoading = false,
             aiErrorMessage = null
@@ -1604,6 +1607,7 @@ class SubjectViewModel @Inject constructor(
             homeCurrentConversationId = id,
             homeMessages = emptyList(),
             homeStreamLine = "",
+            homeThinkingMillis = 0L,
             homeIsLoading = false,
             aiErrorMessage = null
         ) }
@@ -1821,7 +1825,10 @@ class SubjectViewModel @Inject constructor(
                 isProactive = e.role != "user" && isProactiveMessage(e),
                 proactiveType = e.proactive_type,
                 proactiveLevel = e.proactive_level,
-                eventKey = e.event_key
+                eventKey = e.event_key,
+                // 引用与思考用时都是回合收尾时算好落库的派生数据，这里只还原，不再判断
+                citations = WebCitations.decode(e.citations_json),
+                thinkingMillis = e.thinking_ms
             )
         }
     }
@@ -1923,7 +1930,7 @@ class SubjectViewModel @Inject constructor(
             val question = historyImageRegex.replace(displayContent, "").trim()
             val title = _uiState.value.homeConversations.find { it.id == convId }?.title ?: question
             setProcessing(true, "AI 回答中…")
-            _uiState.update { it.copy(homeStreamLine = "", homeIsLoading = true, aiErrorMessage = null) }
+            _uiState.update { it.copy(homeStreamLine = "", homeThinkingMillis = 0L, homeIsLoading = true, aiErrorMessage = null) }
             runHomeAgent(question, convId, images, title, turnParentId = newId)
         }
     }
@@ -1969,7 +1976,7 @@ class SubjectViewModel @Inject constructor(
             val question = historyImageRegex.replace(user.content, "").trim()
             val title = _uiState.value.homeConversations.find { it.id == convId }?.title ?: question
             setProcessing(true, "AI 回答中…")
-            _uiState.update { it.copy(homeStreamLine = "", homeIsLoading = true, aiErrorMessage = null) }
+            _uiState.update { it.copy(homeStreamLine = "", homeThinkingMillis = 0L, homeIsLoading = true, aiErrorMessage = null) }
             runHomeAgent(
                 question, convId, images, title,
                 turnParentId = user.id,
@@ -2346,7 +2353,7 @@ class SubjectViewModel @Inject constructor(
 
             setProcessing(true, "AI 回答中…")
             // 用户消息已落库，由消息表订阅回推带 id 的气泡；这里不再追加无 id 的临时消息
-            _uiState.update { it.copy(homeStreamLine = "", homeIsLoading = true, aiErrorMessage = null) }
+            _uiState.update { it.copy(homeStreamLine = "", homeThinkingMillis = 0L, homeIsLoading = true, aiErrorMessage = null) }
             runHomeAgent(text, convId, images, displayContent, turnParentId = activeLeafId)
         }
         return true
@@ -2387,6 +2394,10 @@ class SubjectViewModel @Inject constructor(
         // 本回合用户可见的中间过程（工具调用 + 中途发言），按发生顺序落库，
         // 避免「任务完成就只剩最后一句」。
         val visibleMessages = mutableListOf<HomeChatMessage>()
+        // 回合收尾时共享层交出的派生数据（实测思考用时 + 引用链接）。
+        // 收尾回调一定先于 onComplete / onError，所以落库时它已经就绪；
+        // 被打断（CancellationException）时不会赋值，本轮也就不写这两列。
+        var turnSummary: AgentTurnSummary? = null
         // 回复落库是 onComplete 里另起的协程；等它结束再返回，工作流回执汇报的排队
         // 才能严格接在本轮回答之后，避免两者并发抢 active leaf。
         val persistenceDone = CompletableDeferred<Unit>()
@@ -2451,6 +2462,12 @@ class SubjectViewModel @Inject constructor(
                         appendStream(token)
                         _uiState.update { it.copy(homeStreamLine = it.homeStreamLine + token) }
                     },
+                    onThinkingElapsed = onThinkingElapsed@{ millis ->
+                        // 流式途中就在刷：被打断时界面留的是最后一次实测值，不会退回「没思考」
+                        if (!isActiveConversation(convId)) return@onThinkingElapsed
+                        _uiState.update { it.copy(homeThinkingMillis = millis) }
+                    },
+                    onTurnSummary = { summary -> turnSummary = summary },
                     onAgentMessages = { messages ->
                         if (isActiveConversation(convId)) {
                             collectedMessages.clear(); collectedMessages.addAll(messages)
@@ -2460,10 +2477,17 @@ class SubjectViewModel @Inject constructor(
                     },
                     onComplete = onComplete@{ answer ->
                         val active = isActiveConversation(convId)
+                        // 共享层收尾交出的思考用时与引用，同时喂给临时气泡和落库行，
+                        // 保证「先看到、后刷新」两次的显示一模一样。
+                        val summary = turnSummary
                         if (active) {
                             setProcessing(false)
-                            val assistantMsg = HomeChatMessage(role = "assistant", content = answer)
-                            _uiState.update { it.copy(homeMessages = it.homeMessages + assistantMsg, homeStreamLine = "", homeIsLoading = false) }
+                            val assistantMsg = HomeChatMessage(
+                                role = "assistant", content = answer,
+                                citations = summary?.citations.orEmpty(),
+                                thinkingMillis = summary?.thinkingMillis ?: 0L
+                            )
+                            _uiState.update { it.copy(homeMessages = it.homeMessages + assistantMsg, homeStreamLine = "", homeThinkingMillis = 0L, homeIsLoading = false) }
                             homeMessageCache[convId] = _uiState.value.homeMessages
                         }
                         // 即使已切走，回答仍归属原会话，照常落库
@@ -2496,7 +2520,13 @@ class SubjectViewModel @Inject constructor(
                                     chainParent = eid
                                     e
                                 }
-                                val turnEntities = visibleEntities + listOf(HomeMessageEntity(id = assistantId, conversation_id = convId, role = "assistant", content = answer, tool_calls_json = null, timestamp = assistantTimestamp, parent_id = chainParent))
+                                val turnEntities = visibleEntities + listOf(HomeMessageEntity(
+                                    id = assistantId, conversation_id = convId, role = "assistant", content = answer,
+                                    tool_calls_json = null, timestamp = assistantTimestamp, parent_id = chainParent,
+                                    // 引用只在真的引用到时写值，没搜索的轮次与旧数据同形（null / 0）
+                                    citations_json = summary?.citationsJson,
+                                    thinking_ms = summary?.thinkingMillis ?: 0L
+                                ))
                                 // 先推进活动 leaf 再落库：消息 Flow 重发射时路径解析必须已指向新回合，
                                 // 否则 UI 会短暂（甚至持续）停留在旧路径上。
                                 if (isActiveConversation(convId)) activeLeafId = assistantId
@@ -2535,7 +2565,7 @@ class SubjectViewModel @Inject constructor(
                     onError = onError@{ msg ->
                         if (!isActiveConversation(convId)) return@onError
                         setProcessing(false)
-                        _uiState.update { it.copy(aiErrorMessage = msg, homeIsLoading = false, homeStreamLine = "") }
+                        _uiState.update { it.copy(aiErrorMessage = msg, homeIsLoading = false, homeStreamLine = "", homeThinkingMillis = 0L) }
                         viewModelScope.launch { restoreFailureLeaf() }
                     },
                     onAssessment = onAssessment@{ decision, reason, extraSteps ->

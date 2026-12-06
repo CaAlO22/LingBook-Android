@@ -86,6 +86,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
+import com.lingji.agent.loop.Thinking
+import com.lingji.agent.loop.ThinkingSeconds
+import com.lingji.agent.search.WebCitation
+import com.lingji.agent.search.WebCitations
 import com.lingji.app.R
 import com.lingji.app.data.db.entities.HomeConversationEntity
 import com.lingji.app.data.db.entities.ImpressionEntity
@@ -159,6 +163,8 @@ internal val LingentInputTextSaver: Saver<TextFieldValue, Any> = Saver(
 fun LingentPage(
     messages: List<HomeChatMessage>,
     streamLine: String,
+    /** 正在生成的这条回答已累计到的实测思考毫秒数（0 表示本轮没思考）。 */
+    streamThinkingMillis: Long = 0L,
     isLoading: Boolean,
     conversations: List<HomeConversationEntity>,
     currentConversationId: String?,
@@ -456,6 +462,10 @@ fun LingentPage(
             }
         }
 
+        // 流式中的思考用时只在「本轮还在生成」时参与渲染：停止、收起、切会话都会清空流式行，
+        // 若沿用旧值会撑出一个只有「思考 N 秒」的孤儿气泡。
+        val streamThinking = if (isLoading) streamThinkingMillis else 0L
+
         // --- Messages ---
         Box(
             modifier = Modifier
@@ -463,7 +473,7 @@ fun LingentPage(
                 .fillMaxWidth()
                 .padding(horizontal = 8.dp)
         ) {
-            if (messages.isEmpty() && streamLine.isEmpty() && errorMessage.isNullOrBlank()) {
+            if (messages.isEmpty() && streamLine.isEmpty() && streamThinking == 0L && errorMessage.isNullOrBlank()) {
                 Text(
                     text = stringResource(R.string.home_chat_empty),
                     modifier = Modifier.align(Alignment.Center),
@@ -587,6 +597,8 @@ fun LingentPage(
                                             modifier = Modifier.padding(14.dp),
                                             verticalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
+                                            // 思考用时在正文之前：先给「想了多久」，再读结论
+                                            ThinkingTimeLine(msg.thinkingMillis)
                                             segments.forEach { seg ->
                                                 when (seg) {
                                                     is MessageSegment.Markdown -> MarkdownView(
@@ -600,6 +612,8 @@ fun LingentPage(
                                                     is MessageSegment.HtmlPending -> HtmlPendingCard()
                                                 }
                                             }
+                                            // 引用来源在正文之后，与气泡内其他辅助信息同风格
+                                            if (msg.citations.isNotEmpty()) CitationLinks(msg.citations)
                                         }
                                     }
                                 }
@@ -750,7 +764,7 @@ fun LingentPage(
                     }
                 }
 
-                if (streamLine.isNotEmpty()) {
+                if (streamLine.isNotEmpty() || streamThinking > 0L) {
                     item(key = "__stream__") {
                         Column(
                             modifier = Modifier
@@ -758,7 +772,7 @@ fun LingentPage(
                                     listState = listState,
                                     scrollAnchor = chatScrollAnchor,
                                     key = "__stream__",
-                                    contentId = streamLine.hashCode()
+                                    contentId = streamLine.hashCode() * 31 + streamThinking.hashCode()
                                 )
                                 .fillMaxWidth()
                                 .padding(vertical = 4.dp)
@@ -780,6 +794,8 @@ fun LingentPage(
                                     modifier = Modifier.padding(14.dp),
                                     verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
+                                    // 思考进行中就在刷这一行（值来自共享层的实测累计），正文还没开始也有数
+                                    ThinkingTimeLine(streamThinking)
                                     streamSegments.forEach { seg ->
                                         when (seg) {
                                             is MessageSegment.Markdown -> MarkdownView(
@@ -800,7 +816,7 @@ fun LingentPage(
                     }
                 }
 
-                if (isLoading && streamLine.isEmpty()) {
+                if (isLoading && streamLine.isEmpty() && streamThinkingMillis == 0L) {
                     item {
                         Box(
                             modifier = Modifier
@@ -1188,6 +1204,81 @@ private suspend fun LazyListState.stickToBottom() {
     if (last != null && last.index == info.totalItemsCount - 1) {
         val gap = last.offset + last.size - info.viewportEndOffset
         if (gap > 0) scrollBy(gap.toFloat())
+    }
+}
+
+/**
+ * 「思考 xx 秒」一行，放在气泡正文之前。
+ *
+ * 时长是共享层 `AgentTurnTrace` 的单调钟实测值（推理首个增量 → 该段结束），
+ * 阈值与四舍五入也在共享层定（[ThinkingSeconds]），两端只会显示同一种说法。
+ * 没开启思考 → 返回 null → 整行不渲染。样式沿用气泡内既有辅助信息。
+ */
+@Composable
+private fun ThinkingTimeLine(millis: Long) {
+    val text = when (val thinking = ThinkingSeconds.display(millis)) {
+        null -> return
+        Thinking.UnderOneSecond -> stringResource(R.string.chat_thinking_under_one_second)
+        is Thinking.Seconds -> stringResource(R.string.chat_thinking_seconds, thinking.seconds)
+    }
+    Text(
+        text = text,
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+    )
+}
+
+/**
+ * 引用来源：本轮 `web_search` 真实返回、且被这条回答引用到的链接。
+ *
+ * 渲染成原生可点行，而不是把 markdown 链接塞进正文——气泡正文是 Markwon 的 TextView，
+ * 现有实现没有挂 URL 点击（只挂了图片点击），这里自己起 Intent 更可靠。
+ * 链接能进这个列表就说明共享层已确认它是 http(s)，不会点开是 javascript: 之类。
+ */
+@Composable
+private fun CitationLinks(citations: List<WebCitation>) {
+    val context = LocalContext.current
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+            text = stringResource(R.string.chat_citations_title),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+        )
+        citations.forEach { citation ->
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable {
+                        val opened = runCatching {
+                            context.startActivity(
+                                Intent(Intent.ACTION_VIEW, Uri.parse(citation.url))
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            )
+                        }.isSuccess
+                        if (!opened) Toast.makeText(context, R.string.chat_citations_open_failed, Toast.LENGTH_SHORT).show()
+                    }
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)) {
+                    Text(
+                        text = "${citation.index}. ${citation.title.ifBlank { citation.url }}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = WebCitations.displayHost(citation.url),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
     }
 }
 

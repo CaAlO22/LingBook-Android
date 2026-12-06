@@ -3,6 +3,7 @@ package com.lingji.app.data.remote
 import com.lingji.agent.loop.AgentCallbacks
 import com.lingji.agent.loop.AgentLoop
 import com.lingji.agent.loop.AgentRunConfig
+import com.lingji.agent.loop.AgentTurnSummary
 import com.lingji.app.data.agent.AndroidAgentLlm
 import com.lingji.app.data.agent.AndroidPhoneProfile
 import com.lingji.app.data.agent.AndroidPromptContext
@@ -50,7 +51,14 @@ class HomeAgentService @Inject constructor(
          * 这些内容原本只留在流式行里，收尾时被清空，用户就再也看不到了。
          */
         onInterimText: (String) -> Unit = {},
-        onAssessment: (decision: String, reason: String, extraSteps: Int) -> Unit = { _, _, _ -> }
+        onAssessment: (decision: String, reason: String, extraSteps: Int) -> Unit = { _, _, _ -> },
+        /**
+         * 思考用时刷新（毫秒）：每个推理增量到达时、以及推理段闭合时各给一次，
+         * 值是本轮累计实测时长，所以流式途中和被打断时都能直接显示。
+         */
+        onThinkingElapsed: (Long) -> Unit = {},
+        /** 回合收尾的派生数据（思考用时 + 引用链接），在 onComplete / onError 之前回调。 */
+        onTurnSummary: (AgentTurnSummary) -> Unit = {}
     ) = withContext(Dispatchers.IO) {
         val settings = settingsRepository.getSettingsOnce()
         val prompts = AndroidPromptContext(
@@ -81,7 +89,9 @@ class HomeAgentService @Inject constructor(
                 onError = onError,
                 onAgentMessages = onAgentMessages,
                 onInterimText = onInterimText,
-                onAssessment = onAssessment
+                onAssessment = onAssessment,
+                onThinkingElapsed = onThinkingElapsed,
+                onTurnSummary = onTurnSummary
             )
         )
     }

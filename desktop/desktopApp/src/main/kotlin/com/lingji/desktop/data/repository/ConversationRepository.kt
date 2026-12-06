@@ -2,6 +2,8 @@ package com.lingji.desktop.data.repository
 
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import com.lingji.agent.search.WebCitation
+import com.lingji.agent.search.WebCitations
 import com.lingji.agent.workflow.WorkflowCompletionReport
 import com.lingji.desktop.data.db.LingjiDesktopDb
 import java.sql.Connection
@@ -23,6 +25,10 @@ data class DesktopMessage(
     val timestamp: Long,
     val parentId: String?,
     val toolCallsJson: String? = null,
+    /** 本轮 `web_search` 被回答引用到的链接；没搜索为空（与旧数据同形）。 */
+    val citations: List<WebCitation> = emptyList(),
+    /** 本轮实测思考毫秒数；0 表示没开启思考，界面不显示「思考 xx 秒」。 */
+    val thinkingMs: Long = 0L,
 )
 
 /** 对话消息树；同步 JSON 原地补丁，绝不以 UI 数据类重建既有行。所有变更使用同一数据库事务。 */
@@ -71,12 +77,14 @@ class ConversationRepository(private val db: LingjiDesktopDb) {
         content: String,
         parentId: String?,
         toolCallsJson: String? = null,
+        citationsJson: String? = null,
+        thinkingMs: Long = 0L,
     ): DesktopMessage = db.write { c ->
         val row = requireConversation(c, conversationId)
         val all = messages(c, conversationId)
         requireValidParent(all, parentId)
         val now = nextTimestamp(c, all.maxOfOrNull { it.timestamp } ?: 0L)
-        val message = insertMessage(c, conversationId, role, content, parentId, toolCallsJson, now)
+        val message = insertMessage(c, conversationId, role, content, parentId, toolCallsJson, now, citationsJson, thinkingMs)
         row.json.addProperty("active_leaf_id", message.id)
         updateConversation(c, conversationId, row.json, Math.addExact(now, 1L))
         message
@@ -87,6 +95,9 @@ class ConversationRepository(private val db: LingjiDesktopDb) {
         conversationId: String,
         parentId: String?,
         entries: List<Pair<String, String>>,
+        /** 末条（本轮回答）的引用 JSON 与实测思考用时，来自共享层 AgentTurnSummary。 */
+        assistantCitationsJson: String? = null,
+        assistantThinkingMs: Long = 0L,
     ): List<DesktopMessage> = db.write { c ->
         val row = requireConversation(c, conversationId)
         val all = messages(c, conversationId)
@@ -94,8 +105,15 @@ class ConversationRepository(private val db: LingjiDesktopDb) {
         if (entries.isEmpty()) return@write emptyList()
         val firstTime = nextTimestamp(c, all.maxOfOrNull { it.timestamp } ?: 0L)
         var parent = parentId
+        val lastIndex = entries.lastIndex
         val inserted = entries.mapIndexed { index, (role, content) ->
-            insertMessage(c, conversationId, role, content, parent, null, Math.addExact(firstTime, index.toLong()))
+            // 引用/思考用时属于这一回合的回答，只挂到末条，中途发言与工具行不带
+            val tail = index == lastIndex
+            insertMessage(
+                c, conversationId, role, content, parent, null, Math.addExact(firstTime, index.toLong()),
+                if (tail) assistantCitationsJson else null,
+                if (tail) assistantThinkingMs else 0L
+            )
                 .also { parent = it.id }
         }
         row.json.addProperty("active_leaf_id", parent)
@@ -229,6 +247,9 @@ class ConversationRepository(private val db: LingjiDesktopDb) {
                             role = json.text("role").orEmpty(), content = json.text("content").orEmpty(),
                             timestamp = json.number("timestamp") ?: 0L, parentId = json.text("parent_id"),
                             toolCallsJson = json.text("tool_calls_json"),
+                            // 键名与安卓实体字段一致，云端同步过来的行两端都能直接读
+                            citations = WebCitations.decode(json.text("citations_json")),
+                            thinkingMs = json.number("thinking_ms") ?: 0L,
                         ))
                     }
                 }.sortedWith(messageOrder)
@@ -238,8 +259,12 @@ class ConversationRepository(private val db: LingjiDesktopDb) {
     private fun insertMessage(
         c: Connection, conversationId: String, role: String, content: String,
         parentId: String?, toolCallsJson: String?, now: Long,
+        citationsJson: String? = null, thinkingMs: Long = 0L,
     ): DesktopMessage {
-        val message = DesktopMessage(UUID.randomUUID().toString(), conversationId, role, content, now, parentId, toolCallsJson)
+        val message = DesktopMessage(
+            UUID.randomUUID().toString(), conversationId, role, content, now, parentId, toolCallsJson,
+            WebCitations.decode(citationsJson), thinkingMs
+        )
         val json = JsonObject().apply {
             addProperty("id", message.id)
             addProperty("conversation_id", conversationId)
@@ -253,6 +278,9 @@ class ConversationRepository(private val db: LingjiDesktopDb) {
             addProperty("proactive_level", "")
             addProperty("event_key", null as String?)
             addProperty("read_at", 0L)
+            // 回答气泡的派生数据：与安卓同键名，云同步后两端显示一致
+            addProperty("citations_json", citationsJson)
+            addProperty("thinking_ms", thinkingMs)
         }
         c.prepareStatement("INSERT INTO home_messages(id, conversation_id, updatedAt, data) VALUES(?, ?, ?, ?)").use { ps ->
             ps.setString(1, message.id)
