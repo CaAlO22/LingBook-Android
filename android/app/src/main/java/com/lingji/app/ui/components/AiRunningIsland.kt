@@ -139,7 +139,8 @@ private fun IslandContent(
                     text = title,
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
+                    // 标题里带着「手机操控中… · 【任务】中的【节点】」，节点名偏长时折行而不是直接省略
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )

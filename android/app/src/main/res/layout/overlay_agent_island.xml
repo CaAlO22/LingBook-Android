@@ -21,6 +21,7 @@
             android:layout_height="8dp"
             android:background="@drawable/bg_agent_overlay_dot" />
 
+        <!-- 标题里带着「手机操控中… · 【任务】中的【节点】」，节点名可能较长，允许两行 -->
         <TextView
             android:id="@+id/agent_island_title"
             android:layout_width="0dp"
@@ -28,7 +29,8 @@
             android:layout_marginStart="8dp"
             android:layout_weight="1"
             android:ellipsize="end"
-            android:maxLines="1"
+            android:lineSpacingExtra="1dp"
+            android:maxLines="2"
             android:textColor="#333333"
             android:textSize="13sp"
             android:textStyle="bold" />
@@ -63,13 +65,17 @@
             android:textStyle="bold" />
     </LinearLayout>
 
+    <!--
+        正文按窗口宽度自动折行（旧实现 maxLines=1 + ellipsize，模型吐长段落时永远只显示
+        段落开头那一截，看起来像「卡住不动」）。上游只给最近一段文本，4 行足够。
+    -->
     <TextView
         android:id="@+id/agent_island_line"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="6dp"
-        android:ellipsize="end"
-        android:maxLines="1"
+        android:lineSpacingExtra="2dp"
+        android:maxLines="4"
         android:textColor="#57534E"
         android:textSize="12sp"
         android:visibility="gone" />

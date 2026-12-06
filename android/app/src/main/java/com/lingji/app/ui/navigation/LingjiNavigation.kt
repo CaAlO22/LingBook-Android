@@ -45,6 +45,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.lingji.app.data.agent.AgentRunStatusStore
 import com.lingji.app.data.reminder.TodoReminderLanding
 import com.lingji.app.data.share.SharedPayload
 import com.lingji.app.ui.components.AiRunningIsland
@@ -596,7 +597,7 @@ fun LingjiNavigation(
             }
         }
 
-        // 手机操控工作流执行时，AI 岛展示【任务名称】中的【节点名称】
+        // 手机操控工作流执行时，AI 岛标题里带出当前节点，与后台悬浮岛保持一致
         val showWorkflow = !uiState.isProcessing &&
             uiState.workflowRunning &&
             uiState.workflowNodeName.isNotBlank()
@@ -605,13 +606,12 @@ fun LingjiNavigation(
             title = if (uiState.isProcessing) {
                 uiState.processingMessage ?: "AI 运行中…"
             } else {
-                "手机操控中…"
+                AgentRunStatusStore.islandTitle(uiState.workflowTaskName, uiState.workflowNodeName)
             },
             lines = if (uiState.isProcessing) {
                 uiState.aiIslandLines
             } else {
                 buildList {
-                    add(AiIslandLine("【${uiState.workflowTaskName}】中的【${uiState.workflowNodeName}】"))
                     // 最近一步耗时（如截屏延时），让用户知道慢在哪一步
                     if (uiState.workflowDetail.isNotBlank()) {
                         add(AiIslandLine(uiState.workflowDetail))

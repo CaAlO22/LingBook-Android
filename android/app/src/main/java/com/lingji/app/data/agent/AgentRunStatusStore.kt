@@ -36,9 +36,9 @@ class AgentRunStatusStore @Inject constructor() {
         val taskName: String = "",
         val nodeName: String = "",
         val detail: String = "",
-        /** 当前节点模型思考的最新一行；运行岛以灰色斜体展示。 */
+        /** 当前节点模型思考的最近一段（不含换行的长段落也会持续刷新）；运行岛以灰色斜体展示。 */
         val reasoningLine: String = "",
-        /** 当前节点模型输出的最新一行。 */
+        /** 当前节点模型输出的最近一段。 */
         val outputLine: String = "",
         val startedAt: Long = 0L,
         val lastUpdateAt: Long = 0L
@@ -147,7 +147,7 @@ class AgentRunStatusStore @Inject constructor() {
     }
 
     /**
-     * 工作流节点的模型流式输出。只保留每个通道的最新一行，
+     * 工作流节点的模型流式输出。只保留每个通道的最近一段（上游已按字数截尾），
      * 避免把整段 token 流塞进状态里导致运行岛频繁重组、悬浮岛文字过长。
      */
     fun syncWorkflowStream(runId: String, reasoningLine: String, outputLine: String) {
@@ -192,22 +192,24 @@ class AgentRunStatusStore @Inject constructor() {
         }
     }
 
-    /** 把工作流进度转成悬浮岛可直接展示的状态。 */
+    /**
+     * 把工作流进度转成悬浮岛可直接展示的状态。
+     *
+     * 当前节点名跟在标题后面（「手机操控中… · 【任务】中的【节点】」）：节点是用户判断
+     * 「跑到哪一步」的主要依据，压到正文会和模型的思考/输出抢位置，一有流式文本就看不见了。
+     */
     fun workflowAsStatus(workflow: WorkflowStatus): Status? {
         if (!workflow.isRunning) return null
-        val nodeLine = buildString {
-            append("【").append(workflow.taskName).append("】中的【").append(workflow.nodeName).append("】")
-            if (workflow.detail.isNotBlank()) append(" · ").append(workflow.detail)
-        }
-        // 悬浮岛只有一行：优先展示模型最新输出，其次思考，最后回退到节点进度
+        val title = islandTitle(workflow.taskName, workflow.nodeName)
+        // 正文优先展示模型最近输出，其次思考，最后回退到当前步骤细节（如截屏延时）
         val (line, isReasoning) = when {
             workflow.outputLine.isNotBlank() -> workflow.outputLine to false
             workflow.reasoningLine.isNotBlank() -> workflow.reasoningLine to true
-            else -> nodeLine to false
+            else -> workflow.detail to false
         }
         return Status(
             isRunning = true,
-            title = "手机操控中…",
+            title = title,
             latestLine = line,
             latestLineIsReasoning = isReasoning,
             startedAt = workflow.startedAt,
@@ -225,5 +227,19 @@ class AgentRunStatusStore @Inject constructor() {
     fun requestStop() {
         _stopRequests.trySend(Unit)
         workflowCanceller?.invoke()
+    }
+
+    companion object {
+        /**
+         * 运行岛标题：「手机操控中… · 【任务】中的【节点】」。
+         *
+         * 应用内 Compose 岛与后台悬浮岛共用这一份拼接，避免两处一个带节点、一个不带。
+         */
+        fun islandTitle(taskName: String, nodeName: String): String = when {
+            taskName.isBlank() && nodeName.isBlank() -> "手机操控中…"
+            taskName.isBlank() -> "手机操控中… · 【$nodeName】"
+            nodeName.isBlank() -> "手机操控中… · 【$taskName】"
+            else -> "手机操控中… · 【$taskName】中的【$nodeName】"
+        }
     }
 }
