@@ -1,17 +1,22 @@
 package com.lingji.app.data.phone
 
 /**
- * RGBA_8888 → I420（YUV420P）转换，供录制的**降级编码路**使用。
+ * RGBA_8888 → I420（YUV420P）转换，供统一采集链路里的录制消费者使用。
  *
  * 为什么需要它：VirtualDisplay 镜像出来的帧是 RGBA（截图路径同理），而 H.264 编码器
- * 吃 byte-buffer 输入时要的是 planar YUV。首选路径是把编码器自己的 input surface
- * 直接挂到虚拟屏上（零拷贝、零转换，见 [ScreenRecorder]），只有那条路建不起来时
- * 才退到这里自己算颜色空间。
+ * 吃 byte-buffer 输入时要的是 planar YUV。统一链路后这是**唯一**一条编码路：
+ * 一路显示只有一条输出 Surface，它必须留给 ImageReader（截图与自愈探针都靠它），
+ * 编码器不能再自己去挂一条虚拟屏走零拷贝 input surface——同一 MediaProjection 上建
+ * 第二条显示会让系统把整份授权判成复用并当场停掉投影（见 [CaptureFrameHub]）。
+ * 代价就是每帧多算一次颜色空间，换来的是投影不再莫名其妙地消失。
+ *
+ * [readRows] 同时被截图路径使用：两边从同一份平面数据取像素，
+ * 于是「录制画面」与「agent 看到的画面」在源头上就是同一帧。
  *
  * **这条路在模拟器上验不了画面**：MuMu 的 MediaCodec 收不到应用写进去的字节
  * （喂进去的 `.yuv` 用 ffmpeg 解出来是正确截图，编出来的码流却是纯色/噪声），
  * 所以这里的正确性靠纯 JVM 单测钉住——系数表、色度 2x2 平均、stride 填充行、
- * 边界奇数宽高，全都是能算清楚也测得清楚的东西。
+ * 边界奇数宽高、旋转后的等比摆位，全都是能算清楚也测得清楚的东西。
  *
  * 取 BT.601 有限范围（16–235）的整数近似式，与 `libyuv`/JPEG 常用实现一致：
  * 各项系数和为 220/0/0，配合 `shr 8` 与 +16/+128 偏移，结果天然落在
@@ -161,6 +166,61 @@ internal object RgbaToI420 {
     ) {
         readRows(source, width, height, rowStride, pixelStride, pixels)
         writeI420(pixels, width, height, stride, sliceHeight, out)
+    }
+
+    /**
+     * 把 `srcW × srcH` 的像素等比摆进 `dstW × dstH` 的固定画布（[fit] 为摆位，四周留边）。
+     *
+     * 统一采集链路专用：编码尺寸在起录时钉死（MediaMuxer 的轨道参数不能中途改），
+     * 而共享帧源的尺寸跟着真实屏幕走，旋转之后两者会对不上——以前这件事由
+     * 「录制自己那条虚拟屏」承担（SF 会把内容缩放着塞进固定尺寸 Surface），
+     * 现在只能我们自己算。留边填 [pad]（默认不透明黑），与 SF 的黑边一致。
+     *
+     * 采样用最近邻：屏幕内容绝大多数是文字与色块，缩放比通常接近 1，
+     * 双线性只会多花一倍算力去把边缘糊掉，却并不会让文字更好读。
+     * 几何一致时走整行拷贝，不做逐点采样。
+     */
+    fun fitPixels(
+        src: IntArray,
+        srcWidth: Int,
+        srcHeight: Int,
+        dst: IntArray,
+        dstWidth: Int,
+        dstHeight: Int,
+        fit: ScreenRecordingPolicy.FitRect,
+        pad: Int = 0xFF000000.toInt()
+    ) {
+        require(dst.size >= dstWidth * dstHeight) {
+            "dst 太小：${dst.size} < ${dstWidth * dstHeight}"
+        }
+        if (dstWidth <= 0 || dstHeight <= 0) return
+        if (fit.width <= 0 || fit.height <= 0 || srcWidth <= 0 || srcHeight <= 0) {
+            dst.fill(pad, 0, dstWidth * dstHeight)
+            return
+        }
+        // 先铺底色，再盖内容：旋转后的窄条两侧必须是确定的黑，不能是上一帧的残影。
+        dst.fill(pad, 0, dstWidth * dstHeight)
+        val contentRight = (fit.x + fit.width).coerceAtMost(dstWidth)
+        val contentBottom = (fit.y + fit.height).coerceAtMost(dstHeight)
+        val coversAll = fit.x == 0 && fit.y == 0 && fit.width == dstWidth && fit.height == dstHeight &&
+            fit.width == srcWidth && fit.height == srcHeight
+        if (coversAll) {
+            // 帧几何与编码几何一致（正常情况）：逐行整块搬，等价于以前「SF 直送同尺寸 Surface」。
+            for (row in 0 until dstHeight) {
+                System.arraycopy(src, row * srcWidth, dst, row * dstWidth, srcWidth)
+            }
+            return
+        }
+        for (y in fit.y until contentBottom) {
+            // 目标行内落在内容矩形外的像素保留底色
+            val sy = ((y - fit.y) * srcHeight / fit.height).coerceIn(0, srcHeight - 1)
+            val srcRow = sy * srcWidth
+            val dstRow = y * dstWidth
+            for (x in fit.x until contentRight) {
+                val sx = ((x - fit.x) * srcWidth / fit.width).coerceIn(0, srcWidth - 1)
+                dst[dstRow + x] = src[srcRow + sx]
+            }
+        }
     }
 
     private fun luma(r: Int, g: Int, b: Int): Byte =

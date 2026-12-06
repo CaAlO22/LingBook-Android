@@ -2,6 +2,7 @@ package com.lingji.app.data.phone
 
 import kotlin.math.abs
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
  * 「设备操作录制」的决策层：只做算术与状态判断，**不碰任何 Android API**。
@@ -18,7 +19,7 @@ import kotlin.math.min
  * - **上限按 muxer 实际写入字节判定**：累加的是 [sampleBytes]（每帧 `BufferInfo.size`），
  *   不是「时长 × 码率」的估算——后者在静止屏幕上会严重高估（P 帧只有十几字节），
  *   在剧烈滑动时又低估，用它当上限等于把 1GB 变成随机值。
- * - **默认关**：[shouldStartRecording] 第一眼看总开关，关掉时连虚拟屏都不建，
+ * - **默认关**：[shouldStartRecording] 第一眼看总开关，关掉时连帧源都不订阅，
  *   不占编码器也不产生任何文件。
  */
 object ScreenRecordingPolicy {
@@ -26,7 +27,7 @@ object ScreenRecordingPolicy {
     /** 单文件体积上限：1 GiB。到达即自动停止并提示用户（不做时长上限、不分段）。 */
     const val MAX_OUTPUT_BYTES = 1_073_741_824L
 
-    /** 编码分辨率短边上限：与截图同一档，够看清界面，也不会比屏幕本身还大。 */
+    /** 编码分辨率短边上限：**同时**是统一帧源的短边上限——截图本来也压到这一档，一路帧喂两家。 */
     const val MAX_ENCODE_SHORT_EDGE = 720
 
     /** 帧率与码率：屏幕内容大多是静止的，15fps + VBR 足够流畅，且把体积留给真正变化的时刻。 */
@@ -85,8 +86,8 @@ object ScreenRecordingPolicy {
      *
      * 只在 IDLE / FINISHED / STOPPING 时放行：STOPPING 也放行是刻意的——通知栏「停止」之后
      * 立刻又授权一次（接管路径）时，旧那路还在等 EOS，新的会话必须能接着录，
-     * 否则会出现「授权明明成功了却没有录」的空档；两路各自持有自己的编码器与虚拟屏，
-     * 互不覆盖，旧的一路只负责把自己那段文件收尾。
+     * 否则会出现「授权明明成功了却没有录」的空档；两路各自持有自己的编码器与文件，
+     * 旧的一路只负责把自己那段收尾，退订之后才不会把帧同时投给两边。
      */
     fun shouldStartRecording(snapshot: RecorderSnapshot): Boolean =
         snapshot.masterEnabled &&
@@ -137,30 +138,51 @@ object ScreenRecordingPolicy {
         if (stride <= 0 || sliceHeight <= 0) 0L else stride.toLong() * sliceHeight.toLong() * 3L / 2L
 
     /**
-     * 录制的虚拟屏是否要跟随截图路径的 Surface 重建。
+     * 录制是否要跟着截图那次 Surface 重建走。
      *
-     * **恒为 false，这是规格而不是疏漏**：截图那边换 ImageReader 是为了救「取不到帧」，
-     * 代价只是一次换绑；录制这边一旦换 surface，编码器就要重建，而 MediaMuxer 的轨道
-     * 参数不能中途改——那等于切段。单文件连续录是明确的要求，所以录制虚拟屏自成一路，
-     * 不参与截图的重绑（[ScreenRecorder] 也不会去读 captureLock 里的任何东西）。
+     * **统一链路之后这个问题已经不存在**：录制不再有自己那条虚拟屏（同一投影上的第二条显示会让
+     * 系统判定授权被复用并停掉整个投影，见 [CaptureFrameHub] 的类注释），它只是共享帧源的
+     * 一个订阅者。共享帧源换绑时，录制照旧从下一帧继续写同一个文件——
+     * 换的是帧的来路，不是编码几何，因此仍然不构成切段。
      */
-    fun shouldFollowCaptureRebuild(): Boolean = false
+    fun followsSharedFrameSource(): Boolean = true
+
+    /** 帧被等比放进固定编码画布的位置（居中，四周留边）。 */
+    data class FitRect(val x: Int, val y: Int, val width: Int, val height: Int)
+
+    /** 这一帧需不需要重采样摆进编码画布（典型只有旋转之后才会）。 */
+    fun needsFit(codecWidth: Int, codecHeight: Int, frameWidth: Int, frameHeight: Int): Boolean =
+        codecWidth != frameWidth || codecHeight != frameHeight
 
     /**
-     * 真实显示尺寸/旋转变化后才需要给录制虚拟屏 resize。
+     * 共享帧源的帧几何与编码器几何不一致时（旋转把宽高对调了），把这帧等比放进固定画布。
      *
-     * 只看宽高与旋转，**不看 dpi**：dpi 变化不改变帧的像素排布，动它只会让镜像重合成一次，
-     * 白冒一次断流风险。resize 只改虚拟屏的逻辑尺寸，编码器与 Surface 都不动，
-     * 因此不构成切段，也不影响已经在写的那个文件。
+     * 为什么在这里软件算而不再给录制单独 resize 一条虚拟屏：MediaMuxer 的轨道参数建轨后不能改，
+     * 编码几何必须钉死在起录那一刻；而统一后的显示属于采集会话，它要跟随真实屏幕尺寸变，
+     * 否则截图画面会带黑边、点击换算就偏。两边都不能让步，于是由录制这一侧适配——
+     * 结果与以前「SF 把内容塞进固定尺寸 Surface」看到的画面一致（黑边 + 等比内容），
+     * 文件仍然连续，不构成切段。
      */
-    fun needsRecorderResize(
-        previousWidth: Int,
-        previousHeight: Int,
-        previousRotation: Int,
-        nextWidth: Int,
-        nextHeight: Int,
-        nextRotation: Int
-    ): Boolean = previousWidth != nextWidth || previousHeight != nextHeight || previousRotation != nextRotation
+    fun fitForFrameSize(
+        codecWidth: Int,
+        codecHeight: Int,
+        frameWidth: Int,
+        frameHeight: Int
+    ): FitRect {
+        if (codecWidth <= 0 || codecHeight <= 0 || frameWidth <= 0 || frameHeight <= 0) {
+            return FitRect(0, 0, maxOf(codecWidth, 0), maxOf(codecHeight, 0))
+        }
+        if (codecWidth == frameWidth && codecHeight == frameHeight) {
+            return FitRect(0, 0, codecWidth, codecHeight)
+        }
+        val scale = minOf(
+            codecWidth.toFloat() / frameWidth.toFloat(),
+            codecHeight.toFloat() / frameHeight.toFloat()
+        )
+        val w = (frameWidth * scale).roundToInt().coerceIn(1, codecWidth)
+        val h = (frameHeight * scale).roundToInt().coerceIn(1, codecHeight)
+        return FitRect((codecWidth - w) / 2, (codecHeight - h) / 2, w, h)
+    }
 
     /** 带时间戳的文件名；[timestamp] 由调用方按设备本地时间格式化。 */
     fun displayName(timestamp: String): String {
@@ -262,3 +284,12 @@ internal fun formatHumanSize(bytes: Long): String = when {
     bytes < 1_048_576L -> "${(bytes + 1023L) / 1024L}KB"
     else -> "${formatProbeMb(bytes)}MB"
 }
+
+/**
+ * 这份摆位是不是「原样铺满」画布：尺寸相等且没有偏移。
+ *
+ * 是的话逐行整块搬即可，不必重采样。统一链路里正常情况都走这一支
+ * （共享帧源的尺寸就是 [CaptureFrameHub.frameSize] 取的值），只有旋转之后才会真的需要缩放。
+ */
+internal fun ScreenRecordingPolicy.FitRect.covers(canvasWidth: Int, canvasHeight: Int): Boolean =
+    x == 0 && y == 0 && width == canvasWidth && height == canvasHeight

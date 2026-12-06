@@ -156,34 +156,36 @@ class MainActivity : ComponentActivity() {
                     ) { result ->
                         val data = result.data
                         if (result.resultCode == android.app.Activity.RESULT_OK && data != null) {
+                            // 成功带回授权：先记「用户已回答」，再交给服务建会话。
+                            // 这里不能再走 dismissRequest()——那会被当成「用户取消」，
+                            // 让等待中的工具误以为还要问用户一次。
                             screenCaptureManager.startCapture(result.resultCode, data)
                         } else {
                             screenCaptureManager.dismissRequest()
                         }
                     }
                     captureRequest?.let { request ->
-                        // 曾经授权过又失效时措辞必须不同：用户看到「未开启」会困惑，
-                        // 不知道自己已经点过一次同意、是系统把投影回收了。
+                        // 三种情形分开说：首次开启、曾授权已失效、刚授权就被系统中断。
+                        // 用户看到「未开启」会困惑（明明刚点过同意），看到「已失效」也解释不了
+                        // 为什么通知栏的共享提示一秒就没了；中断版要给出去设置里放行后台的线索。
+                        val titleRes = when {
+                            request.interrupted -> R.string.screen_capture_interrupted_title
+                            request.expired -> R.string.screen_capture_expired_title
+                            else -> R.string.screen_capture_dialog_title
+                        }
+                        val textRes = when {
+                            request.interrupted -> R.string.screen_capture_interrupted_text
+                            request.expired -> R.string.screen_capture_expired_text
+                            else -> R.string.screen_capture_dialog_text
+                        }
                         AlertDialog(
                             onDismissRequest = { screenCaptureManager.dismissRequest() },
-                            title = {
-                                Text(
-                                    stringResource(
-                                        if (request.expired) R.string.screen_capture_expired_title
-                                        else R.string.screen_capture_dialog_title
-                                    )
-                                )
-                            },
-                            text = {
-                                Text(
-                                    stringResource(
-                                        if (request.expired) R.string.screen_capture_expired_text
-                                        else R.string.screen_capture_dialog_text
-                                    )
-                                )
-                            },
+                            title = { Text(stringResource(titleRes)) },
+                            text = { Text(stringResource(textRes)) },
                             confirmButton = {
                                 TextButton(onClick = {
+                                    // 每次点确认都重新取一份授权结果：授权 token 只能用一次，
+                                    // 复用上一次那份会让已经建好的投影当场失效。
                                     captureLauncher.launch(screenCaptureManager.consentIntent())
                                 }) {
                                     Text(stringResource(R.string.screen_capture_start))

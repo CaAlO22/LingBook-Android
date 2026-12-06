@@ -6,25 +6,18 @@ import android.app.PendingIntent
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
-import android.graphics.PixelFormat
-import android.hardware.display.DisplayManager
-import android.hardware.display.VirtualDisplay
-import android.media.ImageReader
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaMuxer
-import android.media.projection.MediaProjection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.Handler
-import android.os.HandlerThread
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.util.Log
-import android.view.Surface
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.content.FileProvider
@@ -36,31 +29,44 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * 「设备操作录制」的执行层：一路「同一个投影 → 第二条虚拟屏 → 编码器 → mp4」的连续录制。
+ * 「设备操作录制」的执行层：统一采集链路里的**第二个帧消费者**。
+ *
+ * 3.4.2 之前它自己建一条虚拟屏（「同一个投影 → 第二条虚拟屏 → 编码器 → mp4」）。那是错的：
+ * AOSP android14 的 `MediaProjectionManagerService` 把「已经建过 VirtualDisplay」当成
+ * **授权被复用**，`isValid()` 直接返回 false，而 `shouldMediaProjectionPreventReusingConsent`
+ * 对 targetSdk 34+ 恒为真 → 系统当场 `mProjectionGrant.stop()`（通知栏那条共享提示立刻消失）
+ * 并抛 `SecurityException("… Don't take multiple captures by invoking
+ * MediaProjection#createVirtualDisplay multiple times on the same instance.")`。
+ * 现场表现就是用户报的「刚点完开始共享，共享通知就没了、agent 读不到屏」——
+ * 停掉的不是第二条显示，是**整个投影**，截图和录制一起死。详见 [CaptureFrameHub] 的类注释。
+ *
+ * 现在这条路只剩「订阅共享帧源 → 转 I420 → 编码器 → mp4」：
+ * 本对象**不再持有 MediaProjection**，也就在类型上不可能再去建第二条显示。
  *
  * 下面几条是刻意的，改动前请先读完理由：
  *
- * 1) **只跟采集会话同生死，不跟工作流。** 采集会话建立成功就起录，会话释放（通知栏停止 /
- *    系统回收 onStop / 接管 / 建立失败）就收尾。工作流既不控制启停、也不参与关联，
- *    助理在工作流之外的操作同样会被录下来——这是需求而不是疏漏。
- * 2) **与截图路径完全解耦，不碰 captureLock。** 录制自建第二条 VirtualDisplay、自己一套
- *    编码器与 muxer；截图那边换 ImageReader、重绑 Surface、涨显示代次都影响不到它，
- *    反过来录制的任何失败也不会连累采集——本对象所有出口都是 runCatching + 日志，
- *    一路录失败最多就是没有文件，采集会话照旧可用。
- * 3) **单文件不切段。** MediaMuxer 的轨道参数建轨后不能中途改，所以「换 surface」等于切段，
- *    而规格明确禁止切段。因此真实尺寸/旋转变化只走 [VirtualDisplay.resize]
- *    （不动 Surface、不动编码器配置），确实必须换 surface 的情形一律先回报再定。
+ * 1) **只跟采集会话同生死，不跟工作流。** 采集会话建立成功且总开关打开就订阅，
+ *    会话释放（通知栏停止 / 系统回收 onStop / 接管 / 建立失败 / 开关关闭）就收尾。
+ *    工作流既不控制启停、也不参与关联，助理在工作流之外的操作同样会被录下来——这是需求而不是疏漏。
+ * 2) **消费者之间只靠一帧的拷贝相连，不共享锁。** 泵线程 [onSharedFrame] 只做一次像素拷贝，
+ *    编码器慢就丢帧（[FrameMailbox] 是单槽信箱），绝不把采集泵堵住——截图与投影自愈都靠那条泵。
+ *    反过来录制的任何失败也只影响这一路文件：所有出口都是 runCatching + 日志。
+ * 3) **单文件不切段。** MediaMuxer 的轨道参数建轨后不能中途改，所以编码尺寸在起录时钉死。
+ *    旋转之后共享帧源的尺寸会跟着真实屏幕变，这里用 [ScreenRecordingPolicy.fitForFrameSize]
+ *    把新尺寸的帧等比摆进固定画布（黑边 + 缩放），与以前「SF 把内容塞进固定尺寸 Surface」
+ *    看到的一致，文件继续连着写。见 [ScreenRecordingPolicy.followsSharedFrameSource]。
  * 4) **进程级状态放在本对象。** [ScreenCaptureService] 的会话状态本来就是 companion 里的静态位
  *    （服务实例被换掉时旧引用还得能释放），录制与它同构：重资源由工作线程独占，
- *    跨线程只有「要不要停」这一个标志。
+ *    跨线程只有「要不要停」和「最新那一帧」这两件事。
  *
  * ⚠️ **模拟器上能验到什么、验不到什么**（MuMu Player 12 / Android 12）：
- * 可验——第二条虚拟屏持续喂帧、样本累计写入、EOS 与 moov 收尾、MediaStore 落盘与播放入口、
- * 开关默认关时零资源占用、显示扰动后探针仍连续。
- * **不可验——画面与码流内容**：MuMu 的 gralloc 拒绝编码器 input surface（首选路在模拟器上
- * 必然退化成降级路），而 byte-buffer 输入路在 MuMu 上应用写进去的字节根本到不了编码器
+ * 可验——帧订阅只建一条显示、样本累计写入、EOS 与 moov 收尾、MediaStore 落盘与播放入口、
+ * 开关默认关时零资源占用、探针连续。
+ * **不可验——画面与码流内容**：byte-buffer 输入路在 MuMu 上应用写进去的字节根本到不了编码器
  * （spike 已定位，换 OMX.google.h264.encoder 结果逐字节相同）。所以画面正确性只有纯 JVM
  * 单测与离线 ffmpeg 核对支撑，真机验证另行安排。
+ * 另外，统一链路后不再有「编码器 input surface 零拷贝」这条首选路：一路显示只有一条输出
+ * Surface，它必须给 ImageReader（否则截图取不到帧），代价就是录制要自己算一次 RGBA→I420。
  */
 internal object ScreenRecorder {
 
@@ -69,24 +75,25 @@ internal object ScreenRecorder {
     private const val CHANNEL_ALERT = "screen_record_alert"
     private const val NOTIFY_SAVED = 0x0CB
     private const val NOTIFY_CAPPED = 0x0CC
-    private const val PUMP_POLL_TIMEOUT_US = 20_000
     private const val MB = 1024L * 1024L
+
+    /** 工作线程等一帧的最长时间：到点也顺手把编码器输出搬一次，静止屏幕期间不会攒着不写。 */
+    private const val FRAME_WAIT_MS = 250L
+
+    /** 一轮最多搬这么多输出样本：正常就是一条，多几条是编码器攒了，兜个上限免得空转。 */
+    private const val DRAIN_BATCH = 32
 
     private val gate = Any()
 
     @Volatile
     private var state: RecorderState = RecorderState.IDLE
 
-    /** 工作线程每轮检查的停止标志；[stopForSession] 只置位，不等线程收尾。 */
-    @Volatile
-    private var stopRequested = false
-
     @Volatile
     private var stopReason = ""
 
     /**
-     * 会话代号：每次起录自增。工作线程只允许在代号仍是自己那一轮时回写 [state] 与
-     * [activeHandle]——「停止后立刻重新授权」时旧线程正在收尾，晚一步回写就会把新那一路
+     * 会话代号：每次订阅自增。工作线程只允许在代号仍是自己那一轮时回写 [state] 与
+     * [activeMailbox]——「停止后立刻重新授权」时旧线程正在收尾，晚一步回写就会把新那一路
      * 打成 FINISHED，对外表现成「明明在录却被当成没录」。
      */
     @Volatile
@@ -99,121 +106,132 @@ internal object ScreenRecorder {
     @Volatile
     private var framesMuxed = 0
 
-    /** 当前那一路的重资源：只为 [onDisplaySpaceChanged] 的 resize 而暴露，其余仍由工作线程独占。 */
-    @Volatile
-    private var activeHandle: EncoderHandle? = null
-
     /**
-     * 对外可见的录制状态（不含总开关：开关要带 Context 读 prefs，
-     * 由 [startForSession] 自己取，这里只反映录制器自身）。
+     * 最新那一路的帧信箱：泵线程只往它投递。
+     *
+     * 旧那一路收尾期间不再从这里取帧（接管时 [stopForSession] 已经把它置空并换新），
+     * 所以「两路同时存在」不会互相偷帧，也不会把停止标志复位错对象——
+     * 停止条件跟着信箱走，而不是跟着一个全局布尔走。
      */
+    @Volatile
+    private var activeMailbox: FrameMailbox? = null
+
+    /** 对外可见的录制状态（不含总开关：开关要带 Context 读 prefs，由订阅方自己判）。 */
     fun snapshot(): ScreenRecordingPolicy.RecorderSnapshot = ScreenRecordingPolicy.RecorderSnapshot(
         state = state, writtenBytes = writtenBytes, framesMuxed = framesMuxed
     )
 
-    /** 采集会话建立成功后调用。总开关关着时**连虚拟屏都不建**，不占编码器、不产生文件。 */
-    fun startForSession(context: Context, projection: MediaProjection, space: InputDisplaySpace) {
+    /**
+     * 采集会话可用且总开关打开时**订阅共享帧源**，返回挂在帧源上的 sink；
+     * 没订阅成功（总开关关着 / 已有一路在录）返回 null，调用方不必再做任何事。
+     *
+     * 与 3.4.2 之前 `startForSession(context, projection, space)` 的区别不只是少了个参数：
+     * 拿不到 [android.media.projection.MediaProjection]，就在类型上不可能再去建第二条
+     * VirtualDisplay——那正是这次线上问题的根因（同投影建第二条显示会被系统判定为
+     * 复用授权并停掉整个投影，见 [CaptureFrameHub]）。
+     */
+    fun subscribeForSession(context: Context, space: InputDisplaySpace): SharedFrameSink? {
         if (!ScreenRecordSettings.isEnabled(context)) {
-            Log.i(TAG, "start-skipped reason=master-off")
-            return
+            Log.i(TAG, "subscribe-skipped reason=master-off")
+            return null
         }
+        val box = FrameMailbox()
         val token = synchronized(gate) {
             if (!ScreenRecordingPolicy.shouldStartRecording(
                     ScreenRecordingPolicy.RecorderSnapshot(masterEnabled = true, state = state)
                 )
             ) {
-                Log.i(TAG, "start-skipped reason=busy state=$state")
-                return
+                Log.i(TAG, "subscribe-skipped reason=busy state=$state")
+                return null
             }
             sessionToken += 1
-            stopRequested = false
             stopReason = ""
             writtenBytes = 0L
             framesMuxed = 0
             state = RecorderState.STARTING
+            // 在 gate 内挂上信箱：否则并发的 stopForSession 可能先看到 null、
+            // 再把这一路漏掉（既不停止也不摘除，白泵一帧都无人取）。
+            activeMailbox = box
             sessionToken
         }
         val app = context.applicationContext
-        Thread { runSession(app, projection, space, token) }.apply {
+        Thread { runSession(app, space, box, token) }.apply {
             name = "lingji-screen-record"
             isDaemon = true
             start()
         }
-        Log.i(TAG, "start-requested screen=${space.width}x${space.height}@${space.densityDpi}dpi token=$token")
+        val size = CaptureFrameHub.frameSize(space)
+        Log.i(TAG, "subscribed frame=${size.width}x${size.height} screen=${space.width}x${space.height}@${space.densityDpi}dpi token=$token")
+        return SharedFrameSink { frame -> onSharedFrame(frame) }
     }
 
     /**
-     * 采集会话释放时调用（releaseSessionLocked / 系统回收 / 服务销毁 / 总开关关闭）。
+     * 采集泵线程调用：把这一帧交给录制。
+     *
+     * **绝不阻塞**：这条线程同时负责维护截图缓存与「镜像还通不通」的证据，被编码器堵住
+     * 就等于把读屏一起拖死。信箱忙就直接丢帧（[FrameMailbox.publish]）。
+     */
+    fun onSharedFrame(frame: SharedFrame) {
+        val box = activeMailbox ?: return
+        runCatching { box.publish(frame) }.onFailure { Log.w(TAG, "publish-frame-failed", it) }
+    }
+
+    /** 当前是否有订阅在挂着帧源（服务侧据此决定要不要继续泵帧）。 */
+    internal fun isSubscribed(): Boolean = activeMailbox != null
+
+    /**
+     * 采集会话释放 / 总开关关闭 / 建立失败时调用：退订并收尾。
      *
      * **绝不阻塞**：调用方可能正握着 captureLock，或在 MediaProjection 回调里。等 EOS 收尾要
-     * 几秒，同步等待会把截图一起堵死，所以这里只置停止标志，文件由工作线程异步收尾。
+     * 几秒，同步等待会把截图一起堵死，所以这里只关信箱，文件由工作线程异步收尾。
      * 重复调用无副作用。
      */
     fun stopForSession(reason: String) {
-        synchronized(gate) {
-            if (!ScreenRecordingPolicy.shouldStopRecording(state)) return
-            stopRequested = true
+        val box = synchronized(gate) {
+            if (!ScreenRecordingPolicy.shouldStopRecording(state) && activeMailbox == null) return
             stopReason = reason
-            state = RecorderState.STOPPING
+            if (ScreenRecordingPolicy.shouldStopRecording(state)) state = RecorderState.STOPPING
+            val current = activeMailbox
+            activeMailbox = null
+            current
         }
+        box?.requestStop()
         Log.i(TAG, "stop-requested reason=$reason frames=$framesMuxed writtenMb=${writtenBytes / MB}")
     }
 
     /**
-     * 设置页拨动总开关：关掉立刻收尾当前这一段；打开且已有可用采集会话时立即起录。
+     * 设置页拨动总开关：关掉立刻收尾当前这一段；打开且已有可用采集会话时立即订阅帧源。
      *
      * 开关与会话是两个独立维度——用户可能先授权再打开关，也可能先打开关再授权，
      * 两个方向都要接得上，否则会出现「开了开关却整场没录」。
+     * 起这一路的是 [ScreenCaptureService.attachRecorder]：它同时负责把采集泵开起来。
      */
     fun applyMasterSwitch(context: Context, enabled: Boolean) {
         ScreenRecordSettings.setEnabled(context, enabled)
         if (!enabled) {
             stopForSession("switch-off")
+            // 一并把泵关掉：没有订阅者还留着泵帧线程，就是白白逐像素拷一帧。
+            ScreenCaptureService.detachRecorder("switch-off")
             return
         }
-        val source = ScreenCaptureService.recordingSource()
-        if (source == null) {
-            // 关着又拨开、但当下没在共享：不报错也不空转，等 onStartCommand 那条路起录
+        if (ScreenCaptureService.sessionSpace() == null) {
+            // 关着又拨开、但当下没在共享：不报错也不空转，等采集会话建好那条路再订阅
             Log.i(TAG, "master-switch=on but no live capture session")
         } else {
-            startForSession(context, source.first, source.second)
+            ScreenCaptureService.attachRecorder(context)
         }
-    }
-
-    /**
-     * 真实显示尺寸/旋转变化后调整录制虚拟屏。
-     *
-     * 只 `resize`：换 Surface 会让编码器必须重建，那等于切段（规格禁止），dpi 变化则完全
-     * 不用动（不改变帧的像素排布，动它只多冒一次断流风险）。resize 期间 Surface 与编码器
-     * 配置不变，文件继续连着写。
-     */
-    fun onDisplaySpaceChanged(space: InputDisplaySpace) {
-        val handle = activeHandle ?: return
-        if (!ScreenRecordingPolicy.needsRecorderResize(
-                handle.sourceWidth, handle.sourceHeight, handle.rotation,
-                space.width, space.height, space.rotation
-            )
-        ) return
-        val size = ScreenRecordingPolicy.encoderSize(space.width, space.height)
-        runCatching { handle.display.resize(size.width, size.height, space.densityDpi) }
-            .onSuccess {
-                handle.updateSpace(space.width, space.height, space.rotation)
-                Log.i(TAG, "record-display resized to=${size.width}x${size.height} rotation=${space.rotation}")
-            }
-            .onFailure { Log.w(TAG, "record-display resize failed", it) }
     }
 
     // ---------------------------------------------------------------- 工作线程
 
-    /** 工作线程主体：建资源 → 搬样本 → 收尾落盘。任何一步失败都只是这一路录制没成，不影响采集。 */
-    private fun runSession(app: Context, projection: MediaProjection, space: InputDisplaySpace, token: Long) {
-        val size = ScreenRecordingPolicy.encoderSize(space.width, space.height)
+    /** 工作线程主体：建编码器 → 从信箱取帧 → 搬样本 → 收尾落盘。任何一步失败都只是这一路录制没成，不影响采集。 */
+    private fun runSession(app: Context, space: InputDisplaySpace, box: FrameMailbox, token: Long) {
+        val size = CaptureFrameHub.frameSize(space)
         val startedAtMs = System.currentTimeMillis()
         var output: RecordingOutput? = null
         var handle: EncoderHandle? = null
         var capped = false
         var pump: Pump? = null
-        var callbackThread: HandlerThread? = null
         // 只喂 EOS 用的最后一个原始 PTS；对账用的写盘时间戳在 Pump 里
         var lastPtsUs = -1L
         try {
@@ -222,37 +240,37 @@ internal object ScreenRecorder {
                 Log.w(TAG, "record-start-failed stage=output target=Movies/灵记")
                 return
             }
-            // 虚拟屏回调必须有 Looper 可派发：工作线程本身是死循环，不能自带 Looper，
-            // 所以另起一条 callback 线程专门收 onPaused/onResumed/onStopped。
-            callbackThread = HandlerThread("lingji-screen-record-cb").also { it.start() }
-            handle = openEncoder(projection, space, size, output, Handler(callbackThread.looper))
+            handle = openEncoder(size, output)
             if (handle == null) {
                 output.discard(app)
                 Log.w(TAG, "record-start-failed stage=encoder size=${size.width}x${size.height}")
                 return
             }
-            activeHandle = handle.takeIf { token == sessionToken }
             pump = Pump(output.muxer)
             publishState(token, RecorderState.RUNNING)
             Log.i(
                 TAG, "recording size=${size.width}x${size.height} fps=${ScreenRecordingPolicy.FRAME_RATE} " +
-                    "bitrate=${ScreenRecordingPolicy.BITRATE_BPS} " +
-                    "path=" + (if (handle.surfaceInput) "input-surface" else "byte-buffer(模拟器不可验)") +
-                    " target=${output.logPath}"
+                    "bitrate=${ScreenRecordingPolicy.BITRATE_BPS} path=shared-frame-source " +
+                    "target=${output.logPath}"
             )
 
             val codec = handle.codec
             val frameSize = ScreenRecordingPolicy.i420FrameSize(handle.stride, handle.sliceHeight).toInt()
             val frame = if (frameSize > 0) ByteArray(frameSize) else ByteArray(0)
-            val pixels = IntArray(size.width * size.height)
             var lastProbeAtMs = startedAtMs
 
-            while (!stopRequested) {
-                if (!handle.surfaceInput) {
-                    val pts = feedOneFrame(handle, size, codec, frame, pixels)
-                    if (pts != null) lastPtsUs = pts
+            while (!box.isStopped) {
+                val delivered = box.awaitFrame(FRAME_WAIT_MS)
+                if (delivered != null) {
+                    try {
+                        val pts = feedOneFrame(handle, delivered, size, codec, frame)
+                        if (pts != null) lastPtsUs = pts
+                    } finally {
+                        box.complete()
+                    }
                 }
-                if (pump.drain(codec, PUMP_POLL_TIMEOUT_US)) break
+                // 没有新帧也要把输出搬走：编码器输出缓冲有限，攒着会把输入侧卡死。
+                if (drainAvailable(codec, pump)) break
                 if (pump.capReached) {
                     capped = true
                     break
@@ -262,16 +280,12 @@ internal object ScreenRecorder {
                     lastProbeAtMs = now
                     writtenBytes = pump.writtenBytes
                     framesMuxed = pump.framesMuxed
-                    Log.i(TAG, probeText(startedAtMs, now, pump))
+                    Log.i(TAG, probeText(startedAtMs, now, pump, box))
                 }
             }
 
-            // 收尾：请求 EOS，把编码器队列里剩下的帧全部搬进文件——moov 只在 stop() 时写。
-            if (handle.surfaceInput) {
-                runCatching { codec.signalEndOfInputStream() }.onFailure { Log.w(TAG, "signal-eos-failed", it) }
-            } else {
-                queueEos(codec, lastPtsUs)
-            }
+            // 收尾：喂 EOS，把编码器队列里剩下的帧全部搬进文件——moov 只在 stop() 时写。
+            queueEos(codec, lastPtsUs)
             val sawEos = pump.drainUntil(codec, ScreenRecordingPolicy.EOS_WAIT_MS)
             if (!sawEos) Log.w(TAG, "eos-timeout waitMs=${ScreenRecordingPolicy.EOS_WAIT_MS} frames=${pump.framesMuxed}")
 
@@ -281,6 +295,11 @@ internal object ScreenRecorder {
                 TAG, "finalized reason=" + (if (capped) "size-cap" else stopReason.ifEmpty { "requested" }) +
                     " frames=${pump.framesMuxed} writtenMb=${pump.writtenBytes / MB} " +
                     "durationMs=$durationMs eos=$sawEos saved=${saved?.uri}"
+            )
+            Log.i(
+                TAG, "frame-account fed=${box.published} dropped=${box.dropped} " +
+                    "queued=${handle.framesQueued} no-input-buffer=${handle.encoderStalls} " +
+                    "dup-pts=${handle.duplicated} muxer-pts=${pump.lastWrittenPtsUs}"
             )
             if (saved != null) notifySaved(app, saved.uri, pump.writtenBytes, durationMs, capped)
             if (saved == null) output.discard(app)
@@ -294,20 +313,31 @@ internal object ScreenRecorder {
                 framesMuxed = live.framesMuxed
             }
             releaseAll(handle)
-            // 虚拟屏已释放，回调线程没有别的活了；quitSafely 让已排队的回调先跑完。
-            runCatching { callbackThread?.quitSafely() }
+            box.requestStop()
             publishState(token, RecorderState.FINISHED)
+            // 录制自己收场（触顶 1GB、编码器崩、文件写不下去）也要把订阅摘掉，否则采集泵会一直白泵。
+            // 只在「信箱还是本轮这一个」时摘：接管之后旧线程不得把新一路从帧源上拽下来。
+            val mine = synchronized(gate) {
+                if (activeMailbox !== box) false else {
+                    activeMailbox = null
+                    true
+                }
+            }
+            if (mine) {
+                runCatching { ScreenCaptureService.detachRecorder("recorder-ended") }
+            }
         }
     }
 
     /**
      * 「镜像还在不在喂帧」探针。
      *
-     * PTS 取自**写进文件的样本**而不是本地喂帧时刻：首选路（input surface）的帧由编码器自己
-     * 产生，我们手上根本没有逐帧时间戳。起点用第一个样本的时刻，否则编码器启动那一秒会被
-     * 算成「PTS 落后于真实时间」，每轮都误报断流。
+     * PTS 取自**写进文件的样本**而不是本地喂帧时刻：编码器有输出队列延迟，拿喂帧时刻对账会
+     * 把编码器启动那一秒算成断流。起点用第一个样本的时刻，帧数与丢帧数则来自信箱——
+     * 统一链路后「录制掉帧」是正常现象（编码器跟不上就丢，绝不回压采集泵），
+     * 只有 `published=0` 才说明共享帧源根本没送帧。
      */
-    private fun probeText(startSessionMs: Long, nowMs: Long, pump: Pump): String {
+    private fun probeText(startSessionMs: Long, nowMs: Long, pump: Pump, box: FrameMailbox): String {
         val baselineMs = pump.firstSampleAtMs ?: nowMs
         return ScreenRecordingPolicy.buildProbe(
             firstPtsUs = pump.firstWrittenPtsUs,
@@ -317,48 +347,88 @@ internal object ScreenRecorder {
             lastSampleAtMs = pump.lastSampleAtMs,
             framesMuxed = pump.framesMuxed,
             writtenBytes = pump.writtenBytes
-        ).logText() + if (pump.firstSampleAtMs == null) " no-sample-yet startMs=${nowMs - startSessionMs}" else ""
+        ).logText() +
+            (if (pump.firstSampleAtMs == null) " no-sample-yet startMs=${nowMs - startSessionMs}" else "") +
+            " fed=${box.published} dropped=${box.dropped}"
     }
 
     /**
-     * 降级路（byte-buffer）喂一帧：取镜像最新帧 → RGBA 转 I420 → 送进编码器。
+     * 喂一帧给编码器：共享帧源的像素 → I420 → byte-buffer 输入。
      *
-     * 屏幕静止时虚拟屏不产生新帧，这里直接返回 null 而不补假帧——重复帧只会白撑体积。
-     * 返回值是这帧的 PTS（微秒，系统单调时钟），供探针算跨度。
+     * 三条边界都是刻意的：
+     * - **拿不到输入缓冲就丢这一帧**（`dequeueInputBuffer(0)`，超时给 0）：这里在录制线程上，
+     *   阻塞虽然不会直接堵住采集泵（帧是拷进信箱的），但会让采集泵下一次 `publish` 撞上
+     *   busy 而连续丢帧，还会拖慢退订时的收尾；丢帧对录制的代价只是那一瞬没有新画面；
+     * - **帧几何与编码几何不一致时（旋转）先等比摆进固定画布**，见
+     *   [ScreenRecordingPolicy.fitForFrameSize]，不动编码器也不切段；
+     * - 屏幕静止时本来就没有新帧，这里不会被空转调用，也**不补假帧**——重复帧只会白撑体积。
+     *
+     * @return 这帧的 PTS（微秒，系统单调时钟），供收尾时喂 EOS；没喂出去就是 null
      */
     private fun feedOneFrame(
         handle: EncoderHandle,
+        delivered: FrameMailbox.Delivered,
         size: ScreenRecordingPolicy.EncoderSize,
         codec: MediaCodec,
-        frame: ByteArray,
-        pixels: IntArray
+        frame: ByteArray
     ): Long? {
-        val reader = handle.reader ?: return null
-        if (frame.isEmpty()) return null
-        val image = runCatching { reader.acquireLatestImage() }.getOrNull() ?: return null
+        if (frame.isEmpty() || delivered.pixelCount <= 0) return null
         return try {
             val index = runCatching { codec.dequeueInputBuffer(0) }.getOrDefault(-1)
-            if (index < 0) return null
-            val input = codec.getInputBuffer(index) ?: return null
-            val plane = image.planes[0]
-            RgbaToI420.convert(
-                plane.buffer, size.width, size.height, plane.rowStride, plane.pixelStride,
-                handle.stride, handle.sliceHeight, pixels, frame
-            )
-            input.clear()
-            input.put(frame)
-            val ptsUs = image.timestamp / 1000
-            codec.queueInputBuffer(index, 0, frame.size, ptsUs, 0)
-            ptsUs
+            if (index < 0) {
+                handle.encoderStalls += 1
+                null
+            } else {
+                val input = codec.getInputBuffer(index) ?: return null
+                val fit = ScreenRecordingPolicy.fitForFrameSize(
+                    size.width, size.height, delivered.width, delivered.height
+                )
+                RgbaToI420.fitPixels(
+                    delivered.pixels, delivered.width, delivered.height,
+                    handle.canvas, size.width, size.height, fit
+                )
+                RgbaToI420.writeI420(
+                    handle.canvas, size.width, size.height, handle.stride, handle.sliceHeight, frame
+                )
+                val ptsUs = delivered.ptsUs
+                input.clear()
+                input.put(frame)
+                // 同一帧的 PTS 必须严格递增，重复时间戳会让 muxer 丢样本（见 Pump.write 的注释）；
+                // 帧来自同一泵、时间戳单调，这里只兜住「两次 publish 撞上同一纳秒」的极端。
+                if (ptsUs <= handle.lastQueuedPtsUs) {
+                    // 不 queue 这个 index：缓冲区留在调用方手里，下次 dequeue 还会拿到它。
+                    handle.duplicated += 1
+                    null
+                } else {
+                    handle.lastQueuedPtsUs = ptsUs
+                    runCatching { codec.queueInputBuffer(index, 0, frame.size, ptsUs, 0) }
+                        .onFailure { Log.w(TAG, "queue-frame-failed", it) }
+                    handle.framesQueued += 1
+                    ptsUs
+                }
+            }
         } catch (t: Throwable) {
             Log.w(TAG, "feed-frame-failed", t)
             null
-        } finally {
-            runCatching { image.close() }
         }
     }
 
-    /** 降级路的 EOS：空样本 + BUFFER_FLAG_END_OF_STREAM。 */
+    /**
+     * 把编码器输出**能取多少取多少**地搬进 muxer；返回 true 表示已看到 EOS。
+     *
+     * 统一链路后新帧只在泵送时到达，不再有一条「一边取镜像一边搬输出」的死循环兜底，
+     * 所以静止屏幕上也要有人搬输出，否则输出缓冲攒满就把输入侧卡死了。
+     * [DRAIN_BATCH] 是上限而不是目标：正常情况下每轮就是一条。
+     */
+    private fun drainAvailable(codec: MediaCodec, pump: Pump): Boolean {
+        repeat(DRAIN_BATCH) {
+            if (pump.drain(codec, 0)) return true
+            if (pump.capReached) return true
+        }
+        return false
+    }
+
+    /** 字节缓冲路的 EOS：空样本 + BUFFER_FLAG_END_OF_STREAM。 */
     private fun queueEos(codec: MediaCodec, ptsUs: Long): Long {
         val index = runCatching { codec.dequeueInputBuffer(10_000) }.getOrDefault(-1)
         if (index >= 0) {
@@ -369,85 +439,28 @@ internal object ScreenRecorder {
     }
 
     /**
-     * 起编码器并接上第二条虚拟屏：先试首选路，失败才退降级路，两条都不通就放弃录制（不再重试）。
+     * 起编码器。**只有一条 byte-buffer 路**：
+     * 统一链路里那一帧要先给 ImageReader（截图与自愈探针都靠它），一条显示只有一条输出
+     * Surface，因此「编码器 input surface 直挂虚拟屏」那条零拷贝首选路结构上就不成立了。
+     * 代价是每帧多一次 RGBA→I420；换来的是投影不再被系统判成复用授权而整个停掉。
      */
     private fun openEncoder(
-        projection: MediaProjection,
-        space: InputDisplaySpace,
         size: ScreenRecordingPolicy.EncoderSize,
-        output: RecordingOutput,
-        callbackHandler: Handler
-    ): EncoderHandle? =
-        openSurfaceEncoder(projection, space, size, output, callbackHandler)
-            ?: openBufferEncoder(projection, space, size, output, callbackHandler)
-
-    /**
-     * 首选路：编码器自己的 input surface 直接挂到虚拟屏（零拷贝，`screenrecord` 同源做法）。
-     *
-     * 模拟器上这条必挂——gralloc 拒绝为 codec 输入缓冲分配（`Failed to allocate … : 3`），
-     * 表现为 [MediaCodec.createInputSurface] 抛 IllegalStateException；真机上是正常路径。
-     */
-    private fun openSurfaceEncoder(
-        projection: MediaProjection,
-        space: InputDisplaySpace,
-        size: ScreenRecordingPolicy.EncoderSize,
-        output: RecordingOutput,
-        callbackHandler: Handler
+        output: RecordingOutput
     ): EncoderHandle? {
         var codec: MediaCodec? = null
-        var surface: Surface? = null
-        return try {
-            codec = newCodec(size, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            surface = codec.createInputSurface()
-            val display = createDisplay(projection, size, space.densityDpi, surface, callbackHandler)
-            if (display == null) {
-                releaseQuietly(surface = surface, codec = codec)
-                null
-            } else {
-                EncoderHandle(codec, display, surface, null, size.width, size.height, space, output)
-            }
-        } catch (t: Throwable) {
-            Log.w(TAG, "surface-input-unavailable cause=${t.javaClass.simpleName}:${t.message}")
-            releaseQuietly(surface = surface, codec = codec)
-            null
-        }
-    }
-
-    /** 降级路：虚拟屏挂 ImageReader，逐帧自己转 I420 喂 byte-buffer。模拟器上画面不可信。 */
-    private fun openBufferEncoder(
-        projection: MediaProjection,
-        space: InputDisplaySpace,
-        size: ScreenRecordingPolicy.EncoderSize,
-        output: RecordingOutput,
-        callbackHandler: Handler
-    ): EncoderHandle? {
-        var codec: MediaCodec? = null
-        var reader: ImageReader? = null
         return try {
             codec = newCodec(size, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar)
-            reader = ImageReader.newInstance(size.width, size.height, PixelFormat.RGBA_8888, 4)
-            val display = createDisplay(projection, size, space.densityDpi, reader.surface, callbackHandler)
-            if (display == null) {
-                runCatching { reader.close() }
-                releaseQuietly(codec = codec)
-                null
-            } else {
-                val format = runCatching { codec.inputFormat }.getOrNull()
-                val stride = format?.let {
-                    if (it.containsKey(MediaFormat.KEY_STRIDE)) it.getInteger(MediaFormat.KEY_STRIDE) else null
-                }?.takeIf { it >= size.width } ?: size.width
-                val sliceHeight = format?.let {
-                    if (it.containsKey(MediaFormat.KEY_SLICE_HEIGHT)) it.getInteger(MediaFormat.KEY_SLICE_HEIGHT) else null
-                }?.takeIf { it >= size.height } ?: size.height
-                Log.w(
-                    TAG, "degraded-path=byte-buffer（模拟器不可验：MuMu 上应用写入的字节到不了编码器）" +
-                        " stride=$stride sliceHeight=$sliceHeight"
-                )
-                EncoderHandle(codec, display, null, reader, stride, sliceHeight, space, output)
-            }
+            val format = runCatching { codec.inputFormat }.getOrNull()
+            val stride = format?.let {
+                if (it.containsKey(MediaFormat.KEY_STRIDE)) it.getInteger(MediaFormat.KEY_STRIDE) else null
+            }?.takeIf { it >= size.width } ?: size.width
+            val sliceHeight = format?.let {
+                if (it.containsKey(MediaFormat.KEY_SLICE_HEIGHT)) it.getInteger(MediaFormat.KEY_SLICE_HEIGHT) else null
+            }?.takeIf { it >= size.height } ?: size.height
+            EncoderHandle(codec, stride, sliceHeight, size, output)
         } catch (t: Throwable) {
-            Log.w(TAG, "byte-buffer-unavailable cause=${t.javaClass.simpleName}:${t.message}")
-            runCatching { reader?.close() }
+            Log.w(TAG, "encoder-unavailable cause=${t.javaClass.simpleName}:${t.message}")
             releaseQuietly(codec = codec)
             null
         }
@@ -469,53 +482,14 @@ internal object ScreenRecorder {
         return codec
     }
 
-    /**
-     * 录制专用的第二条虚拟屏：与截图那条互不影响，AUTO_MIRROR 保证内容就是当前屏幕。
-     *
-     * [callbackHandler] 不能省：`createVirtualDisplay` 一旦收到非空 callback，就会用
-     * `Handler.myThread()` 兜底，而工作线程是纯死循环、没有 Looper——框架当场
-     * `NullPointerException（Looper.mQueue 为 null）`，整条录制起不来（模拟器实测）。
-     * 截图那条之所以能传 null，是因为它压根不注册 callback。
-     */
-    private fun createDisplay(
-        projection: MediaProjection,
-        size: ScreenRecordingPolicy.EncoderSize,
-        densityDpi: Int,
-        surface: Surface,
-        callbackHandler: Handler
-    ): VirtualDisplay? = try {
-        projection.createVirtualDisplay(
-            "lingji-screen-record",
-            size.width, size.height, densityDpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            surface,
-            object : VirtualDisplay.Callback() {
-                override fun onPaused() { Log.i(TAG, "record-display onPaused") }
-                override fun onResumed() { Log.i(TAG, "record-display onResumed") }
-                override fun onStopped() { Log.w(TAG, "record-display onStopped") }
-            },
-            callbackHandler
-        ) ?: run {
-            Log.w(TAG, "createVirtualDisplay(record) returned null")
-            null
-        }
-    } catch (t: Throwable) {
-        Log.w(TAG, "createVirtualDisplay(record) failed", t)
-        null
-    }
-
     private fun releaseAll(handle: EncoderHandle?) {
         if (handle == null) return
-        runCatching { handle.display.release() }.onFailure { Log.w(TAG, "release record display failed", it) }
         runCatching { handle.output.closeMuxer() }.onFailure { Log.w(TAG, "close muxer failed", it) }
         runCatching { handle.codec.stop() }
         runCatching { handle.codec.release() }
-        releaseQuietly(surface = handle.inputSurface)
-        runCatching { handle.reader?.close() }
     }
 
-    private fun releaseQuietly(surface: Surface? = null, codec: MediaCodec? = null) {
-        runCatching { surface?.release() }
+    private fun releaseQuietly(codec: MediaCodec? = null) {
         runCatching { codec?.stop() }
         runCatching { codec?.release() }
     }
@@ -525,7 +499,6 @@ internal object ScreenRecorder {
         synchronized(gate) {
             if (token != sessionToken) return
             state = next
-            if (next == RecorderState.FINISHED) activeHandle = null
         }
     }
 
@@ -610,37 +583,37 @@ internal object ScreenRecorder {
 
     // ---------------------------------------------------------------- 内部类型
 
-    /** 编码器 + 虚拟屏 + 帧来源；除 resize 外只由工作线程持有。 */
+    /**
+     * 编码器 + 固定画布；除计数器外只由录制工作线程持有。
+     *
+     * 这里**没有任何显示、Surface 或 ImageReader**：统一链路后录制只是共享帧源的订阅者，
+     * 建显示这件事在类型上已经与本对象无关（见 [CaptureFrameHub]）。
+     *
+     * @param canvas 旋转适配用的复用画布：帧几何与编码几何不一致时，先把等比摆好的像素放这里，
+     *   再交给 [RgbaToI420.writeI420]。尺寸相等时它也走同一条路径，逻辑只有一支。
+     */
     private class EncoderHandle(
         val codec: MediaCodec,
-        val display: VirtualDisplay,
-        val inputSurface: Surface?,
-        val reader: ImageReader?,
         val stride: Int,
         val sliceHeight: Int,
-        space: InputDisplaySpace,
+        size: ScreenRecordingPolicy.EncoderSize,
         val output: RecordingOutput
     ) {
-        /** true = 首选路（零拷贝 input surface）；false = 降级路（自己转 I420）。 */
-        val surfaceInput: Boolean get() = inputSurface != null
+        val canvas: IntArray = IntArray(size.pixels)
+
+        /** 探针用：喂出去的帧、拿不到输入缓冲的次数、时间戳重复被丢的次数。 */
+        @Volatile
+        var framesQueued = 0L
 
         @Volatile
-        var sourceWidth = space.width
-            private set
+        var encoderStalls = 0L
 
         @Volatile
-        var sourceHeight = space.height
-            private set
+        var duplicated = 0L
 
+        /** MediaMuxer 要求样本时间严格递增，这里是最后一次成功入队的 PTS。 */
         @Volatile
-        var rotation = space.rotation
-            private set
-
-        fun updateSpace(width: Int, height: Int, rotation: Int) {
-            sourceWidth = width
-            sourceHeight = height
-            this.rotation = rotation
-        }
+        var lastQueuedPtsUs = -1L
     }
 
     /**

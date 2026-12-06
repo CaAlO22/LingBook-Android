@@ -86,9 +86,11 @@ class ScreenRecordingPolicyTest {
     @Test
     fun `上限就是一吉字节，不做时长上限也不切段`() {
         assertEquals(1_073_741_824L, ScreenRecordingPolicy.MAX_OUTPUT_BYTES)
-        assertFalse(
-            "换 surface 等于重建编码器，等于切段；规格明确禁止",
-            ScreenRecordingPolicy.shouldFollowCaptureRebuild()
+        // 统一链路后录制只是共享帧源的订阅者：采集换绑 Surface 时它跟着换来路，
+        // 编码几何与文件都不动，所以「继续写同一个文件」不再等于「切段」。
+        assertTrue(
+            "录制必须跟着那条唯一的显示走，绝不允许自己再建一条",
+            ScreenRecordingPolicy.followsSharedFrameSource()
         )
     }
 
@@ -146,18 +148,42 @@ class ScreenRecordingPolicyTest {
         assertEquals(0L, ScreenRecordingPolicy.i420FrameSize(640, -1))
     }
 
-    // ------------------------------------------------------------ 显示变化
+    // ------------------------------------------------------------ 帧几何与编码几何
+
+    /** 统一链路后不再给录制单独 resize 显示：编码几何钉死，尺寸对不上时自己判断要不要摆位。 */
+    @Test
+    fun `帧几何与编码几何一致时不重采样`() {
+        assertFalse(ScreenRecordingPolicy.needsFit(720, 1280, 720, 1280))
+        // 旋转把宽高对调了，必须摆位，否则整段画面都是躺着的
+        assertTrue(ScreenRecordingPolicy.needsFit(720, 1280, 1280, 720))
+        assertTrue(ScreenRecordingPolicy.needsFit(720, 1280, 720, 1282))
+    }
 
     @Test
-    fun `真实尺寸或旋转变化才需要 resize，dpi 变化不动录制`() {
-        // 旋转：宽高互换 + rotation 变
-        assertTrue(
-            ScreenRecordingPolicy.needsRecorderResize(720, 1280, 0, 1280, 720, 1)
-        )
-        // 只有旋转变了（模拟器转屏时宽高可能不变）也必须 resize，否则画面是躺着的
-        assertTrue(ScreenRecordingPolicy.needsRecorderResize(720, 1280, 0, 720, 1280, 1))
-        // 完全没变
-        assertFalse(ScreenRecordingPolicy.needsRecorderResize(720, 1280, 0, 720, 1280, 0))
+    fun `旋转后的帧等比居中摆进固定画布`() {
+        val fit = ScreenRecordingPolicy.fitForFrameSize(720, 1280, 1280, 720)
+        // 缩放比 = min(720/1280, 1280/720) = 0.5625 → 内容 720x405，上下各留黑边
+        assertEquals(720, fit.width)
+        assertEquals(405, fit.height)
+        assertEquals(0, fit.x)
+        assertEquals(437, fit.y)
+        assertTrue(fit.x >= 0 && fit.y >= 0)
+        assertTrue("内容不能溢出画布", fit.x + fit.width <= 720 && fit.y + fit.height <= 1280)
+        assertFalse("留了黑边就不算铺满", fit.covers(720, 1280))
+        // 尺寸一致时就是原样铺满，一条像素都不用重采样
+        assertTrue(ScreenRecordingPolicy.fitForFrameSize(720, 1280, 720, 1280).covers(720, 1280))
+    }
+
+    @Test
+    fun `非法尺寸退化成整块画布，由填充色兜底`() {
+        val noFrame = ScreenRecordingPolicy.fitForFrameSize(720, 1280, 0, 0)
+        assertEquals(0, noFrame.x)
+        assertEquals(0, noFrame.y)
+        assertEquals(720, noFrame.width)
+        assertEquals(1280, noFrame.height)
+        // 摆位不可能是负数或零内容，否则录制会写出一个纯色文件还以为在录
+        val tiny = ScreenRecordingPolicy.fitForFrameSize(4, 4, 1080, 2400)
+        assertTrue(tiny.width in 1..4 && tiny.height in 1..4)
     }
 
     @Test
