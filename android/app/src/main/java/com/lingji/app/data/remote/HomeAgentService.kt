@@ -1,6 +1,7 @@
 package com.lingji.app.data.remote
 
 import com.lingji.agent.loop.AgentCallbacks
+import com.lingji.agent.loop.AgentInterruption
 import com.lingji.agent.loop.AgentLoop
 import com.lingji.agent.loop.AgentRunConfig
 import com.lingji.agent.loop.AgentTurnSummary
@@ -57,8 +58,10 @@ class HomeAgentService @Inject constructor(
          * 值是本轮累计实测时长，所以流式途中和被打断时都能直接显示。
          */
         onThinkingElapsed: (Long) -> Unit = {},
-        /** 回合收尾的派生数据（思考用时 + 引用链接），在 onComplete / onError 之前回调。 */
-        onTurnSummary: (AgentTurnSummary) -> Unit = {}
+        /** 回合收尾的派生数据（思考用时 + 引用链接），在 onComplete / onInterrupted / onError 之前回调。 */
+        onTurnSummary: (AgentTurnSummary) -> Unit = {},
+        /** 被打断时交出已流出的半截正文，由 ViewModel 落库保留（见 shared AgentCallbacks.onInterrupted）。 */
+        onInterrupted: suspend (AgentInterruption) -> Unit = {}
     ) = withContext(Dispatchers.IO) {
         val settings = settingsRepository.getSettingsOnce()
         val prompts = AndroidPromptContext(
@@ -91,7 +94,8 @@ class HomeAgentService @Inject constructor(
                 onInterimText = onInterimText,
                 onAssessment = onAssessment,
                 onThinkingElapsed = onThinkingElapsed,
-                onTurnSummary = onTurnSummary
+                onTurnSummary = onTurnSummary,
+                onInterrupted = onInterrupted
             )
         )
     }
