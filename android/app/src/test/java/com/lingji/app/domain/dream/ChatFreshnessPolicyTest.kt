@@ -102,12 +102,12 @@ class ChatFreshnessPolicyTest {
     // ───────────── 反向排除：时间上下文不是 UTC 错位 ─────────────
 
     @Test
-    fun promptClockReportsLocalWallTimeNotUtc() {
-        // 与 DreamCoordinator.timeFormat 同款格式化：北京时间的早上必须渲染成 09:30，
-        // 不能是 01:30（那样才是「模型以为在凌晨」）。锁住这条，防止以后被换成 UTC 格式化。
+    fun promptDateReportsLocalDayNotUtc() {
+        // dream 现在只喂日期（运行钟点不再进提示词），但日期仍必须按本地时区取：
+        // 北京 04:30 的每日整理若按 UTC 取日会写成前一天，diary.date 校验当场失败。
         TimeZone.setDefault(TimeZone.getTimeZone("Asia/Shanghai"))
-        val format = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
-        assertEquals("2026-12-05 09:30", format.format(Date(at("2026-12-05T09:30"))))
+        val format = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
+        assertEquals("2026-12-05", format.format(Date(at("2026-12-05T04:30"))))
     }
 
     @Test

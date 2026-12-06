@@ -66,7 +66,7 @@ class DreamCoordinator @Inject constructor(
 ) {
     private val gson = Gson()
     private val dateFormat = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
-    private val timeFormat = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
+    // dream 侧不再准备 HH:mm 格式器：提示词只喂日期，运行钟点进上下文就会被写成日记素材（见 DreamPrompt.user）。
 
     suspend fun run(reason: String): DreamRunResult = executionGate.mutex.withLock {
         val settings = settingsRepository.getSettingsOnce()
@@ -126,7 +126,6 @@ class DreamCoordinator @Inject constructor(
         val context = if (dailyRun) buildDailyContext(today) else buildMemoryContext()
         val prompt = DreamPrompt.user(
             input = input,
-            nowText = timeFormat.format(Date(snapshotAt)),
             diaryDate = today,
             quota = quota,
             daily = dailyRun,
