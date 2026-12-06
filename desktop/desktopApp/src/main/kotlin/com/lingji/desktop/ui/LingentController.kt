@@ -8,6 +8,7 @@ import com.lingji.agent.llm.ImageContentPart
 import com.lingji.agent.llm.ImageUrl
 import com.lingji.agent.llm.TextContentPart
 import com.lingji.agent.loop.AgentCallbacks
+import com.lingji.agent.loop.AgentTurnSummary
 import com.lingji.agent.port.PromptContext
 import com.lingji.agent.port.PromptHabit
 import com.lingji.agent.port.WorkflowAssetStore
@@ -75,6 +76,8 @@ class LingentController(
         val running: Boolean = false,
         val stream: String = "",
         val reasoning: String = "",
+        /** 正在生成的这条回答已累计到的实测思考毫秒数（0 表示本轮没思考）。 */
+        val streamThinkingMs: Long = 0L,
         val progress: List<Pair<String, String>> = emptyList(),
         val error: String? = null,
         val permission: Permission? = null,
@@ -140,7 +143,7 @@ class LingentController(
         job?.cancel()
         approval?.cancel()
         approval = null
-        mutableState.update { it.copy(running = false, permission = null, stream = "", progress = emptyList()) }
+        mutableState.update { it.copy(running = false, permission = null, stream = "", streamThinkingMs = 0L, progress = emptyList()) }
     }
 
     fun newConversation() {
@@ -202,7 +205,7 @@ class LingentController(
         val text = current.draft.trim()
         val attached = current.attachments.toList()
         val token = ++generation
-        mutableState.update { it.copy(running = true, error = null, stream = "", reasoning = "", progress = emptyList()) }
+        mutableState.update { it.copy(running = true, error = null, stream = "", reasoning = "", streamThinkingMs = 0L, progress = emptyList()) }
         job = scope.launch {
             try {
                 val user = withContext(Dispatchers.IO) {
@@ -239,7 +242,7 @@ class LingentController(
 
     private fun launchBranch(config: AISettings, user: () -> DesktopMessage) {
         val token = ++generation
-        mutableState.update { it.copy(running = true, error = null, stream = "", reasoning = "", progress = emptyList()) }
+        mutableState.update { it.copy(running = true, error = null, stream = "", reasoning = "", streamThinkingMs = 0L, progress = emptyList()) }
         job = scope.launch {
             try {
                 val root = withContext(Dispatchers.IO) { user() }
@@ -295,6 +298,8 @@ class LingentController(
         val visible = mutableListOf<Pair<String, String>>()
         var answer: String? = null
         var failure: String? = null
+        // 共享层在 onComplete / onError 之前交出的回合派生数据（实测思考用时 + 引用链接）
+        var summary: AgentTurnSummary? = null
         val prompts = object : PromptContext {
             override val device = WindowsDeviceProfile()
             override suspend fun profile() = this@LingentController.profile()
@@ -347,6 +352,11 @@ class LingentController(
                         visible += "note" to text
                         if (generation == token) mutableState.update { it.copy(progress = visible.toList(), stream = "") }
                     },
+                    onThinkingElapsed = { millis ->
+                        // 流式途中就在刷，被打断时留下的就是最后一次实测值
+                        if (generation == token) mutableState.update { it.copy(streamThinkingMs = millis) }
+                    },
+                    onTurnSummary = { value -> summary = value },
                     onComplete = { answer = it },
                     onError = { failure = it },
                     onAssessment = { decision, reason, extra ->
@@ -360,10 +370,14 @@ class LingentController(
         failure?.let { throw IllegalStateException(it) }
         val completed = answer ?: error("模型未返回完整回答，请重试")
         withContext(Dispatchers.IO) {
-            repository.appendTurn(user.conversationId, turnParent(user), visible + ("assistant" to completed))
+            repository.appendTurn(
+                user.conversationId, turnParent(user), visible + ("assistant" to completed),
+                assistantCitationsJson = summary?.citationsJson,
+                assistantThinkingMs = summary?.thinkingMillis ?: 0L
+            )
         }
         if (generation == token) {
-            mutableState.update { it.copy(stream = "", progress = emptyList()) }
+            mutableState.update { it.copy(stream = "", streamThinkingMs = 0L, progress = emptyList()) }
             loadNow(user.conversationId)
         }
     }

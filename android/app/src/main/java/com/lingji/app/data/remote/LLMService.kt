@@ -3,6 +3,8 @@ package com.lingji.app.data.remote
 import com.google.gson.Gson
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
+import com.lingji.agent.llm.ChatAnnotation
+import com.lingji.agent.llm.ChatAnnotations
 import com.lingji.app.data.remote.models.ChatError
 import com.lingji.app.data.remote.models.ChatMessage
 import com.lingji.app.data.remote.models.ChatRequest
@@ -227,6 +229,8 @@ class LLMService @Inject constructor() {
         val reasoningBuilder = StringBuilder()
         // index -> [id, name, argumentsBuilder]
         val toolCallMap = mutableMapOf<Int, Array<Any?>>()
+        // 服务端联网（deepseek_web_search）的引用注解，只在最后一个 chunk 出现一次
+        val annotationList = mutableListOf<ChatAnnotation>()
 
         client.executeCancellable(request) { bridge, response ->
             if (!response.isSuccessful) {
@@ -289,6 +293,11 @@ class LLMService @Inject constructor() {
                             }
                         }
                     }
+
+                    // 原生联网的引用：官方文档说完整 annotations 只在带 finish_reason 的
+                    // 最后一个 chunk 的 delta 里出现一次，这里照单收下、由共享层判断怎么用。
+                    val annotations = delta.get("annotations")?.takeIf { it.isJsonArray }?.asJsonArray
+                    if (annotations != null) annotationList.addAll(ChatAnnotations.parse(annotations))
                 } catch (_: Exception) {
                 }
             }
@@ -311,7 +320,8 @@ class LLMService @Inject constructor() {
             role = "assistant",
             content = contentBuilder.toString(),
             reasoning_content = reasoningBuilder.toString().ifBlank { null },
-            tool_calls = toolCalls
+            tool_calls = toolCalls,
+            annotations = annotationList.ifEmpty { null }
         )
         ChatResponse(choices = listOf(Choice(message = message)))
     }

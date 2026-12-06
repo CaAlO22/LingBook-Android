@@ -14,6 +14,7 @@ import com.lingji.agent.port.AgentLlm
 import com.lingji.agent.port.PromptContext
 import com.lingji.agent.port.ToolProvider
 import com.lingji.agent.prompt.SystemPromptBuilder
+import com.lingji.agent.search.WebCitations
 import kotlinx.coroutines.CancellationException
 
 /** 一次 agent 运行的行为开关：单笔记与首页两条链路的差异都收敛在这里。 */
@@ -40,7 +41,20 @@ class AgentCallbacks(
     val onError: (String) -> Unit = {},
     val onAgentMessages: (List<ChatMessage>) -> Unit = {},
     val onInterimText: (String) -> Unit = {},
-    val onAssessment: (decision: String, reason: String, extraSteps: Int) -> Unit = { _, _, _ -> }
+    val onAssessment: (decision: String, reason: String, extraSteps: Int) -> Unit = { _, _, _ -> },
+    /**
+     * 思考用时（毫秒）刷新：每个推理增量到达时、以及每个推理段闭合时各给一次。
+     *
+     * 值是本轮累计的实测时长（含仍在进行的那一段），所以流式途中、被打断时都能直接展示，
+     * 不需要平台自己掐表。没开启思考的轮次一次都不会回调。
+     */
+    val onThinkingElapsed: (Long) -> Unit = {},
+    /**
+     * 回合收尾的可展示派生数据（思考用时 + 引用链接）。
+     *
+     * 在 [onComplete] / [onError] 之前回调，平台把它暂存起来再落库与渲染。
+     */
+    val onTurnSummary: (AgentTurnSummary) -> Unit = {}
 )
 
 /**
@@ -52,7 +66,9 @@ class AgentCallbacks(
 class AgentLoop(
     private val llm: AgentLlm,
     private val prompts: PromptContext,
-    private val images: ImageStore
+    private val images: ImageStore,
+    /** 思考用时的时钟；默认单调钟，单测注入假钟以得到确定时长。 */
+    private val nanoClock: () -> Long = System::nanoTime
 ) {
     private val gson = Gson()
 
@@ -64,6 +80,20 @@ class AgentLoop(
         config: AgentRunConfig,
         callbacks: AgentCallbacks
     ) {
+        // 本轮的思考计时与搜索引用都在这里记账，收尾时交给平台落库与展示。
+        val trace = AgentTurnTrace(nanoClock)
+        // 包住平台的两个流式回调：推理增量开段、正文增量收段，比等整条响应结束更准。
+        val onToken: (String) -> Unit = { delta ->
+            if (trace.noteAnswerDelta(delta) && trace.hasReasoning()) {
+                callbacks.onThinkingElapsed(trace.elapsedMillis())
+            }
+            callbacks.onToken(delta)
+        }
+        val onReasoning: (String) -> Unit = { delta ->
+            trace.noteReasoningDelta(delta)
+            callbacks.onReasoning(delta)
+            if (trace.hasReasoning()) callbacks.onThinkingElapsed(trace.elapsedMillis())
+        }
         try {
             // 子代理可用时追加 subagent 工具
             val toolSchemas = tools.schemas()
@@ -124,8 +154,16 @@ class AgentLoop(
 
             while (budget > 0) {
                 total++
-                val response = llm.streamChat(messages, schemas, callbacks.onToken, callbacks.onReasoning)
+                val response = llm.streamChat(messages, schemas, onToken, onReasoning)
+                // 这一轮的流已经吐完，不可能还在推理；把在途段闭合，避免把工具执行
+                // 与网络等待的时间算进思考用时。
+                if (trace.closeSegment() && trace.hasReasoning()) {
+                    callbacks.onThinkingElapsed(trace.elapsedMillis())
+                }
                 val message = response.choices?.firstOrNull()?.message
+                // 路径一（服务端联网）的引用随最后一个 chunk 一起到达，只在这里入账。
+                // 工具循环的中间响应一般没有 annotations，空列表不改变账本。
+                trace.noteModelCitations(WebCitations.fromAnnotations(message?.annotations))
 
                 val toolCalls = message?.tool_calls
                 if (toolCalls.isNullOrEmpty()) {
@@ -140,6 +178,7 @@ class AgentLoop(
                         )
                     )
                     callbacks.onAgentMessages(messages.toList())
+                    callbacks.onTurnSummary(trace.summary(cleaned))
                     callbacks.onComplete(cleaned)
                     return
                 }
@@ -192,6 +231,8 @@ class AgentLoop(
                     } else {
                         tools.executeTool(toolName, params)
                     }
+                    // 引用来源在共享层就记下来：两端只需要落库与渲染，不必各自解析工具文本。
+                    trace.noteToolResult(toolName, result)
                     callbacks.onToolCall(toolName, argsString, result)
                     messages.add(ChatMessage(role = "tool", content = result, toolCallId = tc.id))
                     if (toolVision) {
@@ -223,10 +264,14 @@ class AgentLoop(
             val fallback = "已达到最大工具调用次数限制，请尝试简化请求。"
             callbacks.onAgentMessages(messages.toList())
             callbacks.onToken(fallback)
+            callbacks.onTurnSummary(trace.summary(fallback))
             callbacks.onComplete(fallback)
         } catch (e: CancellationException) {
+            // 被打断：不落库，但把已实测到的思考用时闭合在这条抛出路径上，
+            // 平台此刻手上的 onThinkingElapsed 就是最后一次刷新值，继续显示是准的。
             throw e
         } catch (e: Exception) {
+            callbacks.onTurnSummary(trace.summary(null))
             callbacks.onError(e.message ?: "Agent 执行失败")
         }
     }

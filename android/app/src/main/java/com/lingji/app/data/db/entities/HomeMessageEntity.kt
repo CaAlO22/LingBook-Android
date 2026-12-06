@@ -33,5 +33,12 @@ data class HomeMessageEntity(
     /** 跨 dream 稳定事件键，用于内容去重；普通消息为 null。 */
     val event_key: String? = null,
     /** 设备级已读时间，不参与云同步。 */
-    @ColumnInfo(defaultValue = "0") val read_at: Long = 0
+    @ColumnInfo(defaultValue = "0") val read_at: Long = 0,
+    /**
+     * 本轮 `web_search` 被回答引用到的链接（共享层 `WebCitations.encode` 的 JSON）。
+     * 没搜索或没有可信链接时为 null，与旧数据同形；界面据此不显示引用段。
+     */
+    val citations_json: String? = null,
+    /** 本轮实测的思考毫秒数（共享层 AgentTurnTrace）；未开启思考为 0，界面不显示这一行。 */
+    @ColumnInfo(defaultValue = "0") val thinking_ms: Long = 0
 )

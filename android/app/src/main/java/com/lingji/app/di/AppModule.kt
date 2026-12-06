@@ -60,7 +60,8 @@ object AppModule {
                 LingjiDatabase.MIGRATION_34_35,
                 LingjiDatabase.MIGRATION_35_36,
                 LingjiDatabase.migration36To37(context),
-                LingjiDatabase.MIGRATION_37_38
+                LingjiDatabase.MIGRATION_37_38,
+                LingjiDatabase.MIGRATION_38_39
             )
             // 信息岛：这里原先挂了一个 onOpen 回调，把 length(content) > 1200000 的页面整行
             // 置空来规避 CursorWindow 超限。那是静默删用户正文的做法（正文一旦超限，下次开库

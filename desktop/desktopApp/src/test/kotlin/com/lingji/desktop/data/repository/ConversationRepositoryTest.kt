@@ -2,6 +2,8 @@ package com.lingji.desktop.data.repository
 
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import com.lingji.agent.search.WebCitation
+import com.lingji.agent.search.WebCitations
 import com.lingji.agent.workflow.WorkflowCompletionReport
 import com.lingji.core.sync.SyncRow
 import com.lingji.core.sync.SyncTombstone
@@ -62,6 +64,53 @@ class ConversationRepositoryTest {
         assertEquals(toolCalls, JsonParser.parseString(json).asJsonObject["tool_calls_json"].asString)
         assertNull(repo.conversation("missing"))
         assertEquals(emptyList(), repo.messages("missing"))
+    }
+
+    /**
+     * 引用链接与思考用时随消息一起持久化。
+     *
+     * JSON 键名刻意与安卓 Room 实体字段同名（citations_json / thinking_ms），
+     * 云端同步过去的行两端都能直接读出来，不需要额外映射。
+     */
+    @Test
+    fun `citations and thinking time round trip through the message json`() {
+        val conv = repo.create("引用")
+        val user = repo.append(conv.id, "user", "查一下", null)
+        val links = listOf(
+            WebCitation("来源一", "https://one.example/a", 1),
+            WebCitation("来源二", "https://two.example/b", 2)
+        )
+        val turn = repo.appendTurn(
+            conv.id, user.id,
+            listOf("tool" to "搜索结果", "assistant" to "回答 [1]"),
+            assistantCitationsJson = WebCitations.encode(links),
+            assistantThinkingMs = 4_200L
+        )
+        // 回合中途的工具行不带这两项，只有末条回答带
+        assertEquals(emptyList(), turn.first().citations)
+        assertEquals(0L, turn.first().thinkingMs)
+        assertEquals(links, turn.last().citations)
+        assertEquals(4_200L, turn.last().thinkingMs)
+
+        restart()
+        assertEquals(links, repo.messages(conv.id).last().citations)
+        assertEquals(4_200L, repo.messages(conv.id).last().thinkingMs)
+
+        val single = repo.append(
+            conv.id, "assistant", "另一条回答", user.id,
+            citationsJson = WebCitations.encode(links.take(1)), thinkingMs = 900L
+        )
+        assertEquals(links.take(1), repo.messages(conv.id).first { it.id == single.id }.citations)
+        val json = JsonParser.parseString(raw("home_messages", single.id)!!.second).asJsonObject
+        assertEquals(900L, json["thinking_ms"].asLong)
+        assertEquals(links.first().url, WebCitations.decode(json["citations_json"].asString).first().url)
+
+        // 没搜索的普通回答与旧数据同形：不写这两项，读回来是空/0
+        val plain = repo.append(conv.id, "assistant", "普通回答", user.id)
+        restart()
+        val reloaded = repo.messages(conv.id).first { it.id == plain.id }
+        assertEquals(emptyList(), reloaded.citations)
+        assertEquals(0L, reloaded.thinkingMs)
     }
 
     @Test

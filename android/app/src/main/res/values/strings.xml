@@ -487,6 +487,11 @@
     <string name="msg_edit_images_kept">原消息中的图片将自动保留</string>
     <string name="msg_delete_confirm">删除这条消息及其后续回复？此操作不可恢复。</string>
     <string name="msg_retry_tools_hint">该回合执行过工具操作。重新生成不会撤销已执行的操作（如已创建的笔记），且可能重复执行。</string>
+    <!-- 回答气泡的派生信息：思考用时（共享层实测）与引用来源 -->
+    <string name="chat_thinking_seconds">思考 %1$d 秒</string>
+    <string name="chat_thinking_under_one_second">思考不到 1 秒</string>
+    <string name="chat_citations_title">引用来源</string>
+    <string name="chat_citations_open_failed">没有可以打开链接的应用</string>
     <string name="msg_select_text">选取文本</string>
     <!-- 内联 HTML 图示 -->
     <string name="html_visual_loading">正在生成图示…</string>

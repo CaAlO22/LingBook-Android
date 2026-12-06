@@ -14,23 +14,30 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.lingji.agent.loop.Thinking
+import com.lingji.agent.loop.ThinkingSeconds
+import com.lingji.agent.search.WebCitation
+import com.lingji.agent.search.WebCitations
 import com.lingji.desktop.data.repository.ConversationRepository
 import com.lingji.desktop.data.repository.DesktopMessage
 import com.lingji.desktop.markdown.MarkdownView
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.awt.Desktop
 import java.awt.Rectangle
 import java.awt.Robot
 import java.awt.Toolkit
 import java.awt.Window
 import java.awt.datatransfer.StringSelection
 import java.io.File
+import java.net.URI
 import java.text.SimpleDateFormat
 import java.util.Date
 import javax.swing.JFileChooser
@@ -57,6 +64,13 @@ fun LingentScreen(
             try { controller.attach(withContext(Dispatchers.IO) { load() }) }
             catch (e: kotlinx.coroutines.CancellationException) { throw e }
             catch (e: Exception) { controller.reportError(e.message ?: "图片读取失败") }
+        }
+    }
+
+    fun openUrl(url: String) {
+        scope.launch {
+            withContext(Dispatchers.IO) { runCatching { openExternalUrl(url) } }
+                .onFailure { controller.reportError(it.message ?: "打开链接失败") }
         }
     }
 
@@ -123,7 +137,8 @@ fun LingentScreen(
                             val siblings = ConversationRepository.siblings(state.allMessages, message.id)
                             val start = if (message.role == "user") message else ConversationRepository.turnStart(state.allMessages, message.id)
                             val version = siblings.indexOfFirst { it.id == start?.id }
-                            MessageCard(message.role, message.content, dateFormat.format(Date(message.timestamp))) {
+                            MessageCard(message.role, message.content, dateFormat.format(Date(message.timestamp)),
+                                thinkingMs = message.thinkingMs, citations = message.citations, onOpen = { openUrl(it) }) {
                                 if (message.role == "user") TextButton(enabled = !state.running, onClick = {
                                     editing = message to LingentController.textOnly(message.content)
                                 }) { Text("编辑") }
@@ -146,12 +161,13 @@ fun LingentScreen(
                         if (state.reasoning.isNotEmpty()) item {
                             Surface(color = PaperDeep, shape = RoundedCornerShape(12.dp)) {
                                 Column(Modifier.padding(14.dp)) {
-                                    Text("思考过程", color = Accent, fontWeight = FontWeight.Medium)
+                                    // 已实测到的思考用时直接挂在标题上，思考途中就在刷新
+                                    Text(thinkingCardTitle(state.streamThinkingMs), color = Accent, fontWeight = FontWeight.Medium)
                                     SelectionContainer { Text(state.reasoning, color = InkSoft, fontSize = 13.sp) }
                                 }
                             }
                         }
-                        if (state.stream.isNotEmpty()) item { MessageCard("assistant", state.stream, "生成中") }
+                        if (state.stream.isNotEmpty()) item { MessageCard("assistant", state.stream, "生成中", thinkingMs = state.streamThinkingMs, onOpen = { openUrl(it) }) }
                         if (state.running) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
                     }
                 }
@@ -216,15 +232,80 @@ fun LingentScreen(
 }
 
 @Composable
-private fun MessageCard(role: String, content: String, time: String, actions: @Composable RowScope.() -> Unit = {}) {
+private fun MessageCard(
+    role: String,
+    content: String,
+    time: String,
+    /** 本轮实测思考毫秒数（0 = 没开启思考，不显示这一行）。 */
+    thinkingMs: Long = 0L,
+    /** 本轮 web_search 被引用到的链接（空 = 不显示引用段）。 */
+    citations: List<WebCitation> = emptyList(),
+    onOpen: (String) -> Unit = {},
+    actions: @Composable RowScope.() -> Unit = {},
+) {
     Surface(color = if (role == "user") AccentSoft else CardWhite, shape = RoundedCornerShape(14.dp),
         modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp)) {
             Text("${when (role) { "user" -> "你"; "tool" -> "工具调用"; "system" -> "系统"; else -> "Lingent" }} · $time", color = InkSoft, fontSize = 11.sp)
             Spacer(Modifier.height(6.dp))
+            // 思考用时在正文之前；取值与四舍五入口径都在共享层，与安卓一致
+            ThinkingLine(thinkingMs)
             SelectionContainer { MarkdownView(LingentController.textOnly(content), scrollable = false) }
             LingentController.imageUris(content).forEach { ChatImage(it) }
+            if (citations.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                Text("引用来源", color = InkSoft, fontSize = 11.sp)
+                Spacer(Modifier.height(2.dp))
+                citations.forEach { citation ->
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(PaperDeep)
+                            .clickable { onOpen(citation.url) }
+                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                    ) {
+                        Text(
+                            "${citation.index}. ${citation.title.ifBlank { citation.url }}",
+                            color = Accent,
+                            fontSize = 12.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            WebCitations.displayHost(citation.url),
+                            color = InkSoft,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
             Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically, content = actions)
         }
     }
+}
+
+/** 「思考 xx 秒」一行；没有实测到思考（0 毫秒）时整行不渲染。 */
+@Composable
+private fun ThinkingLine(millis: Long) {
+    val label = ThinkingSeconds.label(millis) ?: return
+    Text(label, color = InkSoft, fontSize = 11.sp)
+    Spacer(Modifier.height(6.dp))
+}
+
+/** 运行中的「思考过程」卡片标题：附上同一份实测用时，避免出现两种计时口径。 */
+private fun thinkingCardTitle(millis: Long): String = when (val thinking = ThinkingSeconds.display(millis)) {
+    null -> "思考过程"
+    Thinking.UnderOneSecond -> "思考过程 · 不到 1 秒"
+    is Thinking.Seconds -> "思考过程 · ${thinking.seconds} 秒"
+}
+
+/** 用系统默认浏览器打开引用链接（不走 WindowsExecutor.openUrl，那条路会强制拉起 Chrome 代理档）。 */
+private fun openExternalUrl(url: String) {
+    if (!Desktop.isDesktopSupported()) error("当前系统不支持打开外部链接")
+    val desktop = Desktop.getDesktop()
+    if (!desktop.isSupported(Desktop.Action.BROWSE)) error("当前系统不支持打开外部链接")
+    desktop.browse(URI(url))
 }
