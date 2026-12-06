@@ -117,7 +117,7 @@ class AgentLoop(
 
             val systemPrompt = SystemPromptBuilder.build(
                 scope = config.scope,
-                profile = prompts.profile(),
+                memories = prompts.memories(),
                 assistantEnabled = hasAssistant,
                 workflows = if (config.includeWorkflowPrompt) prompts.workflows() else emptyList(),
                 diarySummaries = prompts.diaries(),

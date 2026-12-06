@@ -11,6 +11,9 @@ interface ProfileClueDao {
     @Query("SELECT * FROM profile_clues WHERE status = 'PENDING' ORDER BY createdAt DESC")
     suspend fun getPending(): List<ProfileClueEntity>
 
+    @Query("SELECT * FROM profile_clues WHERE id = :id")
+    suspend fun getById(id: String): ProfileClueEntity?
+
     @Query("SELECT COUNT(*) FROM profile_clues WHERE content = :content AND status = 'PENDING'")
     suspend fun countPendingByContent(content: String): Int
 

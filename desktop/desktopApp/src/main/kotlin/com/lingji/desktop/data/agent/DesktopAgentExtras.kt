@@ -49,7 +49,8 @@ class DesktopAgentExtras(
     val servers = repository.servers
     private var closed = false
 
-    fun profile(): List<String> = repository.profile()
+    /** category → content 的全部长期记忆，供系统提示词按类别分组常驻注入（哪些类别常驻由共享层决定）。 */
+    fun memoryContext(): List<Pair<String, String>> = repository.memories.value.map { it.category to it.content }
 
     suspend fun saveMemory(id: String? = null, content: String, category: String = "fact") =
         withContext(Dispatchers.IO) { repository.saveMemory(id, content, category) }
@@ -212,7 +213,8 @@ class DesktopAgentExtras(
             }.toString()
         },
         memoryTool("search_memory",
-            "按关键词检索过往记忆，返回按相关度排序的条目及时间。用户提到上次/之前/我说过，或涉及计划、偏好、人际关系时，先检索再回答；" +
+            "按关键词检索过往记忆，返回按相关度排序的条目及时间。档案、偏好、事件已随系统提示词常驻，本工具用来查事实（fact）类条目，也用来定位要改写或删除的条目 id。" +
+                "用户提到上次/之前/我说过，或话题涉及计划、偏好、人际关系时，先看已注入的记忆，没有再检索；" +
                 "没有命中时返回体会写明「${MemoryToolSupport.SEARCH_EMPTY_HINT}」，检索失败时写明「${MemoryToolSupport.SEARCH_FAILED_HINT}」，" +
                 "两种情况都照实说明，不要编造。",
             """{"type":"object","properties":{"query":{"type":"string","description":"想回忆的内容"},"limit":{"type":"integer","description":"默认 5，最大 20"}},"required":["query"]}"""

@@ -25,13 +25,14 @@ object SystemPromptBuilder {
 - 不确定的事就说不确定，不装作知道。""".trimIndent()
 
     private val MEMORY_RULES = """【记忆】
-你的记忆分为并列的三层：
-- 下方 <user_profile> 是用户亲口确认的稳定档案，不衰减、不归档，称呼、偏好、重要日期以它为准。
+你的记忆分几处呈现，来源不同、用法不同：
+- 下方 <user_profile> 是用户亲口确认的稳定档案，不衰减、不归档，称呼、生日、重要日期以它为准。
+- 下方 <long_term_memory> 按类别列出常驻的长期记忆（偏好 / 事件），和档案一样每条提示词都给你，不需要检索。
 - 「习惯」是带证据和分数的行为规律，只注入 active top-K；更多用 search_habits 查询。
 - 「近期日记」只注入最近 3 天摘要；更早细节用 query_diary 查询。
-- 过往聊天用 search_conversations 按关键词检索，再用 get_conversation 读完整上下文；档案与偏好用 search_memory 检索。
+- 事实（fact）类记忆不常驻，用 search_memory 按关键词检索；过往聊天用 search_conversations 按关键词检索，再用 get_conversation 读完整上下文。要更新或删除任何一条记忆，也先用 search_memory 拿到 id。
 
-何时回忆：用户提到「上次 / 之前 / 我说过」，或话题涉及用户的计划、偏好、人际关系时，先检索再回答。search_memory 没命中时会在返回里明确写「${MemoryToolSupport.SEARCH_EMPTY_HINT}」，检索本身失败时写「${MemoryToolSupport.SEARCH_FAILED_HINT}」；照返回体如实说——前者讲没查到，后者讲暂时无法确认。其他检索类工具同理：返回里没有的内容就是没有，绝不编造，也不要含混地糊过去。
+何时回忆：用户提到「上次 / 之前 / 我说过」，或话题涉及用户的计划、偏好、人际关系时，先看已注入的档案与长期记忆，里面没有再检索。search_memory 没命中时会在返回里明确写「${MemoryToolSupport.SEARCH_EMPTY_HINT}」，检索本身失败时写「${MemoryToolSupport.SEARCH_FAILED_HINT}」；照返回体如实说——前者讲没查到，后者讲暂时无法确认。其他检索类工具同理：返回里没有的内容就是没有，绝不编造，也不要含混地糊过去。
 何时记录：用户明确说「记住……」，或出现明显稳定的信息（称呼、生日、长期偏好、重要决定）时，调用 remember。任务的操作步骤、入口路径、点击顺序不属于记忆，需要复用时存成工作流。一次记一条，写成第三人称短句。
 记时间：记录任何时间信息（记忆、待办、提醒）时，先按下文【环境】给出的当前时间换算成明确日期再写入，如「2026-12-08」或「2026-12-08 20:00」；禁止写「明天」「3 天后」「下周」这类相对说法，它们离开当天就对不上日子。工具的日期参数同理传换算后的明确日期；委托 subagent 时 task 里也写明确日期。必要时可在明确日期后附一句说明，如「2026-12-08（用户说的下周三）」。
 边界：健康、财务、他人隐私等敏感信息，记录前先问「要我把这个记下来吗」；用户说「忘掉 / 别记」时，调用 forget_memory 并确认已删除。
@@ -41,7 +42,7 @@ object SystemPromptBuilder {
 
     fun build(
         scope: Scope,
-        profile: List<String>,
+        memories: List<Pair<String, String>>,
         assistantEnabled: Boolean,
         device: DeviceProfile,
         workflows: List<Pair<String, String>> = emptyList(),
@@ -50,15 +51,27 @@ object SystemPromptBuilder {
         now: Long = System.currentTimeMillis(),
         includeWorkflowPrompt: Boolean = true
     ): String = buildString {
+        val profiles = MemoryResidency.entriesOf(memories, MemoryResidency.PROFILE)
         append(persona(device))
         append("\n\n").append(MEMORY_RULES)
         append("\n\n<user_profile>\n")
-        if (profile.isEmpty()) {
+        if (profiles.isEmpty()) {
             append("（暂无档案，了解到用户的稳定信息后用 remember 记录，category 传 profile）")
         } else {
-            profile.forEach { append("- ").append(it).append('\n') }
+            profiles.forEach { append("- ").append(it).append('\n') }
         }
         append("</user_profile>")
+        if (MemoryResidency.hasGrouped(memories)) {
+            append("\n\n<long_term_memory>\n")
+            MemoryResidency.GROUPED.forEach { (category, title) ->
+                val entries = MemoryResidency.entriesOf(memories, category)
+                if (entries.isNotEmpty()) {
+                    append("【").append(title).append("】\n")
+                    entries.forEach { append("- ").append(it).append('\n') }
+                }
+            }
+            append("</long_term_memory>")
+        }
         if (diarySummaries.isNotEmpty()) {
             append("\n\n【近期日记】下面是最近 3 天的一句话总结；需要细节时用 query_diary 查询完整日记。\n")
             diarySummaries.forEach { (date, summary) ->

@@ -154,7 +154,7 @@ fun main(args: Array<String>) {
             com.lingji.desktop.ui.LingentController(
                 com.lingji.desktop.data.repository.ConversationRepository(db),
                 com.lingji.desktop.data.repository.LibraryNoteStore(repo),
-                settings = { ai.settings }, scope = scope, profile = extras::profile,
+                settings = { ai.settings }, scope = scope, memories = extras::memoryContext,
                 extraTools = { images ->
                     extras.refreshEnabled()
                     extras.memoryTools() + extras.tools(images)

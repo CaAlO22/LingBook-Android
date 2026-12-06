@@ -24,7 +24,7 @@ class DesktopSystemPromptTimeTest {
     fun globalPromptStillCarriesCurrentTime() {
         val prompt = SystemPromptBuilder.build(
             scope = SystemPromptBuilder.Scope.GLOBAL,
-            profile = listOf("用户叫小林"),
+            memories = listOf("profile" to "用户叫小林"),
             assistantEnabled = false,
             device = WindowsDeviceProfile(),
             now = runAt

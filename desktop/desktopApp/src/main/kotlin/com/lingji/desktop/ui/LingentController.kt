@@ -60,7 +60,7 @@ class LingentController(
     private val notes: DesktopNoteStore,
     private val settings: () -> AISettings,
     private val scope: CoroutineScope,
-    private val profile: suspend () -> List<String> = { emptyList() },
+    private val memories: suspend () -> List<Pair<String, String>> = { emptyList() },
     private val extraTools: suspend (ImageStore) -> List<Tool> = { emptyList() },
     private val workflowSupport: LingentWorkflowSupport? = null,
 ) {
@@ -302,7 +302,7 @@ class LingentController(
         var summary: AgentTurnSummary? = null
         val prompts = object : PromptContext {
             override val device = WindowsDeviceProfile()
-            override suspend fun profile() = this@LingentController.profile()
+            override suspend fun memories() = this@LingentController.memories()
             override suspend fun diaries(): List<Pair<String, String>> = emptyList()
             override suspend fun habits(): List<PromptHabit> = emptyList()
             override suspend fun workflows(): List<Pair<String, String>> = runCatching {

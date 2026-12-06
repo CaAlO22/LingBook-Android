@@ -15,7 +15,7 @@ class MemoryPromptRuleTest {
 
     private fun prompt(scope: SystemPromptBuilder.Scope) = SystemPromptBuilder.build(
         scope = scope,
-        profile = emptyList(),
+        memories = emptyList(),
         assistantEnabled = false,
         device = WindowsDeviceProfile(),
         now = 0L

@@ -774,7 +774,7 @@ class AgentTurnTraceTest {
 
     private object FakePromptContext : PromptContext {
         override val device = FakeDeviceProfile
-        override suspend fun profile(): List<String> = emptyList()
+        override suspend fun memories(): List<Pair<String, String>> = emptyList()
         override suspend fun diaries(): List<Pair<String, String>> = emptyList()
         override suspend fun habits(): List<PromptHabit> = emptyList()
         override suspend fun workflows(): List<Pair<String, String>> = emptyList()

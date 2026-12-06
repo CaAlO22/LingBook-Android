@@ -107,7 +107,7 @@ class DesktopFolderVisibilityTest {
     fun globalPrompt_pointsAtFolderTool() {
         val prompt = SystemPromptBuilder.build(
             scope = SystemPromptBuilder.Scope.GLOBAL,
-            profile = emptyList(),
+            memories = emptyList(),
             assistantEnabled = false,
             device = WindowsDeviceProfile(),
             now = 0L
@@ -120,7 +120,7 @@ class DesktopFolderVisibilityTest {
     fun singleNotePrompt_doesNotAdvertiseFolderTool() {
         val prompt = SystemPromptBuilder.build(
             scope = SystemPromptBuilder.Scope.SINGLE_NOTE,
-            profile = emptyList(),
+            memories = emptyList(),
             assistantEnabled = false,
             device = WindowsDeviceProfile(),
             now = 0L

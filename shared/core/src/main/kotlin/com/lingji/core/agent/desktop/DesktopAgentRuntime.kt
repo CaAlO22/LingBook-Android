@@ -79,7 +79,7 @@ class WindowsDeviceProfile : DeviceProfile {
 
 /** 桌面当前没有记忆/日记/习惯/工作流存储：提示词只带设备规则与用户档案占位。 */
 class DesktopPromptContext(override val device: DeviceProfile) : PromptContext {
-    override suspend fun profile(): List<String> = emptyList()
+    override suspend fun memories(): List<Pair<String, String>> = emptyList()
     override suspend fun diaries(): List<Pair<String, String>> = emptyList()
     override suspend fun habits(): List<PromptHabit> = emptyList()
     override suspend fun workflows(): List<Pair<String, String>> = emptyList()

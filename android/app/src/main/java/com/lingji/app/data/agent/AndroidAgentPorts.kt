@@ -50,7 +50,6 @@ import com.lingji.app.domain.model.toAISettings
 import com.lingji.app.domain.provider.ProviderRegistry
 import com.lingji.app.domain.tool.ScopedToolRegistry
 import com.lingji.app.domain.tool.ToolRegistry
-import com.lingji.app.domain.tool.memory.MemoryTools
 import java.util.UUID
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
@@ -439,8 +438,8 @@ class AndroidPromptContext(
     override val device: DeviceProfile
 ) : PromptContext {
 
-    override suspend fun profile(): List<String> =
-        agentMemoryDao.getByCategoryOnce(MemoryTools.PROFILE_CATEGORY).map { it.content }
+    override suspend fun memories(): List<Pair<String, String>> =
+        agentMemoryDao.getAllOnce().map { it.category to it.content }
 
     override suspend fun diaries(): List<Pair<String, String>> =
         diaryDao.getRecent(3)

@@ -40,7 +40,6 @@ class AgentExtrasRepositoryTest {
             val loaded = AgentExtrasRepository(reopened)
             assertEquals(listOf(updated), loaded.memories.value)
             assertEquals(listOf(updatedServer), loaded.servers.value)
-            assertEquals(listOf(updated.content), loaded.profile())
             // 同库再次构造必须幂等，不清空任何数据。
             assertEquals(loaded.memories.value, AgentExtrasRepository(reopened).memories.value)
             reopened.read { c -> c.createStatement().use { st ->
@@ -80,7 +79,7 @@ class AgentExtrasRepositoryTest {
             val moved = repository.saveMemory(original.memory.id, "用户爱猫，移到事实", "fact")
             assertEquals(1, moved.evicted)
             assertTrue(repository.memories.value.any { it.id == original.memory.id && it.category == "fact" })
-            assertEquals(20, repository.profile().size)
+            assertEquals(20, repository.memories.value.count { it.category == "profile" })
         } finally { db.close() }
     }
 
@@ -107,14 +106,14 @@ class AgentExtrasRepositoryTest {
             assertEquals(setOf("remember", "search_memory", "forget_memory"), tools.keys)
             val remembered = JsonParser.parseString(tools.getValue("remember").execute(json("content" to "用户的猫叫团子", "category" to "profile"))).asJsonObject
             val id = remembered.get("id").asString
-            assertEquals(listOf("用户的猫叫团子"), extras.profile())
+            assertEquals(listOf("profile" to "用户的猫叫团子"), extras.memoryContext())
             val result = JsonParser.parseString(tools.getValue("search_memory").execute(json("query" to "团子"))).asJsonObject
             assertEquals(id, result.getAsJsonArray("results")[0].asJsonObject.get("id").asString)
             assertNotNull(remembered.get("created_at"))
             assertTrue(tools.getValue("remember").execute(json("content" to "bad", "category" to "invalid")).contains("INVALID_PARAMETER"))
             assertTrue(tools.getValue("remember").execute(JsonObject()).contains("MISSING_PARAMETER"))
             assertTrue(tools.getValue("forget_memory").execute(json("id" to id)).contains("\"deleted\":true"))
-            assertTrue(extras.profile().isEmpty())
+            assertTrue(extras.memoryContext().isEmpty())
             assertTrue(tools.getValue("forget_memory").execute(json("id" to id)).contains("OBJECT_NOT_FOUND"))
         } finally { extras.close(); db.close() }
     }

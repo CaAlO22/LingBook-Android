@@ -7,6 +7,7 @@ import com.lingji.app.data.db.dao.AgentMemoryDao
 import com.lingji.app.data.db.dao.AgentNoticeDao
 import com.lingji.app.data.db.dao.DiaryDao
 import com.lingji.app.data.db.dao.HabitDao
+import com.lingji.app.data.db.dao.ProfileClueDao
 import com.lingji.app.data.db.dao.HomeChatDao
 import com.lingji.app.data.db.dao.SubjectSummaryDao
 import com.lingji.app.data.db.dao.WorkflowDao
@@ -29,6 +30,7 @@ import com.lingji.app.domain.tool.image.ImageTools
 import com.lingji.app.domain.tool.memory.DiaryTools
 import com.lingji.app.domain.tool.memory.HabitTools
 import com.lingji.app.domain.tool.memory.MemoryTools
+import com.lingji.app.domain.tool.memory.ProfileClueTools
 import com.lingji.app.domain.tool.note.NoteTools
 import com.lingji.app.domain.tool.notice.NoticeTools
 import com.lingji.app.domain.tool.page.PageTools
@@ -57,6 +59,7 @@ class ToolRegistry @Inject constructor(
     indexService: IndexService,
     conversationImageStore: ConversationImageStore,
     agentMemoryDao: AgentMemoryDao,
+    profileClueDao: ProfileClueDao,
     agentNoticeDao: AgentNoticeDao,
     noticeScheduler: NoticeScheduler,
     screenCaptureManager: ScreenCaptureManager,
@@ -87,6 +90,8 @@ class ToolRegistry @Inject constructor(
         addAll(ImageTools.create(subjectRepository, conversationImageStore))
         addAll(SearchTools.create(subjectRepository, llmService, settingsRepository, subjectSummaryDao, indexService))
         addAll(MemoryTools.create(agentMemoryDao))
+        // 档案线索只在手机端存在（deep_sleep 的产物），助理能读也能按用户答复处置。
+        addAll(ProfileClueTools.create(profileClueDao, agentMemoryDao))
         addAll(DiaryTools.create(diaryDao))
         addAll(HabitTools.create(habitDao, habitMaintenance))
         addAll(NoticeTools.create(agentNoticeDao, noticeScheduler, context))

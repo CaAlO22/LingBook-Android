@@ -22,8 +22,8 @@ import java.util.Locale
 import java.util.UUID
 
 /**
- * 助理长期记忆工具。category=profile 的条目构成用户档案，
- * 由 SystemPromptBuilder 每次全量注入；其余类别靠 search_memory 检索。
+ * 助理长期记忆工具。档案 / 偏好 / 事件三类由 SystemPromptBuilder 按类别常驻注入，
+ * fact 不常驻，靠 search_memory 检索；search_memory 同时是取 id 做删除或改写的入口。
  */
 object MemoryTools {
 
@@ -131,8 +131,9 @@ object MemoryTools {
         override val name = "search_memory"
         override val description =
             "按关键词检索与用户相关的过往记忆，返回按相关度排序的条目及时间。" +
+                "档案、偏好、事件已随系统提示词常驻，本工具用来查事实（fact）类条目，也用来定位要改写或删除的条目 id。" +
                 "query 用自然语言描述想回忆的事。用户提到「上次/之前/我说过」，" +
-                "或话题涉及用户的计划、偏好、人际关系时，应先检索再回答；" +
+                "或话题涉及用户的计划、偏好、人际关系时，先看已注入的记忆，没有再检索；" +
                 "没有命中时返回体里会写明「${MemoryToolSupport.SEARCH_EMPTY_HINT}」，" +
                 "检索本身失败时写明「${MemoryToolSupport.SEARCH_FAILED_HINT}」——两种情况都照实说明，不要编造。"
         override val parameters: JsonObject = buildJsonObject {

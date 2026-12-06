@@ -29,6 +29,7 @@ internal fun createTestToolRegistry(
         indexService = mockk(relaxed = true),
         conversationImageStore = mockk(relaxed = true),
         agentMemoryDao = mockk(relaxed = true),
+        profileClueDao = mockk(relaxed = true),
         diaryDao = mockk(relaxed = true),
         habitDao = mockk(relaxed = true),
         habitMaintenance = mockk(relaxed = true),

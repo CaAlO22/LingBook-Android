@@ -178,7 +178,7 @@ class AgentFolderVisibilityTest {
     fun globalPrompt_pointsAtFolderTool() {
         val prompt = SystemPromptBuilder.build(
             scope = SystemPromptBuilder.Scope.GLOBAL,
-            profile = emptyList(),
+            memories = emptyList(),
             assistantEnabled = false,
             device = AndroidPhoneProfile(),
             now = 0L
@@ -191,7 +191,7 @@ class AgentFolderVisibilityTest {
     fun singleNotePrompt_doesNotAdvertiseFolderTool() {
         val prompt = SystemPromptBuilder.build(
             scope = SystemPromptBuilder.Scope.SINGLE_NOTE,
-            profile = emptyList(),
+            memories = emptyList(),
             assistantEnabled = false,
             device = AndroidPhoneProfile(),
             now = 0L

@@ -127,7 +127,7 @@ class DreamPromptTimePrivacyTest {
         // 对照：交互链路（AgentLoop → SystemPromptBuilder）保持现状，时刻照常给出。
         val prompt = SystemPromptBuilder.build(
             scope = SystemPromptBuilder.Scope.GLOBAL,
-            profile = listOf("用户叫小林"),
+            memories = listOf("profile" to "用户叫小林"),
             assistantEnabled = false,
             device = AndroidPhoneProfile(),
             now = runAt

@@ -187,7 +187,8 @@ data class PromptHabit(
 /** 系统提示词所需的记忆/工作流上下文；平台从各自存储读取。 */
 interface PromptContext {
     val device: DeviceProfile
-    suspend fun profile(): List<String>
+    /** 全部长期记忆条目（category → content）；哪些类别常驻提示词由 `MemoryResidency` 决定。 */
+    suspend fun memories(): List<Pair<String, String>>
     suspend fun diaries(): List<Pair<String, String>>
     suspend fun habits(): List<PromptHabit>
     suspend fun workflows(): List<Pair<String, String>>

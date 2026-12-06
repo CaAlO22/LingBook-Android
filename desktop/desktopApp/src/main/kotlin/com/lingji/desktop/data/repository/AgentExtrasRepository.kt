@@ -69,7 +69,6 @@ class AgentExtrasRepository(private val db: LingjiDesktopDb) {
         }
     }
 
-    fun profile(): List<String> = memories.value.filter { it.category == "profile" }.map { it.content }
     fun server(id: String): McpServer? = servers.value.firstOrNull { it.id == id }
 
     /** 去重/容量检查/淘汰/写入在同一事务内；profile 满额拒绝，其他类别淘汰最旧项。 */
