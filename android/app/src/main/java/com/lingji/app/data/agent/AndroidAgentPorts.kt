@@ -38,6 +38,8 @@ import com.lingji.app.data.db.entities.WorkflowNodeEntity
 import com.lingji.app.data.db.entities.WorkflowNotebookEntryEntity
 import com.lingji.app.data.db.entities.WorkflowRunEntity
 import com.lingji.app.data.db.entities.WorkflowRunMessageEntity
+import com.lingji.app.data.phone.CaptureAvailabilityPolicy
+import com.lingji.app.data.phone.CaptureNoticeRelay
 import com.lingji.app.data.remote.LLMService
 import com.lingji.app.data.reminder.NoticeScheduler
 import com.lingji.app.data.repository.SettingsRepository
@@ -367,11 +369,15 @@ class AndroidToolProvider(
      */
     override suspend fun executeTool(name: String, params: JsonObject): String {
         DeviceOperationTracker.begin(name)
-        try {
-            return scoped?.executeTool(name, params) ?: registry.executeTool(name, params)
+        val result = try {
+            scoped?.executeTool(name, params) ?: registry.executeTool(name, params)
         } finally {
             DeviceOperationTracker.end(name)
         }
+        // 读屏被关掉/取消/系统收回时，把这句话挂到**紧接着的一次**工具结果上带回对话：
+        // 共享的 AgentLoop 没有中途插话的口子，而这里才是 agent、子代理、工作流节点
+        // 共用的唯一入口。只挂在采集类工具上会漏——模型可能已经改用别的工具继续操作手机。
+        return CaptureAvailabilityPolicy.decorateToolResult(result, CaptureNoticeRelay.drain())
     }
 }
 
@@ -474,7 +480,9 @@ class AndroidPhoneProfile(
         const val AGENT_NAME = "手机操作"
 
         private const val PHONE_RULES = """【手机操控】
-- 手机操作前需要先开启屏幕共享：工具返回 SCREEN_CAPTURE_DISABLED 时已弹授权窗，等用户允许后再重试，授权前不要盲操作。
+- 手机操作前需要先开启屏幕共享：工具返回 SCREEN_CAPTURE_DISABLED 时可能已弹授权窗，错误串里会写明「已向用户弹出」还是「未弹窗」——已弹出就等用户允许后再重试，未弹出（用户刚取消过、本轮已问过）就不要连着调用催弹窗，先跟用户确认。
+- 返回 SCREEN_CAPTURE_CLOSED 说明用户已在「设置 → 助理能力 → 读屏」里关掉读屏：不会弹授权窗，重试也没用，只能请用户重新打开；在此之前不要调用任何需要画面的工具。
+- 工具结果带 screen_capture_notice 时，屏幕采集刚刚被关掉（关开关／取消授权／系统收回），之前看到的画面全部作废：不得声称看到了屏幕，也不要指望应用自动再弹授权；把这句话转告用户并按其建议处理。
 - 返回 SCREEN_CAPTURE_INTERRUPTED 说明用户已经点了「开始捕获」，但系统在共享开始后立刻把它停了（interrupt_reason 给的是具体原因）：请用户再点一次弹窗里的「开始捕获」，不要连续重试消耗弹窗，也不要凭记忆盲操作。
 - 默认直接 click 点击；怀疑坐标没点中，或点击后页面明显不是预期页面时，先用 pre_click 确认或微调坐标，再 click。
 - 点击、滑动、返回都可能触发界面切换或加载：需要确认跳转结果时，截图必须带 wait_ms=1000~2000 延时，等界面稳定后再看。

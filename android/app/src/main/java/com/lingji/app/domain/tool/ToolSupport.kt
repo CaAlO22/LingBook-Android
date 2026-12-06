@@ -30,6 +30,9 @@ object ToolErrorCode {
     const val SCREEN_CAPTURE_EXPIRED = "SCREEN_CAPTURE_EXPIRED"
     // 用户刚点完「开始共享」，会话就中断/没建起来：与「用久了被回收」不同，需要明确说明并再点一次。
     const val SCREEN_CAPTURE_INTERRUPTED = "SCREEN_CAPTURE_INTERRUPTED"
+    // 读屏总开关是关的：既不会弹授权，也不该重试——要的是「让用户自己去设置里打开」。
+    // 与 SCREEN_CAPTURE_DISABLED 分开，模型才不会被「等一下再试」的措辞误导回采集路径。
+    const val SCREEN_CAPTURE_CLOSED = "SCREEN_CAPTURE_CLOSED"
     const val APP_NOT_FOUND = "APP_NOT_FOUND"
     const val MCP_NOT_CONNECTED = "MCP_NOT_CONNECTED"
     const val MCP_CALL_FAILED = "MCP_CALL_FAILED"

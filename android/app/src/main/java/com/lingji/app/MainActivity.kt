@@ -184,6 +184,9 @@ class MainActivity : ComponentActivity() {
                             text = { Text(stringResource(textRes)) },
                             confirmButton = {
                                 TextButton(onClick = {
+                                    // 用户主动点「开始捕获」= 明确再次发起：把取消/停止留下的
+                                    // 「先别问」静默和弹窗预算一起清掉，这一次一定要问到他。
+                                    screenCaptureManager.noteUserInitiated()
                                     // 每次点确认都重新取一份授权结果：授权 token 只能用一次，
                                     // 复用上一次那份会让已经建好的投影当场失效。
                                     captureLauncher.launch(screenCaptureManager.consentIntent())

@@ -247,5 +247,11 @@ data class CaptureStopSignal(
     val projectionAliveMs: Long = -1L,
     /** 收尾那一刻帧源上挂没挂录制；只进日志，不影响判定（见 [Attempt.recorderAttached]）。 */
     val recorderAttached: Boolean = false,
-    val everProducedFrame: Boolean = false
+    val everProducedFrame: Boolean = false,
+    /**
+     * 会话收尾的**动因**（`user-stop` / `screen-read-off` / `takeover` / …）。
+     * [CaptureAvailabilityPolicy.closeSource] 用它区分「用户自己关的」与「系统收回去的」：
+     * 前者不再自动弹授权窗，后者才允许在预算内再问一次。
+     */
+    val closeReason: String = ""
 )

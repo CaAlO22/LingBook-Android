@@ -81,6 +81,7 @@ class ScreenCaptureService : Service() {
         private const val ACTION_STOP = "com.lingji.app.STOP_SCREEN_CAPTURE"
         private const val EXTRA_RESULT_CODE = "result_code"
         private const val EXTRA_RESULT_DATA = "result_data"
+        private const val EXTRA_STOP_REASON = "stop_reason"
 
         /** 视觉模型不需要全分辨率：短边压到 720px 足够看清界面，token 与上传体积显著下降。 */
         private const val MAX_SHORT_EDGE = 720
@@ -111,6 +112,15 @@ class ScreenCaptureService : Service() {
          */
         @Volatile
         private var hadPriorAuthorization: Boolean = false
+
+        /**
+         * 最近一次收尾的**动因**（`user-stop` / `screen-read-off` / `takeover` / …）。
+         * `CaptureStopKind` 只能说「谁调的 stop」，说不清是不是用户本意：
+         * 用户点通知栏「停止」和接管时我们拆旧会话都是 `RELEASED_BY_US`，
+         * 而只有前者该压制后续弹窗。
+         */
+        @Volatile
+        private var closeReason: String = ""
 
         /** 采集是否可用：由会话归属策略判定，僵尸会话一律算不可用，从而触发重新授权或接管。 */
         val isActive: Boolean get() = ScreenCaptureSessionPolicy.isSessionUsable(snapshot())
@@ -275,17 +285,23 @@ class ScreenCaptureService : Service() {
             stoppedAtMs = stoppedAtMs.takeIf { it > 0L },
             projectionAliveMs = projectionAliveMs,
             recorderAttached = stopRecorderAttached,
-            everProducedFrame = lastFrameAtMs != null
+            everProducedFrame = lastFrameAtMs != null,
+            closeReason = closeReason
         )
 
         /**
          * 记录一次会话收尾。**必须在 captureLock 内或明确单线程处调用**，
          * 时刻取当前时间；投影寿命按建立时刻推算，没建立过投影（如授权结果直接被拒）就是 -1。
+         *
+         * `reason` 是「谁让它收尾的」：`user-stop` / `screen-read-off` / `takeover` /
+         * `service-destroy` …… 策略层要靠它分清**用户主动关闭**与**系统回收**——
+         * 前者不能再自动弹授权窗，后者才可以（见 [CaptureAvailabilityPolicy.closeSource]）。
          */
-        private fun recordStop(kind: CaptureStopKind) {
+        private fun recordStop(kind: CaptureStopKind, reason: String = "") {
             val now = System.currentTimeMillis()
             stopKind = kind
             stoppedAtMs = now
+            closeReason = reason
             // 收尾那一刻到底挂着几路消费者：这是现场留证用的，不再参与任何决策
             // （统一之后录制建不了显示，也就不是断流的原因了）。
             stopRecorderAttached = recorderAttached
@@ -305,6 +321,9 @@ class ScreenCaptureService : Service() {
             projectionStartedAtMs = System.currentTimeMillis()
             stopKind = CaptureStopKind.NONE
             stoppedAtMs = 0L
+            // 动因也要一起清：留着上一次是「用户自己停的」这条记录，
+            // 会让新会话期间任何一次读数都被归因成用户主动关闭，从而拒绝再弹授权。
+            closeReason = ""
             projectionAliveMs = -1L
         }
 
@@ -479,6 +498,14 @@ class ScreenCaptureService : Service() {
         }
 
         fun start(context: Context, resultCode: Int, data: Intent) {
+            // 读屏总开关关着就不接这份授权：用户可能是几秒前才在设置里把它关掉，
+            // 而系统授权弹窗的结果投递还在路上。这时候建会话等于违背用户刚做的选择，
+            // 也会让「关闭后不再弹窗」这件事从根上失效。
+            if (!ScreenReadSettings.isEnabled(context)) {
+                Log.i(TAG, "ignoring capture result: screen read switch is off")
+                PointerTrace.log { "start-ignored reason=screen-read-off" }
+                return
+            }
             // 同一份授权结果只能换一次投影：`getMediaProjection` 第二次用同一个 resultData，
             // 系统会先把前一个投影停掉（通知栏那条投屏提示就是这时消失的）。
             // 因此重复投递必须拦在前面，绝不能让它走到建投影那一步。
@@ -493,7 +520,7 @@ class ScreenCaptureService : Service() {
                 if (!isActive) {
                     // 会话本来就不行，而旧 token 又不能再用：把原因记下来，
                     // 让等待授权的策略明确告诉用户「需要重新点一次同意」，而不是继续空等。
-                    recordStop(CaptureStopKind.TOKEN_REUSED)
+                    recordStop(CaptureStopKind.TOKEN_REUSED, "token-reused")
                 }
                 return
             }
@@ -501,6 +528,26 @@ class ScreenCaptureService : Service() {
                 .putExtra(EXTRA_RESULT_CODE, resultCode)
                 .putExtra(EXTRA_RESULT_DATA, data)
             ContextCompat.startForegroundService(context, intent)
+        }
+
+        /**
+         * 从应用侧停止采集会话（设置里关掉读屏开关时调用）。
+         *
+         * 走的是与通知栏「停止」完全相同的一条路，只是动因不同：只有共用同一个释放点，
+         * 才不会出现「开关关了但前台服务与投影还挂着」这种半死状态。
+         */
+        fun stop(context: Context, reason: String) {
+            // 服务没在跑就没有要拆的东西：这里不能 startForegroundService，
+            // 否则等于把一个已经不在前台的会话拉起来、再逼它在 5 秒内 startForeground。
+            if (!serviceRunning) {
+                PointerTrace.log { "stop-requested reason=$reason but no service running" }
+                return
+            }
+            context.startService(
+                Intent(context, ScreenCaptureService::class.java)
+                    .setAction(ACTION_STOP)
+                    .putExtra(EXTRA_STOP_REASON, reason)
+            )
         }
 
         /**
@@ -542,7 +589,7 @@ class ScreenCaptureService : Service() {
             // 下一次取帧会明确报「授权已失效」并弹重新授权，接管路径顺带释放旧投影。
             if (ScreenCaptureSessionPolicy.isSurfaceDead(snap)) {
                 projectionStopped = true
-                recordStop(CaptureStopKind.FRAME_STARVED)
+                recordStop(CaptureStopKind.FRAME_STARVED, "frame-starved")
                 Log.w(
                     TAG,
                     "capture frame-starved: heals=$surfaceHealAttempts misses=$consecutiveMisses " +
@@ -798,7 +845,10 @@ class ScreenCaptureService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             // 用户主动停止不是故障，但对外状态必须一起复位，否则还会继续宣称「采集中」。
-            synchronized(captureLock) { releaseSessionLocked("user-stop", CaptureStopKind.RELEASED_BY_US) }
+            // 动因要跟着 Intent 传进来：设置里关读屏开关与通知栏点「停止」走的是同一条 ACTION_STOP，
+            // 而策略层必须分得开两者（前者是开关状态，后者只是这一次会话）。
+            val reason = intent.getStringExtra(EXTRA_STOP_REASON) ?: CaptureAvailabilityPolicy.USER_STOP_REASON
+            synchronized(captureLock) { releaseSessionLocked(reason, CaptureStopKind.RELEASED_BY_US) }
             stopSelf()
             return START_NOT_STICKY
         }
@@ -818,7 +868,7 @@ class ScreenCaptureService : Service() {
             // 没有可依赖的前台状态，这次授权一定建不起会话：记下原因（对外是
             // 「前台服务没能起来」，而不是含糊的「未开启」），再收掉服务。
             synchronized(captureLock) {
-                recordStop(CaptureStopKind.FOREGROUND_SERVICE_FAILED)
+                recordStop(CaptureStopKind.FOREGROUND_SERVICE_FAILED, "fgs-failed")
                 projectionStopped = true
             }
             stopSelf()
@@ -860,7 +910,7 @@ class ScreenCaptureService : Service() {
                     // 用户看不到「这次同意没被接受」，也不知道再点一次就好。
                     Log.w(TAG, "getMediaProjection returned null, reauthorization required")
                     PointerTrace.log { "token-rejected resultCode=$resultCode gen=$displayGeneration" }
-                    synchronized(captureLock) { recordStop(CaptureStopKind.TOKEN_REJECTED) }
+                    synchronized(captureLock) { recordStop(CaptureStopKind.TOKEN_REJECTED, "token-rejected") }
                     projectionStopped = true
                     stopSelf()
                     return START_NOT_STICKY
@@ -923,6 +973,33 @@ class ScreenCaptureService : Service() {
     }
 
     /**
+     * 会话收尾时把「读屏已经不可用」这句话挂进待投递队列（[CaptureNoticeRelay]）。
+     *
+     * 这一步是整个「信息不同步」问题的落点：用户从通知栏点了停止、或系统把投影收了，
+     * 通知栏的共享提示当场消失，而模型要等到下一次工具调用超时才反应过来——中间它可能已经
+     * 按上一个画面点了三四下。这里不查 `declinedAtMs`（那是弹窗那一路的事，归
+     * [ScreenCaptureManager]），只按服务侧事实归因，两处来源各自入队、只留最新一条。
+     */
+    private fun offerCloseNoticeLocked(reason: String, kind: CaptureStopKind) {
+        val source = CaptureAvailabilityPolicy.closeSource(
+            settingsOff = !ScreenReadSettings.isEnabled(this),
+            sessionUsable = false,
+            everAuthorized = hadPriorAuthorization,
+            stopKind = kind,
+            closeReason = reason,
+            nowMs = System.currentTimeMillis()
+        )
+        val detail = if (projectionAliveMs >= 0L) "上一次共享持续了 ${(projectionAliveMs / 1000L)} 秒" else ""
+        val offered = CaptureNoticeRelay.offer(
+            CaptureAvailabilityPolicy.noticeKey(source, displayGeneration),
+            CaptureAvailabilityPolicy.noticeFor(source, detail)
+        )
+        if (offered) {
+            PointerTrace.log { "close-notice source=$source reason=$reason kind=$kind gen=$displayGeneration" }
+        }
+    }
+
+    /**
      * 释放本次采集会话的全部原生资源并让代次自增。必须在 captureLock 内调用。
      *
      * 旧会话只有在这一刻才真正把 `reader` 和投影交出来：接管路径必须连 `projection` 一起
@@ -937,8 +1014,13 @@ class ScreenCaptureService : Service() {
         kind: CaptureStopKind = CaptureStopKind.RELEASED_BY_US
     ) {
         val hadResources = reader != null || virtualDisplay != null || activeSpace != null || projection != null
+        val wasLive = ScreenCaptureSessionPolicy.isSessionUsable(snapshot())
         projectionStopped = true
-        recordStop(kind)
+        recordStop(kind, reason)
+        // 读屏是「正在被用着」时断掉的，必须当场把这句话交给 agent：等它下一次工具调用自己去
+        // 探状态，中间那段时间模型还以为屏幕在手上（用户已经看到共享通知消失了）。
+        // 从没建起过会话的收尾（例如投递了一份空授权）不算「关闭」，由等待策略自己归因。
+        if (wasLive || hadResources) offerCloseNoticeLocked(reason, kind)
         // 先摘订阅、再停录制、最后才 release 显示：顺序反过来的话泵可能在 reader 关闭后
         // 再回调一次，往已经作废的代次写缓存。
         detachRecorderLocked(reason)
