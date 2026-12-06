@@ -208,7 +208,16 @@ data class TodoItem(
     /** 重复列表下的提醒时刻（当天 0 点起的分钟数，0..1439）；一次性待办为 -1。 */
     val reminderMinutes: Int = -1,
     /** 一次性待办的提醒绝对时间戳；重复列表由调度器按重复规则计算。 */
-    val reminderAt: Long = 0
+    val reminderAt: Long = 0,
+    /** 勾选完成的那一刻（毫秒）；0 = 从未完成。取消勾选与新周期重置都会清回 0。 */
+    val completedAt: Long = 0,
+    /**
+     * 最近一次被改动的时间（毫秒），只作展示层判断用：临时代办要靠它给没有 completedAt 的历史行兜底。
+     *
+     * 它**不是**完成时间——编辑正文、拖动排序、自动沉底、新周期重置都会刷它，所以写回一律走
+     * DAO 里的 `updatedAt = :updatedAt`，仓储层的领域模型→实体映射刻意不带这个字段。
+     */
+    val updatedAt: Long = System.currentTimeMillis()
 )
 
 private const val DAY_MS = 24L * 60 * 60 * 1000

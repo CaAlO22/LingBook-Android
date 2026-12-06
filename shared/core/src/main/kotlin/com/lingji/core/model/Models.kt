@@ -179,7 +179,9 @@ data class TodoItem(
     /** 重复列表下的提醒时刻（当天 0 点起的分钟数，0..1439）；一次性待办为 -1。 */
     val reminderMinutes: Int = -1,
     /** 一次性待办的提醒绝对时间戳；重复列表由调度器按重复规则计算。 */
-    val reminderAt: Long = 0
+    val reminderAt: Long = 0,
+    /** 勾选完成的那一刻（毫秒）；0 = 从未完成。取消勾选与新周期重置都会清回 0。 */
+    val completedAt: Long = 0
 )
 
 private const val DAY_MS = 24L * 60 * 60 * 1000

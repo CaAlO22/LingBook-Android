@@ -266,7 +266,9 @@ class SubjectRepository @Inject constructor(
     }
 
     suspend fun setTodoItemDone(itemId: String, isDone: Boolean) {
-        todoItemDao.updateDone(itemId, isDone, System.currentTimeMillis())
+        val now = System.currentTimeMillis()
+        // 完成时间只在勾选那一刻落下；取消勾选回到「从未完成」，不留旧时刻。
+        todoItemDao.updateDone(itemId, isDone, now, if (isDone) now else 0L)
         val item = todoItemDao.getByIdOnce(itemId) ?: return
         // 信息岛：自动排序开启时，勾选完成的条目移到末尾，取消完成的条目自动上浮
         if (subjectDao.getSubjectById(item.subjectId)?.todoAutoSortDone == true) {
@@ -394,7 +396,7 @@ class SubjectRepository @Inject constructor(
         orderedIds.forEachIndexed { index, id -> todoItemDao.updateSortOrder(id, index, now) }
     }
 
-    /** 新周期开始时清除所有勾选，并记录本次重置时间。 */
+    /** 新周期开始时清除所有勾选（连完成时间一起清零），并记录本次重置时间。 */
     suspend fun resetTodoDone(subjectId: String, lastResetAt: Long) {
         val now = System.currentTimeMillis()
         todoItemDao.resetDoneBySubject(subjectId, now)
@@ -736,6 +738,7 @@ class SubjectRepository @Inject constructor(
     )
 
     private fun TodoItem.toEntity(subjectId: String) = TodoItemEntity(
+        // 不带 updatedAt：领域模型里那个值只供展示层兜底判断，落库时刻应由写入方（DAO 的 SQL）决定。
         id = id,
         subjectId = subjectId,
         content = content,
@@ -744,7 +747,8 @@ class SubjectRepository @Inject constructor(
         createdAt = createdAt,
         reminderEnabled = reminderEnabled,
         reminderMinutes = reminderMinutes,
-        reminderAt = reminderAt
+        reminderAt = reminderAt,
+        completedAt = completedAt
     )
 
     private fun TodoItemEntity.toDomain() = TodoItem(
@@ -755,7 +759,9 @@ class SubjectRepository @Inject constructor(
         createdAt = createdAt,
         reminderEnabled = reminderEnabled,
         reminderMinutes = reminderMinutes,
-        reminderAt = reminderAt
+        reminderAt = reminderAt,
+        completedAt = completedAt,
+        updatedAt = updatedAt
     )
 
     private fun Fragment.toEntity(subjectId: String, isUnmerged: Boolean) = FragmentEntity(

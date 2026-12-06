@@ -428,7 +428,7 @@ class LibraryRepository(private val db: LingjiDesktopDb) {
 
     private fun readTodos(c: Connection, subjectId: String): List<TodoItem> =
         c.prepareStatement(
-            "SELECT id, content, isDone, sortOrder, createdAt, reminderEnabled, reminderMinutes, reminderAt " +
+            "SELECT id, content, isDone, sortOrder, createdAt, reminderEnabled, reminderMinutes, reminderAt, completedAt " +
                 "FROM todo_items WHERE subjectId = ? ORDER BY sortOrder, createdAt"
         ).use { ps ->
             ps.setString(1, subjectId)
@@ -445,6 +445,7 @@ class LibraryRepository(private val db: LingjiDesktopDb) {
                                 reminderEnabled = rs.getInt("reminderEnabled") != 0,
                                 reminderMinutes = rs.getInt("reminderMinutes"),
                                 reminderAt = rs.getLong("reminderAt"),
+                                completedAt = rs.getLong("completedAt"),
                             )
                         )
                     }
@@ -549,8 +550,8 @@ class LibraryRepository(private val db: LingjiDesktopDb) {
             """
             INSERT OR REPLACE INTO todo_items(
                 id, subjectId, content, isDone, sortOrder, createdAt, updatedAt,
-                reminderEnabled, reminderMinutes, reminderAt
-            ) VALUES (?,?,?,?,?,?,?,?,?,?)
+                reminderEnabled, reminderMinutes, reminderAt, completedAt
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?)
             """.trimIndent()
         ).use { ps ->
             ps.setString(1, item.id)
@@ -563,6 +564,7 @@ class LibraryRepository(private val db: LingjiDesktopDb) {
             ps.setInt(8, if (item.reminderEnabled) 1 else 0)
             ps.setInt(9, item.reminderMinutes)
             ps.setLong(10, item.reminderAt)
+            ps.setLong(11, item.completedAt)
             ps.executeUpdate()
         }
     }

@@ -22,6 +22,7 @@ import androidx.compose.material.icons.filled.Inbox
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.NotificationsNone
 import androidx.compose.material.icons.filled.StickyNote2
+import androidx.compose.material.icons.outlined.MenuBook
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -60,6 +61,8 @@ import com.lingji.app.ui.components.rememberEnsureNotificationPermission
 import com.lingji.app.ui.components.rememberReminderPermissions
 import com.lingji.app.ui.components.reminderShortText
 import com.lingji.app.ui.viewmodel.HomeFragmentData
+import com.lingji.app.util.TimeFormat
+import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -121,10 +124,26 @@ internal fun buildAggregationTodos(
     .sortedWith(aggregationOrder)
 
 /**
- * 聚合页「临时代办」条目：临时代办载体笔记的全部待办项。
+ * 已勾选的临时代办什么时候该从分区里消失：只在「完成当天」留着，跨过本地 0 点就隐藏。
  *
- * 与待办分区不同，这里保留已完成的条目（沉在分区末尾、带删除线）——载体笔记不出现在笔记列表，
- * 勾完就再也看不到的话用户既没法反悔、也没法清理，条目会悄悄堆积。
+ * 隐藏是纯展示层的判断——条目仍在载体笔记里，不删除、不同步、不动数据库语义，
+ * dream 照样读得到它和它的完成时刻。留着当天是为了用户能反悔、能看清刚勾掉了什么。
+ *
+ * 升级前勾掉的老条目没有 completedAt（迁移时留 0），退回用 updatedAt 判断：
+ * 那批条目「最后一次被改动」基本就是勾选的时刻，否则它们永远藏不起来，分区只增不减。
+ * 两个时刻都缺（0）时按隐藏处理，不让一条读不出时间的脏数据常驻。
+ */
+internal fun tempTodoVisible(item: TodoItem, now: Long = System.currentTimeMillis()): Boolean {
+    if (!item.isDone) return true
+    val doneAt = if (item.completedAt > 0L) item.completedAt else item.updatedAt
+    return doneAt > 0L && TimeFormat.sameLocalDay(doneAt, now)
+}
+
+/**
+ * 聚合页「临时代办」条目：临时代办载体笔记里当前该展示的待办项。
+ *
+ * 与待办分区不同，这里当天保留已完成的条目（沉在分区末尾、带删除线）——载体笔记不出现在笔记列表，
+ * 勾完就再也看不到的话用户既没法反悔、也没法清理，条目会悄悄堆积；跨天之后再由 [tempTodoVisible] 收起。
  */
 internal fun buildTempTodos(
     subjects: List<Subject>,
@@ -132,7 +151,7 @@ internal fun buildTempTodos(
 ): List<AggregationTodo> = subjects
     .filter { it.type == SubjectType.TODO && it.isTempTodoSubject() }
     .flatMap { subject ->
-        subject.todoItems.map {
+        subject.todoItems.filter { tempTodoVisible(it, now) }.map {
             AggregationTodo(
                 subjectId = subject.id,
                 subjectTitle = subject.title,
@@ -146,6 +165,17 @@ internal fun buildTempTodos(
 /** 临时代办载体笔记的重复规则；笔记尚未创建时按一次性处理（提醒选日期 + 时刻）。 */
 internal fun tempTodoRepeat(subjects: List<Subject>): TodoRepeat =
     subjects.firstOrNull { it.isTempTodoSubject() }?.todoRepeat ?: TodoRepeat()
+
+/**
+ * 分区标题行那个图标要打开的笔记：临时代办载体笔记的 id（`temp-todos`）。
+ *
+ * 载体笔记是一篇普通 TODO 笔记，只是被笔记列表过滤掉了，所以入口沿用既有的「按 id 打开笔记」
+ * 回调（`subject/{id}` 路由），不新建页面栈。
+ * 笔记是首次记临时代办时才惰性创建的：还没建就直接返回 null，让图标不出现——
+ * 那条路由找不到笔记会渲染一个没有返回键的空白页。
+ */
+internal fun tempTodoNoteTarget(subjects: List<Subject>): String? =
+    subjects.firstOrNull { it.type == SubjectType.TODO && it.isTempTodoSubject() }?.id
 
 /** 未收录碎片按写入时间最新在前；无时间戳的历史碎片视为最早。 */
 internal fun sortFragmentsNewestFirst(fragments: List<HomeFragmentData>): List<HomeFragmentData> =
@@ -200,7 +230,9 @@ internal fun aggregationFocusIndex(
  * 首页聚合页：临时代办、未完成待办与未收录碎片三个分区。
  *
  * - 临时代办：条目就在这篇隐藏待办笔记里，添加 / 修改 / 设提醒 / 删除 / 勾选全部在页内完成，
- *   不跳笔记编辑页；分区常驻，页面原本全空时也能直接记一条。
+ *   不跳笔记编辑页；分区常驻，页面原本全空时也能直接记一条。勾掉的条目当天留在末尾（便于反悔），
+ *   跨过本地 0 点自动隐藏——只是不展示，库里还在，dream 仍读得到。标题行「＋」左边的笔记图标
+ *   用来打开这篇隐藏的载体笔记（笔记列表里看不到它，条目多时从那里整体查看与清理）。
  * - 未完成待办：点卡片跳所属待办列表，勾选直接标记完成。
  * - 未收录碎片：点卡片打开底部碎片输入面板。
  */
@@ -208,6 +240,10 @@ internal fun aggregationFocusIndex(
 fun HomeAggregationPage(
     subjects: List<Subject>,
     fragments: List<HomeFragmentData>,
+    /**
+     * 按 id 打开某篇笔记的编辑页（聚合页沿用宿主 `SubjectGalleryScreen.onSubjectClick`）。
+     * 待办卡片用一次；临时代办标题行的笔记图标也用同一个入口打开载体笔记，不另起页面栈。
+     */
     onTodoClick: (String) -> Unit,
     onTodoComplete: (subjectId: String, itemId: String) -> Unit,
     onFragmentClick: () -> Unit,
@@ -223,8 +259,23 @@ fun HomeAggregationPage(
 ) {
     val context = LocalContext.current
     val todos = remember(subjects) { buildAggregationTodos(subjects) }
-    val tempTodos = remember(subjects) { buildTempTodos(subjects) }
+    /**
+     * 本地日扳机：跨 0 点后把已勾选的临时代办收起，不能等用户重进页面。
+     *
+     * 只睡到下一个本地 0 点，醒来换一次时间戳让 tempTodos 重算；离开页面时协程随组合一起取消。
+     * 未完成待办分区不挂这个 key，日常排序与滚动位置不会因为翻页重算被打断。
+     */
+    var dayStamp by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(TimeFormat.millisUntilNextLocalDay(System.currentTimeMillis()))
+            dayStamp = System.currentTimeMillis()
+        }
+    }
+    val tempTodos = remember(subjects, dayStamp) { buildTempTodos(subjects) }
     val tempRepeat = remember(subjects) { tempTodoRepeat(subjects) }
+    // 载体笔记存在时才有「打开笔记」入口（见 tempTodoNoteTarget）
+    val tempNoteId = remember(subjects) { tempTodoNoteTarget(subjects) }
     val sortedFragments = remember(fragments) { sortFragmentsNewestFirst(fragments) }
     val dateFormat = remember { SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.getDefault()) }
     val ensureNotificationPermission = rememberEnsureNotificationPermission()
@@ -305,6 +356,20 @@ fun HomeAggregationPage(
                     stringResource(R.string.aggregation_temp_todo_section, tempPendingCount)
                 },
                 trailing = {
+                    // 打开载体笔记：48dp 触摸框（无障碍下限），图标尺寸与着色跟「+」保持一致，「+」本身不动。
+                    tempNoteId?.let { noteId ->
+                        IconButton(
+                            onClick = { onTodoClick(noteId) },
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.MenuBook,
+                                contentDescription = stringResource(R.string.aggregation_temp_todo_open_note),
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
                     IconButton(
                         onClick = { addingTempTodo = !addingTempTodo },
                         modifier = Modifier.size(28.dp)

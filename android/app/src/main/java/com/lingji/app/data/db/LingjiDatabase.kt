@@ -100,7 +100,7 @@ import org.json.JSONObject
         ProfileClueEntity::class
     ],
     // 23→24、24→25 已在 v2.4.0/v2.5.0 发布，3.0 的新表从 25 之后继续编号
-    version = 39,
+    version = 40,
     exportSchema = false
 )
 abstract class LingjiDatabase : RoomDatabase() {
@@ -1042,6 +1042,20 @@ abstract class LingjiDatabase : RoomDatabase() {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE home_messages ADD COLUMN citations_json TEXT")
                 db.execSQL("ALTER TABLE home_messages ADD COLUMN thinking_ms INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        /**
+         * 39→40：待办项记下「什么时候勾的」（todo_items.completedAt）。
+         *
+         * 不能复用 updatedAt：编辑正文、拖动排序、自动沉底整表重写、新周期重置都会刷它，
+         * 那些时刻跟「用户什么时候完成」没有关系。
+         * 历史行统一留 0（= 从未完成/无从考证），不回填 updatedAt——dream 看到 0 就不渲染时间，
+         * 比编一个完成时刻更诚实。
+         */
+        val MIGRATION_39_40 = object : Migration(39, 40) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE todo_items ADD COLUMN completedAt INTEGER NOT NULL DEFAULT 0")
             }
         }
     }

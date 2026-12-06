@@ -7,7 +7,11 @@ import com.lingji.app.domain.model.TodoItem
 import com.lingji.app.domain.model.TodoRepeat
 import com.lingji.app.domain.model.TodoRepeatType
 import com.lingji.app.ui.viewmodel.HomeFragmentData
+import com.lingji.app.util.TimeFormat
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.Instant
 import java.time.ZoneId
@@ -191,6 +195,7 @@ class HomeAggregationTest {
     fun tempTodos_undoneFirstByReminder_doneKeptAtBottom() {
         val subjects = listOf(tempSubject(listOf(
             TodoItem(id = "done", content = "已勾掉", isDone = true, createdAt = now,
+                completedAt = localMoment(0, 12), updatedAt = localMoment(0, 12),
                 reminderEnabled = true, reminderAt = now + 60 * 1000),
             TodoItem(id = "late", content = "稍后", createdAt = now - 2000,
                 reminderEnabled = true, reminderAt = now + 2 * 60 * 60 * 1000),
@@ -199,7 +204,7 @@ class HomeAggregationTest {
             TodoItem(id = "plain", content = "没提醒", createdAt = now - 1000)
         )))
         val result = buildTempTodos(subjects, now)
-        // 已完成条目不删除（载体笔记不进笔记列表，勾完就再也找不回来），只沉到分区末尾
+        // 当天完成的条目不删除（载体笔记不进笔记列表，勾完就再也找不回来），只沉到分区末尾
         assertEquals(listOf("soon", "late", "plain", "done"), result.map { it.item.id })
     }
 
@@ -219,6 +224,127 @@ class HomeAggregationTest {
             todoRepeat = TodoRepeat(type = TodoRepeatType.DAILY)
         ))
         assertEquals(TodoRepeatType.DAILY, tempTodoRepeat(subjects).type)
+    }
+
+    // ─────────────── 临时代办：跨 0 点隐藏 ───────────────
+
+    /** 本地时区里「now 所在那天」的第 hour:minute 时刻，跨天用例全部按本地日界取时间。 */
+    private fun localMoment(dayOffset: Long, hour: Int, minute: Int = 0): Long =
+        Instant.ofEpochMilli(now).atZone(ZoneId.systemDefault()).toLocalDate()
+            .plusDays(dayOffset).atTime(hour, minute)
+            .atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+
+    @Test
+    fun tempTodos_doneTodayStays_doneYesterdayHides() {
+        val subjects = listOf(tempSubject(listOf(
+            TodoItem(id = "today", content = "今天勾的", isDone = true, createdAt = localMoment(0, 9),
+                completedAt = localMoment(0, 9), updatedAt = localMoment(0, 9)),
+            TodoItem(id = "yesterday", content = "昨天勾的", isDone = true, createdAt = localMoment(-1, 9),
+                completedAt = localMoment(-1, 9), updatedAt = localMoment(-1, 9)),
+            TodoItem(id = "open", content = "没勾的", createdAt = localMoment(-3, 9))
+        )))
+
+        val visible = buildTempTodos(subjects, now).map { it.item.id }
+        // 只隐藏「昨天的已勾选」：未完成的再老也留着，隐藏也不等于删除（库里条目不变）
+        assertEquals(listOf("open", "today"), visible)
+        assertEquals(3, subjects.single().todoItems.size)
+    }
+
+    /** 0 点边界：23:59 勾掉的条目当天 23:59 还在，跨过 00:00 立刻收起。 */
+    @Test
+    fun tempTodos_hidesExactlyAtMidnightNotBefore() {
+        val subjects = listOf(tempSubject(listOf(
+            TodoItem(id = "late", content = "深夜勾掉", isDone = true, createdAt = localMoment(0, 23, 59),
+                completedAt = localMoment(0, 23, 59), updatedAt = localMoment(0, 23, 59))
+        )))
+
+        assertEquals(
+            "23:59 仍在完成当天，应当显示",
+            listOf("late"),
+            buildTempTodos(subjects, localMoment(0, 23, 59)).map { it.item.id }
+        )
+        assertEquals(
+            "00:00 已是新的一天，应当隐藏",
+            emptyList<AggregationTodo>(),
+            buildTempTodos(subjects, localMoment(1, 0, 0))
+        )
+    }
+
+    /** 升级前勾掉的老条目没有 completedAt：退回 updatedAt，否则永远藏不起来。 */
+    @Test
+    fun tempTodos_withoutCompletedAt_fallsBackToUpdatedAt() {
+        val subjects = listOf(tempSubject(listOf(
+            TodoItem(id = "legacy-today", content = "今天勾的老条目", isDone = true,
+                createdAt = localMoment(-200, 9), completedAt = 0L, updatedAt = localMoment(0, 9)),
+            TodoItem(id = "legacy-old", content = "很久前勾的老条目", isDone = true,
+                createdAt = localMoment(-200, 9), completedAt = 0L, updatedAt = localMoment(-1, 9))
+        )))
+
+        assertEquals(listOf("legacy-today"), buildTempTodos(subjects, now).map { it.item.id })
+    }
+
+    /** 两个时刻都读不出来（都是 0）时隐藏，而不是让脏数据常驻分区。 */
+    @Test
+    fun tempTodoVisible_withoutAnyMoment_hidesDoneItem() {
+        assertFalse(tempTodoVisible(TodoItem(id = "x", content = "脏数据", isDone = true, completedAt = 0L, updatedAt = 0L), now))
+        assertTrue(tempTodoVisible(TodoItem(id = "y", content = "没勾", isDone = false, completedAt = 0L, updatedAt = 0L), now))
+    }
+
+    /** 跨 0 点自动重算靠的就是这个睡醒时刻：必须落在下一个本地 0 点之后、且始终为正。 */
+    @Test
+    fun millisUntilNextLocalDay_wakesOnTheFollowingLocalDay() {
+        val before = localMoment(0, 23, 30)
+        val wait = TimeFormat.millisUntilNextLocalDay(before)
+
+        assertTrue("必须为正，否则 delay 会变成忙等：$wait", wait > 0)
+        assertEquals(
+            "醒来就该是新的一天",
+            TimeFormat.localDay(before) + 1,
+            TimeFormat.localDay(before + wait)
+        )
+        // 刚过 0 点时也要拿到下一天的等待时长（时钟回拨等异常不许给出非正值）
+        assertTrue(TimeFormat.millisUntilNextLocalDay(localMoment(1, 0, 0)) >= 1_000L)
+    }
+
+    // ─────────────── 临时代办：打开载体笔记的入口 ───────────────
+
+    @Test
+    fun tempTodoNoteTarget_resolvesCarrierNoteIdWhenItExists() {
+        val subjects = listOf(
+            todoSubject("s1", "购物清单", listOf(TodoItem(id = "n", content = "买米", createdAt = now))),
+            tempSubject(listOf(TodoItem(id = "temp", content = "拿快递", createdAt = now)))
+        )
+        val target = tempTodoNoteTarget(subjects)
+
+        assertEquals(TempTodo.SUBJECT_ID, target)
+        assertEquals("temp-todos", target)
+    }
+
+    /** 载体笔记是惰性创建的，还没建时不给出入口：那条路由找不到笔记会渲染一个没有返回键的空白页。 */
+    @Test
+    fun tempTodoNoteTarget_nullBeforeCarrierNoteIsCreated() {
+        val subjects = listOf(todoSubject("s1", "购物清单", listOf(
+            TodoItem(id = "n", content = "买米", createdAt = now)
+        )))
+
+        assertNull("笔记还不存在，图标不该出现", tempTodoNoteTarget(subjects))
+        // 分区仍然常驻（还能继续记一条），只是没有打开笔记的落点
+        assertEquals(emptyList<AggregationTodo>(), buildTempTodos(subjects, now))
+    }
+
+    /**
+     * 图标点击只做一件事：把载体笔记 id 交给既有的「打开笔记」回调（宿主那条 subject/{id} 路由）。
+     * Compose 的渲染与点击在 JVM 单测里跑不起来，这里锁住回调入参，免得路由 id 只写在界面里。
+     */
+    @Test
+    fun tempTodoNoteTarget_opensThroughTheExistingNoteCallback() {
+        val subjects = listOf(tempSubject(listOf(TodoItem(id = "temp", content = "拿快递", createdAt = now))))
+        val opened = mutableListOf<String>()
+        val onTodoClick: (String) -> Unit = { opened += it }
+
+        tempTodoNoteTarget(subjects)?.let(onTodoClick)
+
+        assertEquals(listOf(TempTodo.SUBJECT_ID), opened)
     }
 
     private fun aggTodo(subjectId: String, itemId: String, reminder: Boolean = false) =

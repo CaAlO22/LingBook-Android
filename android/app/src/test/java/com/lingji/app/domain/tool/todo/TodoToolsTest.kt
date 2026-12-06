@@ -14,10 +14,12 @@ import io.mockk.coVerify
 import io.mockk.mockk
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
+import java.util.Calendar
 
 class TodoToolsTest {
 
@@ -358,5 +360,56 @@ class TodoToolsTest {
         )
         assertTrue(deleted, deleted.contains("\"success\":true"))
         coVerify(exactly = 1) { repo.deleteTodoItem("x1") }
+    }
+
+    // ── 完成时间 ──
+
+    /** 有完成时刻才输出 completed_at；格式与 reminder_at 同源（本地时区 yyyy-MM-dd HH:mm）。 */
+    @Test
+    fun list_todos_returnsCompletedAtForCheckedTodo() = runTest {
+        val moment = Calendar.getInstance().apply {
+            clear()
+            set(2026, Calendar.DECEMBER, 6, 21, 14, 0)
+        }.timeInMillis
+        coEvery { repo.getSubjectByIdOnce("s1") } returns todoSubject.copy(
+            todoItems = listOf(TodoItem(id = "t1", content = "买牛奶", isDone = true, completedAt = moment))
+        )
+
+        val result = toolMap["list_todos"]!!.execute(params("subject_id" to "s1"))
+
+        assertTrue(result, result.contains("\"completed_at\":\"2026-12-06 21:14\""))
+    }
+
+    /** 升级前勾上的老条目（isDone=true、completedAt=0）不输出这个键，免得模型把 0 当成时刻。 */
+    @Test
+    fun list_todos_omitsCompletedAtWithoutAMoment() = runTest {
+        coEvery { repo.getSubjectByIdOnce("s1") } returns todoSubject
+
+        val result = toolMap["list_todos"]!!.execute(params("subject_id" to "s1"))
+
+        assertTrue("fixture 里 t2 是已完成项", result.contains("\"is_done\":true"))
+        assertFalse("没有完成时刻就不该出现这个字段", result.contains("completed_at"))
+    }
+
+    /** 勾选/取消都只有 repository 一层知道时刻，工具层不自己写、也不旁路。 */
+    @Test
+    fun update_todo_routesEveryCheckThroughTheRepository() = runTest {
+        coEvery { repo.getSubjectByIdOnce("s1") } returns todoSubject
+        coEvery { repo.setTodoItemDone(any(), any()) } returns Unit
+
+        toolMap["update_todo"]!!.execute(params("subject_id" to "s1", "todo_id" to "t1", "done" to true))
+        toolMap["update_todo"]!!.execute(params("subject_id" to "s1", "todo_id" to "t2", "done" to false))
+
+        coVerify(exactly = 1) { repo.setTodoItemDone("t1", true) }
+        coVerify(exactly = 1) { repo.setTodoItemDone("t2", false) }
+    }
+
+    /** 工具说明要告诉模型「没有这个字段意味着什么」，否则它会拿 is_done 反推时间。 */
+    @Test
+    fun list_todos_descriptionMentionsCompletedAt() {
+        val description = toolMap["list_todos"]!!.description
+
+        assertTrue(description, description.contains("completed_at"))
+        assertTrue(description, description.contains("别据此推断完成时间"))
     }
 }
