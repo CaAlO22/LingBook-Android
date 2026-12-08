@@ -1678,7 +1678,11 @@ class SubjectViewModel @Inject constructor(
     private suspend fun replyParentFor(convId: String): String? {
         val persistedLeaf = runCatching { homeChatDao.getConversationById(convId)?.active_leaf_id }.getOrNull()
         val entities = runCatching { homeChatDao.getMessagesOnce(convId) }.getOrNull()
-            ?: return activeLeafId
+        if (entities == null) {
+            // 整表读取失败（超大行触发 CursorWindow 等）时不能退回内存 leaf：它可能为 null，
+            // 那会把这条消息写成新根，整段历史变成兄弟分支。改用只读 id 的查询兜底。
+            return persistedLeaf ?: runCatching { homeChatDao.getLastMessageId(convId) }.getOrNull()
+        }
         currentEntities = entities
         return ChatContextPolicy.replyParent(
             currentLeaf = activeLeafId,
@@ -2452,6 +2456,10 @@ class SubjectViewModel @Inject constructor(
                         visibleTailId = turnParentId,
                         supersededLeafIds = supersededLeafIds
                     )
+                }
+                if (chainParent == null) {
+                    // 整回合挂成新根同样会让历史变成兄弟分支；只有会话确实为空时才允许。
+                    chainParent = runCatching { homeChatDao.getLastMessageId(convId) }.getOrNull()
                 }
                 val visibleEntities = visibleMessages.map { msg ->
                     val eid = UUID.randomUUID().toString()

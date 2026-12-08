@@ -313,6 +313,9 @@ class AndroidWorkflowCompletionSink(
             .getOrNull() ?: return
         val now = System.currentTimeMillis()
         val receiptId = UUID.randomUUID().toString()
+        // leaf 为空时不能直接写成新根：那会把整段历史变成兄弟分支，界面与导出只剩回执之后的内容。
+        val parentId = conversation.active_leaf_id
+            ?: runCatching { homeChatDao.getLastMessageId(conversationId) }.getOrNull()
         val inserted = runCatching {
             homeChatDao.insertMessageAndAdvanceLeaf(
                 HomeMessageEntity(
@@ -323,7 +326,7 @@ class AndroidWorkflowCompletionSink(
                     tool_calls_json = null,
                     timestamp = now,
                     updatedAt = now,
-                    parent_id = conversation.active_leaf_id
+                    parent_id = parentId
                 )
             )
         }.isSuccess

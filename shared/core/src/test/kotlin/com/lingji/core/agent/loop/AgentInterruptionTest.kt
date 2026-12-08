@@ -140,6 +140,34 @@ class AgentInterruptionTest {
     }
 
     /**
+     * 断在工具调用途中：既没有半截正文也没有中间行，但工具确实已经在跑（工作流就是先点亮运行岛
+     * 再返回），这时也必须留一条中断标记——否则用户看到的就是「我发了消息，agent 一句话都没有」。
+     */
+    @Test
+    fun `break inside a tool call still leaves a trace`() = runBlocking {
+        val interruptions = mutableListOf<AgentInterruption>()
+
+        assertFailsWith<CancellationException> {
+            AgentLoop(
+                llm = ToolRoundLlm(interim = ""),
+                prompts = FakePromptContext,
+                images = InMemoryImageStore()
+            ).run(
+                question = "跑一下工作流",
+                priorMessages = emptyList(),
+                tools = CancellingTools(),
+                config = AgentRunConfig(SystemPromptBuilder.Scope.GLOBAL, maxIterations = 3, maxTotalIterations = 3),
+                callbacks = AgentCallbacks(onToken = { }, onInterrupted = { interruptions.add(it) })
+            )
+        }
+
+        val interruption = interruptions.single()
+        assertTrue(interruption.partial.isBlank())
+        assertEquals("web_search", interruption.pendingTool)
+        assertTrue(interruption.worthPersisting(intermediateRows = 0), "断在工具途中也要留痕")
+    }
+
+    /**
      * 中途发言已经作为 note 行落过库，工具执行途中被打断时不能再把同一句话
      * 当成「正在写的回答」重复落成 assistant 半截。
      */

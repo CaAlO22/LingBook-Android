@@ -1,5 +1,9 @@
 package com.lingji.agent.conversation
 
+import com.lingji.agent.llm.ChatMessage
+import com.lingji.agent.llm.ContentPart
+import com.lingji.agent.llm.TextContentPart
+
 /**
  * 会话落库行与模型上下文/分支归属的统一规则。
  *
@@ -88,5 +92,49 @@ object ChatContextPolicy {
         // 内存里没有 leaf（刚进会话或数据被外部改过）时，用界面最后一条气泡兜底，
         // 绝不能退回 null——那会把回复写成一个新的根节点，整段历史从上下文里消失。
         else -> visibleTailId
+    }
+
+    /**
+     * 回传模型前把连续同角色消息并成一条。
+     *
+     * 主动会话的活动路径常常以「灵记自己说的话」开头，一条主动消息就是一条 assistant 行
+     * （见 [modelRole]）。连续几条主动消息会让请求里出现「assistant 后面还是 assistant」，
+     * 上游直接 400「an assistant message must follow a user message」——用户看到的就是
+     * 「我发了消息，agent 一句话都没有」，而界面上那条报错气泡才是真正的原因。
+     *
+     * 只合并 user / assistant，且两边都没有 tool_calls：工具调用必须和它的 tool 结果成对，
+     * tool 行本身也允许连续（并行调用），都不能动。
+     */
+    fun mergeConsecutiveRoles(messages: List<ChatMessage>): List<ChatMessage> {
+        if (messages.size < 2) return messages
+        val merged = mutableListOf<ChatMessage>()
+        for (msg in messages) {
+            val last = merged.lastOrNull()
+            if (last != null && last.role == msg.role && last.role in MERGEABLE_ROLES &&
+                last.tool_calls.isNullOrEmpty() && msg.tool_calls.isNullOrEmpty()
+            ) {
+                merged[merged.lastIndex] = last.copy(content = joinContent(last.content, msg.content))
+            } else {
+                merged.add(msg)
+            }
+        }
+        return merged
+    }
+
+    private val MERGEABLE_ROLES = setOf(ROLE_USER, ROLE_ASSISTANT)
+
+    /** 纯文本直接换行拼接；带图片时把文本转成 text part 一起拼，避免丢图。 */
+    private fun joinContent(first: Any?, second: Any?): Any? {
+        val parts = contentParts(first) + contentParts(second)
+        if (parts.isEmpty()) return null
+        val texts = parts.filterIsInstance<TextContentPart>()
+        return if (texts.size == parts.size) texts.joinToString("\n\n") { it.text } else parts
+    }
+
+    private fun contentParts(content: Any?): List<ContentPart> = when (content) {
+        null -> emptyList()
+        is String -> if (content.isBlank()) emptyList() else listOf(TextContentPart(text = content))
+        is List<*> -> content.filterIsInstance<ContentPart>()
+        else -> listOf(TextContentPart(text = content.toString()))
     }
 }

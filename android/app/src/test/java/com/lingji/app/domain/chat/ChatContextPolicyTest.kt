@@ -1,6 +1,12 @@
 package com.lingji.app.domain.chat
 
 import com.lingji.agent.conversation.ChatContextPolicy
+import com.lingji.agent.llm.ChatMessage
+import com.lingji.agent.llm.ImageContentPart
+import com.lingji.agent.llm.ImageUrl
+import com.lingji.agent.llm.TextContentPart
+import com.lingji.agent.llm.ToolCall
+import com.lingji.agent.llm.ToolCallFunction
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -203,5 +209,58 @@ class ChatContextPolicyTest {
             pathFromPersistedLeaf = tree.path(notice), visibleTailId = user,
             supersededLeafIds = superseded
         ))
+    }
+
+    // ───────────── 上游角色交替：连续同角色会 400 ─────────────
+
+    @Test
+    fun mergeConsecutiveRoles_proactiveChainBecomesOneAssistantTurn() {
+        // 主动会话的真实形态：两条待确认问句 + 一条闲聊，全是灵记自己说的话
+        val merged = ChatContextPolicy.mergeConsecutiveRoles(
+            listOf(
+                ChatMessage("assistant", "以后工作流里说打开「灵记」，都默认选 com.lingji.app 这个吗？"),
+                ChatMessage("assistant", "打开「QQ」时默认就指 QQ 主应用吗？"),
+                ChatMessage("assistant", "正定阵判别那条待办还挂着呢，今天顺手清掉？"),
+                ChatMessage("user", "那给我讲解一下吧")
+            )
+        )
+
+        assertEquals(2, merged.size)
+        assertEquals("assistant", merged[0].role)
+        assertEquals(
+            "以后工作流里说打开「灵记」，都默认选 com.lingji.app 这个吗？\n\n" +
+                "打开「QQ」时默认就指 QQ 主应用吗？\n\n" +
+                "正定阵判别那条待办还挂着呢，今天顺手清掉？",
+            merged[0].content
+        )
+        assertEquals("user", merged[1].role)
+    }
+
+    @Test
+    fun mergeConsecutiveRoles_keepsToolCallPairsAndToolRows() {
+        val call = ToolCall("call-1", function = ToolCallFunction("web_search", """{"query":"灵记"}"""))
+        val messages = listOf(
+            ChatMessage("assistant", "我搜一下", tool_calls = listOf(call)),
+            ChatMessage("assistant", "这句不能并进带工具调用的那条"),
+            ChatMessage("tool", "结果一", toolCallId = "call-1"),
+            ChatMessage("tool", "结果二", toolCallId = "call-2")
+        )
+
+        assertEquals("工具调用与其结果必须成对，tool 行允许连续", messages, ChatContextPolicy.mergeConsecutiveRoles(messages))
+    }
+
+    @Test
+    fun mergeConsecutiveRoles_keepsImagesWhenMerging() {
+        val merged = ChatContextPolicy.mergeConsecutiveRoles(
+            listOf(
+                ChatMessage("user", listOf(TextContentPart(text = "看这张图"), ImageContentPart(imageUrl = ImageUrl("data:image/png;base64,x")))),
+                ChatMessage("user", "再补一句")
+            )
+        )
+
+        assertEquals(1, merged.size)
+        val parts = merged[0].content as List<*>
+        assertEquals(3, parts.size)
+        assertTrue("文本要转成 text part 一起拼，不能丢图", parts.any { it is ImageContentPart })
     }
 }

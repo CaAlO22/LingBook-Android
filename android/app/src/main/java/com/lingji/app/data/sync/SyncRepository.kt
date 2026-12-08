@@ -760,7 +760,10 @@ class SyncRepository @Inject constructor(
                 }
                 // REPLACE 会先删行触发 CASCADE 清掉本地消息，故存在时走纯 UPDATE
                 val updated = homeChatDao.updateConversationFull(
-                    entity.id, entity.title, entity.created_at, entity.updated_at, entity.active_leaf_id
+                    entity.id, entity.title, entity.created_at, entity.updated_at,
+                    // 旧客户端 payload 没有 active_leaf_id，Gson 补不出 Kotlin 默认值。把它覆盖成本地 leaf
+                    // 会让下一条后台消息写成新根，整段历史从活动路径上消失（界面与导出都只剩后半截）。
+                    entity.active_leaf_id ?: local?.active_leaf_id
                 )
                 if (updated == 0) homeChatDao.insertConversation(entity)
                 count++
@@ -793,7 +796,13 @@ class SyncRepository @Inject constructor(
                 // read_at 是设备级状态，不随云端覆盖；同一事件跨设备 id 不同时保留本地主键，
                 // 避免 REPLACE 删除旧消息、丢失已读状态或让会话叶子指向不存在的消息。
                 val merged = if (local != null) {
-                    normalized.copy(id = local.id, read_at = local.read_at)
+                    normalized.copy(
+                        id = local.id,
+                        read_at = local.read_at,
+                        // 同理：旧 payload 缺 parent_id 时不能把本地已有的父链抹成 null，
+                        // 否则这条消息变成新根，它之前的整段历史就从活动路径上消失了。
+                        parent_id = normalized.parent_id ?: local.parent_id
+                    )
                 } else {
                     normalized
                 }

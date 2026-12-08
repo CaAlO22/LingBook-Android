@@ -3,6 +3,7 @@ package com.lingji.agent.loop
 import com.google.gson.Gson
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
+import com.lingji.agent.conversation.ChatContextPolicy
 import com.lingji.agent.image.ImageStore
 import com.lingji.agent.llm.ChatMessage
 import com.lingji.agent.llm.ContentPart
@@ -78,16 +79,25 @@ class AgentCallbacks(
  */
 data class AgentInterruption(
     val partial: String,
-    val reason: String
+    val reason: String,
+    /**
+     * 被打断时正在执行、还没返回的工具名；没有在途工具调用时为 null。
+     *
+     * 平台的工具行只在工具**返回之后**才产生，所以断在工具调用途中的回合既没有半截正文、
+     * 也没有中间行——用户看到的就是「我发了消息，agent 一句话都没有」。这类回合必须落一条
+     * 中断标记，否则运行岛明明已经点亮过（run_workflow 就是先点灯再返回），却什么都不留痕。
+     */
+    val pendingTool: String? = null
 ) {
     /**
      * 这条被打断的回合值不值得落库。
      *
      * @param intermediateRows 本轮已经产生的可见中间行（工具调用、中途发言）条数
-     * @return 半截正文和中间行都没有时返回 false：那时界面上本来就没东西，
+     * @return 半截正文和中间行都没有、也没有在途工具时返回 false：那时界面上本来就没东西，
      *   写一条只有标记的空回答只会把「没配好 key」这类失败伪装成「模型答了一半」
      */
-    fun worthPersisting(intermediateRows: Int): Boolean = partial.isNotBlank() || intermediateRows > 0
+    fun worthPersisting(intermediateRows: Int): Boolean =
+        partial.isNotBlank() || intermediateRows > 0 || pendingTool != null
 }
 
 /**
@@ -132,6 +142,8 @@ class AgentLoop(
             callbacks.onReasoning(delta)
             if (trace.hasReasoning()) callbacks.onThinkingElapsed(trace.elapsedMillis())
         }
+        // 正在执行、还没返回的工具名：断在工具调用途中时平台据此决定要不要留一条中断标记。
+        var pendingTool: String? = null
         try {
             // 子代理可用时追加 subagent 工具
             val toolSchemas = tools.schemas()
@@ -168,10 +180,15 @@ class AgentLoop(
             // 换模型或关闭思考后，剥掉历史里残留的 reasoning_content；
             // 工具图片只保留最新两张，用户图片不受影响。
             val history = ToolImageInjection.pruneHistoryToolImages(priorMessages)
-            messages.addAll(history.map { msg ->
-                if (keepReasoning || msg.reasoning_content == null) msg
-                else msg.copy(reasoning_content = null)
-            })
+            // 连续同角色合并：主动会话里几条主动消息连着落在路径上，直接发会被上游 400 拒掉。
+            messages.addAll(
+                ChatContextPolicy.mergeConsecutiveRoles(
+                    history.map { msg ->
+                        if (keepReasoning || msg.reasoning_content == null) msg
+                        else msg.copy(reasoning_content = null)
+                    }
+                )
+            )
             // 构建用户消息：有图片且模型支持视觉时为多模态，否则纯文本
             if (config.imageInput && inputImages.isNotEmpty() && supportsVision) {
                 val parts = mutableListOf<ContentPart>(TextContentPart(text = question))
@@ -255,6 +272,7 @@ class AgentLoop(
                     if (config.injectWorkflowRequestContext && toolName == "run_workflow") {
                         params.withWorkflowRequestContext(question, imageNumbers)
                     }
+                    pendingTool = toolName
                     val result = if (toolName == SubagentTool.NAME && hasAssistant) {
                         val task = params.get("task")?.takeIf { it.isJsonPrimitive }?.asString
                         if (task.isNullOrBlank()) {
@@ -275,6 +293,7 @@ class AgentLoop(
                     } else {
                         tools.executeTool(toolName, params)
                     }
+                    pendingTool = null
                     // 引用来源在共享层就记下来：两端只需要落库与渲染，不必各自解析工具文本。
                     trace.noteToolResult(toolName, result)
                     callbacks.onToolCall(toolName, argsString, result)
@@ -313,11 +332,11 @@ class AgentLoop(
         } catch (e: CancellationException) {
             // 被打断：把已经流出来的那半截交给平台落库，等写完再抛。
             // 抛出去之后调用方的协程就死了，没有任何地方能再替这段内容兜底。
-            emitInterruption(answerText, trace, callbacks, e.message ?: "已停止生成")
+            emitInterruption(answerText, trace, callbacks, e.message ?: "已停止生成", pendingTool)
             throw e
         } catch (e: Exception) {
             val reason = e.message ?: "Agent 执行失败"
-            emitInterruption(answerText, trace, callbacks, reason)
+            emitInterruption(answerText, trace, callbacks, reason, pendingTool)
             callbacks.onError(reason)
         }
     }
@@ -332,13 +351,16 @@ class AgentLoop(
         answerText: StringBuilder,
         trace: AgentTurnTrace,
         callbacks: AgentCallbacks,
-        reason: String
+        reason: String,
+        pendingTool: String? = null
     ) {
         val partial = Sanitize.output(answerText.toString())
         // 没有半截正文时沿用 summary(null)，与改动前「异常收尾」的引用口径一致。
         callbacks.onTurnSummary(trace.summary(partial.ifBlank { null }))
         try {
-            callbacks.onInterrupted(AgentInterruption(partial = partial, reason = reason))
+            callbacks.onInterrupted(
+                AgentInterruption(partial = partial, reason = reason, pendingTool = pendingTool)
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {

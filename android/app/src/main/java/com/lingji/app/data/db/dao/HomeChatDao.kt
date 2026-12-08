@@ -97,7 +97,10 @@ interface HomeChatDao {
                 )
             )
         }
-        val row = message.copy(parent_id = message.parent_id ?: existing?.active_leaf_id)
+        // 会话已存在但 leaf 为空（如云同步把 active_leaf_id 覆盖成 null）时不能写成新根：
+        // 那会把整段历史变成兄弟分支，界面与导出只剩这一条之后的内容。
+        val fallbackParent = existing?.let { it.active_leaf_id ?: getLastMessageId(conversationId) }
+        val row = message.copy(parent_id = message.parent_id ?: fallbackParent)
         val inserted = insertMessageIgnore(row)
         if (inserted <= 0) return false
         updateConversationTitleAndLeaf(
@@ -181,6 +184,15 @@ interface HomeChatDao {
 
     @Query("SELECT * FROM home_messages WHERE conversation_id = :conversationId")
     suspend fun getMessagesOnce(conversationId: String): List<HomeMessageEntity>
+
+    /**
+     * 只取最新一条的 id，不读正文：整表读取因超大行抛 CursorWindow 时用它兜底。
+     *
+     * 挂载点一旦退化成 null，这条消息就成了新根，整段历史变成兄弟分支，界面与导出只剩它之后的内容。
+     * 因此凡是「会话里已经有消息」的场景，都必须先经这里确认会话真的为空，才允许写 null 父节点。
+     */
+    @Query("SELECT id FROM home_messages WHERE conversation_id = :conversationId ORDER BY timestamp DESC LIMIT 1")
+    suspend fun getLastMessageId(conversationId: String): String?
 
     /** 信息岛：只取消息 id（删除会话写墓碑用），避免把超大正文读进 CursorWindow。 */
     @Query("SELECT id FROM home_messages WHERE conversation_id = :conversationId")
