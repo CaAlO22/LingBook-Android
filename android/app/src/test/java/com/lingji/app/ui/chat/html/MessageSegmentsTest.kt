@@ -102,6 +102,42 @@ class MessageSegmentsTest {
         assertEquals(listOf(MessageSegment.Markdown(text)), segments)
     }
 
+    /** 裸 HTML 块之后还有正文：正文必须回到 markdown，不能被一起塞进图示快照。 */
+    @Test
+    fun markdownAfterRawHtmlBlock_isNotSwallowedIntoHtmlSegment() {
+        val source = """
+            现在把 A 抽出来单独看。
+
+            <div style="font-family:system-ui">
+            <svg viewBox="0 0 340 132">
+              <rect x="10" y="22" width="150" height="30" fill="#6aa9e0"/>
+              <text x="85" y="42">B₁ 0.5</text>
+            </svg>
+            </div>
+
+            示例里取似然 ${'$'}P(A|B_1)=0.1${'$'}。**后验与先验的乘积成正比**。
+        """.trimIndent()
+
+        val segments = parseMessageSegments(source)
+
+        assertEquals(3, segments.size)
+        assertTrue(segments[0] is MessageSegment.Markdown)
+        assertEquals("<div style=\"font-family:system-ui\">\n<svg viewBox=\"0 0 340 132\">\n  <rect x=\"10\" y=\"22\" width=\"150\" height=\"30\" fill=\"#6aa9e0\"/>\n  <text x=\"85\" y=\"42\">B₁ 0.5</text>\n</svg>\n</div>", (segments[1] as MessageSegment.Html).code)
+        val tail = segments[2] as MessageSegment.Markdown
+        assertTrue(tail.text.trimStart().startsWith("示例里取似然"))
+        assertTrue(tail.text.contains("**后验与先验的乘积成正比**"))
+    }
+
+    /** 连续两个裸 HTML 元素（样式 + 内容）仍算同一段，否则样式会随分段丢失。 */
+    @Test
+    fun adjacentRawHtmlElements_stayInOneSegment() {
+        val source = "<style>.a{color:red}</style>\n\n<div class=\"a\">你好</div>\n\n后面还有正文"
+        val segments = parseMessageSegments(source)
+        assertEquals(2, segments.size)
+        assertEquals("<style>.a{color:red}</style>\n\n<div class=\"a\">你好</div>", (segments[0] as MessageSegment.Html).code)
+        assertEquals("后面还有正文", (segments[1] as MessageSegment.Markdown).text.trim())
+    }
+
     @Test
     fun streamingUnclosedHtmlDocument_staysMarkdownUntilClosed() {
         assertTrue(

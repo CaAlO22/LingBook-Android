@@ -36,18 +36,18 @@ object HtmlSandbox {
 
     internal const val MAX_MODEL_HTML_BYTES = 64 * 1024
     private const val OVERSIZE_NOTICE_HTML = "<p>内联 HTML 内容超过 64 KB，已停止加载。</p>"
-    private val RAW_TEXT_ELEMENTS = setOf(
+    internal val RAW_TEXT_ELEMENTS = setOf(
         "script", "style", "title", "textarea", "xmp", "iframe", "noembed", "noframes", "noscript"
     )
 
-    private data class HtmlTag(
+    internal data class HtmlTag(
         val name: String,
         val start: Int,
         val end: Int,
         val closing: Boolean
     )
 
-    private fun readHtmlTag(html: String, start: Int): HtmlTag? {
+    internal fun readHtmlTag(html: String, start: Int): HtmlTag? {
         if (html.getOrNull(start) != '<') return null
         var cursor = start + 1
         val closing = html.getOrNull(cursor) == '/'
@@ -77,7 +77,7 @@ object HtmlSandbox {
         return null
     }
 
-    private fun declarationEnd(html: String, start: Int): Int {
+    internal fun declarationEnd(html: String, start: Int): Int {
         var cursor = start + 2
         var quote: Char? = null
         while (cursor < html.length) {
@@ -95,7 +95,7 @@ object HtmlSandbox {
         return html.length
     }
 
-    private fun rawTextEnd(html: String, contentStart: Int, name: String): Int {
+    internal fun rawTextEnd(html: String, contentStart: Int, name: String): Int {
         val closingPrefix = "</$name"
         var searchFrom = contentStart
         while (searchFrom < html.length) {

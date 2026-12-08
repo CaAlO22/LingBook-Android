@@ -35,6 +35,12 @@ private val STRONG_HTML_TAIL = Regex(
     RegexOption.IGNORE_CASE
 )
 
+/** 空元素：没有闭合标签，不参与配平计数。 */
+private val VOID_TAGS = setOf(
+    "area", "base", "br", "col", "embed", "hr", "img", "input",
+    "link", "meta", "param", "source", "track", "wbr"
+)
+
 fun parseMessageSegments(content: String, streaming: Boolean = false): List<MessageSegment> {
     if (content.isBlank()) return emptyList()
     val segments = mutableListOf<MessageSegment>()
@@ -76,26 +82,104 @@ private fun findFenceClose(content: String, from: Int, fence: String): IntRange?
     return closing.find(content, from)?.range
 }
 
-/** markdown 段里可能还混着裸 HTML：拆出来交给图示渲染，避免被 Markwon 整段吞掉。 */
+/**
+ * markdown 段里可能还混着裸 HTML：拆出来交给图示渲染，避免被 Markwon 整段吞掉。
+ * 裸 HTML 只到顶层元素闭合为止，后面紧跟的块级标签并入同一段（样式与内容不能拆成两张快照），
+ * 其余正文继续按 markdown 解析——否则 HTML 块后面的整篇正文都会变成图示里的裸文本。
+ */
 private fun markdownSegments(text: String, streaming: Boolean): List<MessageSegment> {
     if (text.isBlank()) return emptyList()
-    val start = findRawHtmlStart(text, streaming)
-    if (start < 0) return listOf(MessageSegment.Markdown(text))
-    val head = text.substring(0, start)
-    return buildList {
-        if (head.isNotBlank()) add(MessageSegment.Markdown(head))
-        add(MessageSegment.Html(text.substring(start).trim()))
+    val segments = mutableListOf<MessageSegment>()
+    var cursor = 0
+    while (true) {
+        val start = findRawHtmlStart(text, cursor, streaming)
+        if (start < 0) break
+        val end = findRawHtmlEnd(text, start)
+        if (end <= start) break
+        val head = text.substring(cursor, start)
+        if (head.isNotBlank()) segments += MessageSegment.Markdown(head)
+        segments += MessageSegment.Html(text.substring(start, end).trim())
+        cursor = end
     }
+    if (cursor < text.length) {
+        val tail = text.substring(cursor)
+        if (tail.isNotBlank()) segments += MessageSegment.Markdown(tail)
+    }
+    return segments
 }
 
-private fun findRawHtmlStart(text: String, streaming: Boolean): Int {
-    val match = BLOCK_TAG.find(text) ?: return -1
-    val tail = text.substring(match.range.first)
-    val complete = STRONG_HTML_TAIL.containsMatchIn(tail)
-    val atLineStart = text.substring(0, match.range.first).substringAfterLast('\n').isBlank()
+private fun findRawHtmlStart(text: String, from: Int, streaming: Boolean): Int {
+    val match = BLOCK_TAG.find(text, from) ?: return -1
+    val start = match.range.first
+    val block = text.substring(start, findRawHtmlEnd(text, start))
+    val complete = STRONG_HTML_TAIL.containsMatchIn(block)
+    val atLineStart = text.substring(0, start).substringAfterLast('\n').isBlank()
     // 行首标签直接认定；正文里提到标签名时，要求同一段里确实有 HTML 结构闭合标签。
     if (!atLineStart && !complete) return -1
     // 流式期间裸 HTML 每个 token 都在变，等到结构闭合再切换，避免逐字重渲染快照。
     if (streaming && !complete) return -1
-    return match.range.first
+    return start
+}
+
+/** 顶层元素闭合后，只有紧跟的块级标签才并入同一段；正文一律留给 markdown。 */
+private fun nextBlockTagStart(text: String, from: Int): Int? {
+    var index = from
+    while (index < text.length && text[index].isWhitespace()) index++
+    if (index >= text.length) return null
+    return if (BLOCK_TAG.matchAt(text, index) != null) index else null
+}
+
+/**
+ * 裸 HTML 段的结束位置（不含）：按标签配平找到顶层元素闭合处。
+ * 模型被截断、标签配不平时退回第一个强闭合标签，都没有才沿用「直到文末」。
+ */
+private fun findRawHtmlEnd(text: String, start: Int): Int {
+    var depth = 0
+    var end = -1
+    var cursor = start
+    while (cursor < text.length) {
+        val tagStart = text.indexOf('<', cursor)
+        if (tagStart < 0) break
+        if (text.startsWith("<!--", tagStart)) {
+            val close = text.indexOf("-->", tagStart + 4)
+            cursor = if (close < 0) text.length else close + 3
+            if (depth == 0) end = cursor
+            continue
+        }
+        if (text.startsWith("<![CDATA[", tagStart)) {
+            val close = text.indexOf("]]>", tagStart + 9)
+            cursor = if (close < 0) text.length else close + 3
+            if (depth == 0) end = cursor
+            continue
+        }
+        if (text.startsWith("<!", tagStart) || text.startsWith("<?", tagStart)) {
+            cursor = HtmlSandbox.declarationEnd(text, tagStart)
+            if (depth == 0) end = cursor
+            continue
+        }
+        val tag = HtmlSandbox.readHtmlTag(text, tagStart)
+        if (tag == null) {
+            cursor = tagStart + 1
+            continue
+        }
+        // 原始文本元素（style/script…）开闭一起跳过，里面的 '<' 不参与配平。
+        cursor = if (!tag.closing && tag.name in HtmlSandbox.RAW_TEXT_ELEMENTS) {
+            HtmlSandbox.rawTextEnd(text, tag.end, tag.name)
+        } else {
+            tag.end
+        }
+        when {
+            tag.closing -> if (depth > 0) depth--
+            tag.name in HtmlSandbox.RAW_TEXT_ELEMENTS -> Unit
+            tag.name in VOID_TAGS || text.substring(tagStart, tag.end).endsWith("/>") -> Unit
+            else -> depth++
+        }
+        if (depth == 0) {
+            end = cursor
+            cursor = nextBlockTagStart(text, cursor) ?: break
+        }
+    }
+    if (end > start) return end
+    val firstTail = STRONG_HTML_TAIL.find(text, start) ?: return text.length
+    return firstTail.range.last + 1
 }
