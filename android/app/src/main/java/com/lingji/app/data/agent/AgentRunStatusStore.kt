@@ -130,6 +130,7 @@ class AgentRunStatusStore @Inject constructor() {
      * 工作流开始时置为运行中，换节点时更新节点名，结束时移除该 run；多运行并存时展示最近更新的一个。
      * [detail] 用于展示最近一步的耗时等信息（如「截屏延时 1.2s」），换节点时传空即可清空。
      */
+    @Synchronized
     fun syncWorkflow(
         runId: String,
         running: Boolean,
@@ -150,6 +151,7 @@ class AgentRunStatusStore @Inject constructor() {
      * 工作流节点的模型流式输出。只保留每个通道的最近一段（上游已按字数截尾），
      * 避免把整段 token 流塞进状态里导致运行岛频繁重组、悬浮岛文字过长。
      */
+    @Synchronized
     fun syncWorkflowStream(runId: String, reasoningLine: String, outputLine: String) {
         val now = System.currentTimeMillis()
         val existing = activeWorkflows[runId] ?: return
@@ -161,6 +163,7 @@ class AgentRunStatusStore @Inject constructor() {
         recomputeWorkflowStatus(now)
     }
 
+    // 必须在活动表的同一把锁内发布，避免旧快照覆盖已停止的状态。
     private fun recomputeWorkflowStatus(now: Long) {
         val current = activeWorkflows.values.maxByOrNull { it.at }
         _workflowStatus.update { old ->
