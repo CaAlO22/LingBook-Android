@@ -10,6 +10,7 @@ import com.lingji.agent.llm.TextContentPart
 import com.lingji.agent.loop.AgentCallbacks
 import com.lingji.agent.loop.AgentInterruption
 import com.lingji.agent.loop.AgentTurnSummary
+import com.lingji.agent.conversation.ChatContextPolicy
 import com.lingji.agent.conversation.ChatInterruption
 import com.lingji.agent.port.PromptContext
 import com.lingji.agent.port.PromptHabit
@@ -184,7 +185,7 @@ class LingentController(
                         conversationId = loaded.second?.id,
                         allMessages = loaded.third,
                         messages = ConversationRepository.path(loaded.third, loaded.second?.activeLeafId)
-                            .filter { msg -> WorkflowCompletionReport.isVisibleMessage(msg.role, msg.content) })
+                            .filter { msg -> ConversationRepository.isVisibleMessage(msg) })
                 }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { reportError("读取会话失败：${e.message}") }
@@ -282,22 +283,13 @@ class LingentController(
         mutableState.update {
             if (it.conversationId != id) it else it.copy(conversations = loaded.first, allMessages = loaded.third,
                 messages = ConversationRepository.path(loaded.third, leaf ?: loaded.second?.activeLeafId)
-                    .filter { msg -> WorkflowCompletionReport.isVisibleMessage(msg.role, msg.content) })
+                    .filter { msg -> ConversationRepository.isVisibleMessage(msg) })
         }
     }
 
     private suspend fun runTurn(user: DesktopMessage, config: AISettings, token: Long) {
         val all = withContext(Dispatchers.IO) { repository.messages(user.conversationId) }
-        val prior = ConversationRepository.path(all, user.id).dropLast(1)
-            .filter {
-                it.role == "user" || it.role == "assistant" ||
-                    // 工作流回执界面不展示，但下一轮必须作为用户输入让 agent 看到
-                    WorkflowCompletionReport.isContextMessage(it.role, it.content)
-            }
-            .map {
-                val role = WorkflowCompletionReport.contextRole(it.role, it.content) ?: it.role
-                ChatMessage(role, historyContent(it))
-            }
+        val prior = modelHistory(ConversationRepository.path(all, user.id).dropLast(1))
         val visible = mutableListOf<Pair<String, String>>()
         var answer: String? = null
         var failure: String? = null
@@ -447,7 +439,7 @@ class LingentController(
         val current = mutableState.value
         mutate {
             val title = current.conversations.find { it.id == current.conversationId }?.title ?: "Lingent"
-            file.writeText("# $title\n\n" + current.messages.joinToString("\n\n---\n\n") { "## ${it.role}\n\n${it.content}" })
+            file.writeText(exportMarkdown(title, current.messages))
         }
     }
     private fun mutate(action: () -> Unit) {
@@ -459,6 +451,18 @@ class LingentController(
     }
 
     companion object {
+        internal fun modelHistory(path: List<DesktopMessage>): List<ChatMessage> = path.mapNotNull { message ->
+            ChatContextPolicy.modelRole(
+                message.role, message.proactiveSource,
+                WorkflowCompletionReport.isContextMessage(message.role, message.content),
+                message.eventKey
+            )?.let { role -> ChatMessage(role, historyContent(message)) }
+        }
+
+        internal fun exportMarkdown(title: String, messages: List<DesktopMessage>): String =
+            "# $title\n\n" + messages.filter { ConversationRepository.isVisibleMessage(it) }
+                .joinToString("\n\n---\n\n") { "## ${it.role}\n\n${it.content}" }
+
         private val imageRegex = Regex("""!\[[^\]]*]\((data:image/[^;)]+;base64,[^)]+)\)""")
         fun imageUris(content: String) = imageRegex.findAll(content).map { it.groupValues[1] }.toList()
         fun textOnly(content: String) = imageRegex.replace(content, "").trim()

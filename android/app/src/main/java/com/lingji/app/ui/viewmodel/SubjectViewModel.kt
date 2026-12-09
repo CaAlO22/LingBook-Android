@@ -329,7 +329,10 @@ class SubjectViewModel @Inject constructor(
     /** 把当前首页对话导出为 Markdown，写入用户在系统文件选择器中指定的位置。 */
     fun exportCurrentConversation(uri: Uri, onResult: (Boolean) -> Unit) {
         val state = _uiState.value
-        if (state.homeMessages.isEmpty()) {
+        val messages = state.homeMessages.filterNot {
+            isContextOnly(it.role, it.content, it.eventKey)
+        }
+        if (messages.isEmpty()) {
             onResult(false)
             return
         }
@@ -343,8 +346,8 @@ class SubjectViewModel @Inject constructor(
             val content = buildString {
                 append("# ").append(title).append("\n\n")
                 append("- 导出时间：").append(timeFormat.format(java.util.Date())).append('\n')
-                append("- 消息数：").append(state.homeMessages.size).append("\n\n---\n\n")
-                state.homeMessages.forEach { msg ->
+                append("- 消息数：").append(messages.size).append("\n\n---\n\n")
+                messages.forEach { msg ->
                     val label = when (msg.role) {
                         "user" -> "你"
                         "assistant", "note" -> "灵记"
@@ -1715,9 +1718,13 @@ class SubjectViewModel @Inject constructor(
     private fun hiddenRowIds(entities: List<HomeMessageEntity>, path: List<HomeMessageEntity>): Set<String> =
         ChatAnswerVersions.hiddenPathIds(versionRows(entities), path.map { it.id })
 
-    /** 工作流回执等只进上下文的消息：不参与界面渲染与版本导航。 */
+    /** 内部提醒与工作流回执不参与界面渲染及版本导航，但保留树节点。 */
     private fun isContextOnly(e: HomeMessageEntity): Boolean =
-        WorkflowCompletionReport.isContextMessage(e.role, e.content)
+        isContextOnly(e.role, e.content, e.event_key)
+
+    private fun isContextOnly(role: String, content: String, eventKey: String?): Boolean =
+        WorkflowCompletionReport.isContextMessage(role, content) ||
+            ChatContextPolicy.isInternalNotice(role, eventKey)
 
     /** 折叠上下文节点后的父 id：回执之后的用户消息仍归属到原分支层级。 */
     private fun uiParentId(e: HomeMessageEntity, byId: Map<String, HomeMessageEntity>): String? {
@@ -1747,7 +1754,7 @@ class SubjectViewModel @Inject constructor(
 
     /** 活动路径 → UI 消息，附版本导航元数据（用户消息按兄弟用户消息计，agent 消息按同轮回答版本计）。 */
     private fun buildUiMessages(entities: List<HomeMessageEntity>): List<HomeChatMessage> {
-        // 工作流回执只进上下文，不渲染；路径仍保留节点，版本/分支元数据需跳过它。
+        // 内部提醒与回执不渲染；路径仍保留节点，版本/分支元数据需跳过它们。
         val byId = entities.associateBy { it.id }
         val rows = versionRows(entities)
         val resolved = resolvePath(entities, activeLeafId)
@@ -1755,7 +1762,7 @@ class SubjectViewModel @Inject constructor(
         // 不过滤就会两条回答平铺。旧数据因此在不改写数据库的前提下收成「单版本 + 可切换」。
         val superseded = hiddenRowIds(entities, resolved)
         val path = resolved.filter {
-            WorkflowCompletionReport.isVisibleMessage(it.role, it.content) && it.id !in superseded
+            !isContextOnly(it) && it.id !in superseded
         }
         if (path.isEmpty()) return emptyList()
         val children = entities.groupBy { uiParentId(it, byId) }
@@ -1839,7 +1846,8 @@ class SubjectViewModel @Inject constructor(
         val history = path.filter { it.id !in hidden }.mapNotNull { e ->
             ChatContextPolicy.modelRole(
                 e.role, e.proactive_type,
-                WorkflowCompletionReport.isContextMessage(e.role, e.content)
+                WorkflowCompletionReport.isContextMessage(e.role, e.content),
+                e.event_key
             )?.let { role ->
                 if (e.tool_calls_json != null) {
                     val tc = Gson().fromJson(e.tool_calls_json, Array<ToolCall>::class.java)

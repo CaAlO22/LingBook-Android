@@ -571,6 +571,7 @@
     <string name="notice_user_title">灵记助理提醒</string>
     <string name="notice_self_done_title">灵记助理完成了定时任务</string>
     <string name="notice_self_failed_title">定时任务未能执行</string>
+    <string name="notice_self_failed_message">定时提醒执行失败：%1$s</string>
     <string name="say_chat_title">灵记想和你聊聊</string>
     <string name="say_urgent_title">灵记·紧急提醒</string>
     <!-- 信息岛：Android 16 灵动岛通知 -->

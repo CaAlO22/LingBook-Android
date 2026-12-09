@@ -200,7 +200,7 @@ class NoticeExecutionService : Service() {
             appendInboxMessage(
                 conversationId = conversationId,
                 role = "system",
-                content = "⏰ 定时提醒「${notice.content}」执行失败：$reason",
+                content = getString(R.string.notice_self_failed_message, reason),
                 eventKey = "notice:$id:failed:${reason.hashCode()}"
             )
         }
@@ -218,12 +218,6 @@ class NoticeExecutionService : Service() {
 
     private suspend fun persistToInbox(notice: AgentNoticeEntity, answer: String): String {
         val conversationId = HomeChatDao.proactiveConversationId(System.currentTimeMillis())
-        appendInboxMessage(
-            conversationId = conversationId,
-            role = "system",
-            content = "⏰ 定时提醒到期：${notice.content}",
-            eventKey = "notice:${notice.id}:due"
-        )
         appendInboxMessage(
             conversationId = conversationId,
             role = "assistant",

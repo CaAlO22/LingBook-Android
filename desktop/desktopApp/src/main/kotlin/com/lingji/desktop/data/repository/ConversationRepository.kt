@@ -2,6 +2,7 @@ package com.lingji.desktop.data.repository
 
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import com.lingji.agent.conversation.ChatContextPolicy
 import com.lingji.agent.search.WebCitation
 import com.lingji.agent.search.WebCitations
 import com.lingji.agent.workflow.WorkflowCompletionReport
@@ -29,6 +30,8 @@ data class DesktopMessage(
     val citations: List<WebCitation> = emptyList(),
     /** 本轮实测思考毫秒数；0 表示没开启思考，界面不显示「思考 xx 秒」。 */
     val thinkingMs: Long = 0L,
+    val proactiveSource: String = "",
+    val eventKey: String? = null,
 )
 
 /** 对话消息树；同步 JSON 原地补丁，绝不以 UI 数据类重建既有行。所有变更使用同一数据库事务。 */
@@ -250,6 +253,8 @@ class ConversationRepository(private val db: LingjiDesktopDb) {
                             // 键名与安卓实体字段一致，云端同步过来的行两端都能直接读
                             citations = WebCitations.decode(json.text("citations_json")),
                             thinkingMs = json.number("thinking_ms") ?: 0L,
+                            proactiveSource = json.text("proactive_type").orEmpty(),
+                            eventKey = json.text("event_key"),
                         ))
                     }
                 }.sortedWith(messageOrder)
@@ -366,7 +371,10 @@ class ConversationRepository(private val db: LingjiDesktopDb) {
         }
 
         private fun isContextOnly(message: DesktopMessage): Boolean =
-            WorkflowCompletionReport.isContextMessage(message.role, message.content)
+            WorkflowCompletionReport.isContextMessage(message.role, message.content) ||
+                ChatContextPolicy.isInternalNotice(message.role, message.eventKey)
+
+        fun isVisibleMessage(message: DesktopMessage): Boolean = !isContextOnly(message)
 
         /** 折叠上下文节点后的父 id；回执不参与版本导航。 */
         private fun uiParentId(

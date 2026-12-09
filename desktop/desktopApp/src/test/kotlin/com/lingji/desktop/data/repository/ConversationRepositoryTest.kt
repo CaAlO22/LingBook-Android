@@ -2,7 +2,7 @@ package com.lingji.desktop.data.repository
 
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
-import com.lingji.agent.conversation.ChatContextPolicy
+import com.google.gson.JsonPrimitive
 import com.lingji.agent.conversation.ChatInterruption
 import com.lingji.agent.search.WebCitation
 import com.lingji.agent.search.WebCitations
@@ -12,6 +12,7 @@ import com.lingji.core.sync.SyncTombstone
 import com.lingji.desktop.data.db.LingjiDesktopDb
 import com.lingji.desktop.data.sync.DesktopSyncConfigStore
 import com.lingji.desktop.data.sync.DesktopSyncLocalStore
+import com.lingji.desktop.ui.LingentController
 import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
@@ -165,7 +166,7 @@ class ConversationRepositoryTest {
         assertTrue(WorkflowCompletionReport.isContextMessage(receipt.role, receipt.content))
 
         val visible = ConversationRepository.path(all, answer.id)
-            .filter { WorkflowCompletionReport.isVisibleMessage(it.role, it.content) }
+            .filter { ConversationRepository.isVisibleMessage(it) }
         assertEquals(listOf(user.id, answer.id), visible.map { it.id })
         assertTrue(ConversationRepository.path(all, answer.id).any { it.id == receipt.id })
 
@@ -538,7 +539,7 @@ class ConversationRepositoryTest {
         // 中间行不进模型上下文，半截进：不会和过程记录重复一遍
         assertEquals(
             listOf("user", "assistant", "user"),
-            history.mapNotNull { ChatContextPolicy.modelRole(it.role, "", WorkflowCompletionReport.isContextMessage(it.role, it.content)) }
+            LingentController.modelHistory(history).map { it.role }
         )
 
         restart()
@@ -566,6 +567,109 @@ class ConversationRepositoryTest {
         assertEquals(2, repo.messages(conv.id).count { it.role == "assistant" })
     }
 
+    @Test
+    fun `synced due is hidden from display export and model without rewriting its ancestry`() {
+        seedConversation("notice", 100, """, "active_leaf_id":"urgent"""")
+        seedMessage("due", "notice", "system", null, 101,
+            """, "proactive_type":"NOTICE", "event_key":"notice:n:due", "future":{"keep":true}""",
+            content = "内部任务：给自己设下一天提醒")
+        seedMessage("answer", "notice", "assistant", "due", 102,
+            """, "proactive_type":"NOTICE", "event_key":"notice:n:answer"""", content = "晚安，明天见。")
+        seedMessage("confirm", "notice", "system", "answer", 103,
+            """, "proactive_type":"CONFIRM", "event_key":"confirm:day:1"""", content = "记下这个习惯吗？")
+        seedMessage("chat", "notice", "system", "confirm", 104,
+            """, "proactive_type":"CHAT", "event_key":"chat:day:1"""", content = "今天过得怎么样？")
+        seedMessage("urgent", "notice", "system", "chat", 105,
+            """, "proactive_type":"URGENT", "event_key":"urgent:day:1"""", content = "快到出发时间了。")
+        val original = repo.messages("notice").associate { it.id to raw("home_messages", it.id) }
+        val originalConversation = raw("home_conversations", "notice")
+        restart()
+
+        val all = repo.messages("notice")
+        val path = ConversationRepository.path(all, repo.conversation("notice")!!.activeLeafId)
+        assertEquals(listOf("due", "answer", "confirm", "chat", "urgent"), path.map { it.id })
+        assertEquals("NOTICE", all.first().proactiveSource)
+        assertEquals("notice:n:due", all.first().eventKey)
+        val visible = path.filter { ConversationRepository.isVisibleMessage(it) }
+        assertEquals(listOf("answer", "confirm", "chat", "urgent"), visible.map { it.id })
+        val history = LingentController.modelHistory(path)
+        assertEquals(List(4) { "assistant" }, history.map { it.role })
+        assertEquals(visible.map { it.content }, history.map { it.content })
+        assertEquals("# 提醒\n\n" + visible.joinToString("\n\n---\n\n") { "## ${it.role}\n\n${it.content}" },
+            LingentController.exportMarkdown("提醒", path))
+        assertEquals(originalConversation, raw("home_conversations", "notice"))
+        assertEquals(original, all.associate { it.id to raw("home_messages", it.id) })
+        assertTrue(tombstones().isEmpty())
+
+        val user = repo.append("notice", "user", "记吧", repo.conversation("notice")!!.activeLeafId)
+        val reply = repo.append("notice", "assistant", "已记下。", user.id)
+        assertEquals("urgent", user.parentId)
+        val continued = ConversationRepository.path(repo.messages("notice"), reply.id)
+        assertEquals(path.map { it.id } + listOf(user.id, reply.id), continued.map { it.id })
+        assertEquals(listOf("assistant", "assistant", "assistant", "assistant", "user", "assistant"),
+            LingentController.modelHistory(continued).map { it.role })
+        assertEquals(original, all.associate { it.id to raw("home_messages", it.id) })
+    }
+
+    @Test
+    fun `due nodes are skipped by turn and version navigation while descendants stay reachable`() {
+        seedConversation("versions", 100, """, "active_leaf_id":"answer"""")
+        seedMessage("user", "versions", "user", null, 101)
+        seedMessage("due", "versions", "system", "user", 102,
+            """, "proactive_type":"NOTICE", "event_key":"notice:n:due"""")
+        seedMessage("answer", "versions", "assistant", "due", 103,
+            """, "proactive_type":"NOTICE", "event_key":"notice:n:answer"""")
+        val followUp = repo.append("versions", "user", "继续", "answer")
+        val followAnswer = repo.append("versions", "assistant", "继续回答", followUp.id)
+        val alternate = repo.append("versions", "assistant", "另一版本", "user")
+        val originalDue = raw("home_messages", "due")
+        val all = repo.messages("versions")
+        assertEquals("answer", ConversationRepository.turnStart(all, "answer")?.id)
+        assertEquals(listOf("answer", alternate.id), ConversationRepository.siblings(all, "answer").map { it.id })
+        repo.switchVersion("versions", alternate.id, -1)
+        assertEquals(followAnswer.id, repo.conversation("versions")!!.activeLeafId)
+        assertEquals(listOf("user", "answer", followUp.id, followAnswer.id),
+            ConversationRepository.path(repo.messages("versions"), followAnswer.id)
+                .filter { ConversationRepository.isVisibleMessage(it) }.map { it.id })
+        repo.switchVersion("versions", "answer", 1)
+        assertEquals(alternate.id, repo.conversation("versions")!!.activeLeafId)
+        assertEquals(originalDue, raw("home_messages", "due"))
+        assertTrue(tombstones().isEmpty())
+    }
+
+    @Test
+    fun `visibility uses exact role and event key and keeps workflow model context`() {
+        val base = DesktopMessage("m", "c", "system", "普通提醒", 1L, null, proactiveSource = "NOTICE")
+        val cases = listOf(
+            base.copy(eventKey = "notice:x:due") to false,
+            base.copy(eventKey = "notice:due") to false,
+            base.copy(eventKey = "notice:x:due", proactiveSource = "") to false,
+            base.copy(role = "assistant", eventKey = "notice:x:due") to true,
+            base.copy(role = "user", eventKey = "notice:x:due") to true,
+            base.copy(role = "System", eventKey = "notice:x:due") to true,
+            base.copy(eventKey = "Notice:x:due") to true,
+            base.copy(eventKey = "notice:x:Due") to true,
+            base.copy(eventKey = "notice:x:due:extra") to true,
+            base.copy(eventKey = "other:notice:x:due") to true,
+            base.copy(eventKey = "notice:x:answer") to true,
+            base.copy(eventKey = "notice:x:failed:1") to true,
+            base.copy(eventKey = "confirm:x:due", proactiveSource = "CONFIRM") to true,
+            base.copy(eventKey = "") to true,
+            base to true
+        )
+        cases.forEach { (message, expected) ->
+            assertEquals(expected, ConversationRepository.isVisibleMessage(message), "${message.role} / ${message.eventKey}")
+            assertEquals(expected, LingentController.modelHistory(listOf(message)).isNotEmpty())
+        }
+        val receipt = base.copy(role = WorkflowCompletionReport.CONTEXT_ONLY_ROLE, content = "工作流回执")
+        val legacyReceipt = base.copy(content = WorkflowCompletionReport.HEADER + "\n运行结束")
+        listOf(receipt, legacyReceipt).forEach {
+            assertTrue(!ConversationRepository.isVisibleMessage(it))
+            assertEquals("user", LingentController.modelHistory(listOf(it)).single().role)
+            assertEquals("# 回执\n\n", LingentController.exportMarkdown("回执", listOf(it)))
+        }
+    }
+
     private fun restart() {
         db.close()
         db = LingjiDesktopDb(file)
@@ -577,9 +681,12 @@ class ConversationRepositoryTest {
         runBlocking { DesktopSyncLocalStore(db).applyRow("home_conversations", SyncRow("home_conversations", id, updated, payload), false) }
     }
 
-    private fun seedMessage(id: String, conv: String, role: String, parent: String?, time: Long, extra: String = "") {
+    private fun seedMessage(
+        id: String, conv: String, role: String, parent: String?, time: Long,
+        extra: String = "", content: String = "安卓内容"
+    ) {
         val parentJson = if (parent == null) "null" else "\"$parent\""
-        val payload = """{"id":"$id","conversation_id":"$conv","role":"$role","content":"安卓内容","timestamp":$time,"updatedAt":$time,"parent_id":$parentJson$extra}"""
+        val payload = """{"id":"$id","conversation_id":"$conv","role":"$role","content":${JsonPrimitive(content)},"timestamp":$time,"updatedAt":$time,"parent_id":$parentJson$extra}"""
         runBlocking { DesktopSyncLocalStore(db).applyRow("home_messages", SyncRow("home_messages", id, time, payload), false) }
     }
 

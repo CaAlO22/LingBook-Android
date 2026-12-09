@@ -50,7 +50,9 @@ interface HomeChatDao {
     fun getMessages(conversationId: String): Flow<List<HomeMessageEntity>>
 
     /** Lingent 胶囊未读点：统计主动会话中的结构化主动消息，隐藏的旧收件箱不计入。 */
-    @Query("SELECT COUNT(*) FROM home_messages WHERE conversation_id != 'agent-notice-inbox' AND proactive_type != '' AND read_at = 0")
+    @Query("SELECT COUNT(*) FROM home_messages WHERE conversation_id != 'agent-notice-inbox' AND proactive_type != '' AND read_at = 0 " +
+        "AND NOT (role = 'system' AND COALESCE(event_key, '') GLOB 'notice:*' " +
+        "AND COALESCE(event_key, '') GLOB '*:due')")
     fun observeUnreadProactiveCount(): Flow<Int>
 
     /** 打开 Lingent 页即清除主动消息未读，不要求当前会话切到对应会话。 */
