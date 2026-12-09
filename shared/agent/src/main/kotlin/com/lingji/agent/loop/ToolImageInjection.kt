@@ -90,8 +90,9 @@ object ToolImageInjection {
             if (message.role != "user") return@forEachIndexed
             val parts = message.content as? List<*> ?: return@forEachIndexed
             if (!isToolImageMessage(parts)) return@forEachIndexed
-            parts.forEachIndexed { partIndex, part ->
-                if (part is ImageContentPart) slots.add(messageIndex to partIndex)
+            // 合并后的续问和用户附图位于下一个文本 part 之后，不属于工具图片块。
+            parts.drop(1).takeWhile { it is ImageContentPart }.indices.forEach { index ->
+                slots.add(messageIndex to index + 1)
             }
         }
         if (slots.size <= keepLatest) return messages
@@ -109,11 +110,9 @@ object ToolImageInjection {
             val placeholder = if (stillHasImage) {
                 TextContentPart(text = "[已省略 ${droppedParts.size} 张较早的工具图片]")
             } else {
-                // 本条消息的图片全部被裁剪：整条消息收敛成一句占位说明
                 TextContentPart(text = "[此处曾有 ${droppedParts.size} 张工具图片，已从上下文省略]")
             }
-            val content = if (stillHasImage) kept + placeholder else listOf(placeholder)
-            message.copy(content = content)
+            message.copy(content = kept + placeholder)
         }
     }
 
