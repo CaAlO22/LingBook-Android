@@ -176,32 +176,28 @@ class AgentLoop(
                 includeWorkflowPrompt = config.includeWorkflowPrompt
             )
 
-            val messages = mutableListOf<ChatMessage>(ChatMessage("system", systemPrompt))
+            val initialMessages = mutableListOf<ChatMessage>(ChatMessage("system", systemPrompt))
             // 换模型或关闭思考后，剥掉历史里残留的 reasoning_content；
             // 工具图片只保留最新两张，用户图片不受影响。
             val history = ToolImageInjection.pruneHistoryToolImages(priorMessages)
-            // 连续同角色合并：主动会话里几条主动消息连着落在路径上，直接发会被上游 400 拒掉。
-            messages.addAll(
-                ChatContextPolicy.mergeConsecutiveRoles(
-                    history.map { msg ->
-                        if (keepReasoning || msg.reasoning_content == null) msg
-                        else msg.copy(reasoning_content = null)
-                    }
-                )
-            )
+            initialMessages.addAll(history.map { msg ->
+                if (keepReasoning || msg.reasoning_content == null) msg
+                else msg.copy(reasoning_content = null)
+            })
             // 构建用户消息：有图片且模型支持视觉时为多模态，否则纯文本
             if (config.imageInput && inputImages.isNotEmpty() && supportsVision) {
                 val parts = mutableListOf<ContentPart>(TextContentPart(text = question))
                 inputImages.forEach { uri ->
                     parts.add(ImageContentPart(imageUrl = ImageUrl(uri)))
                 }
-                messages.add(ChatMessage("user", parts))
+                initialMessages.add(ChatMessage("user", parts))
             } else if (config.imageInput && inputImages.isNotEmpty() && !supportsVision) {
                 val imageInfo = "编号 ${imageNumbers.first()}-${imageNumbers.last()}"
-                messages.add(ChatMessage("user", "$question\n\n[附图片${inputImages.size}张，$imageInfo，当前模型不支持图片识别]"))
+                initialMessages.add(ChatMessage("user", "$question\n\n[附图片${inputImages.size}张，$imageInfo，当前模型不支持图片识别]"))
             } else {
-                messages.add(ChatMessage("user", question))
+                initialMessages.add(ChatMessage("user", question))
             }
+            val messages = ChatContextPolicy.normalizeForRequest(initialMessages).toMutableList()
 
             var budget = config.maxIterations
             var total = 0

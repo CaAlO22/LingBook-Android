@@ -32,7 +32,13 @@ object ChatContextPolicy {
      *   新增来源类型只要保持非空即可，下面的规则按「有没有来源标记」判断，不需要逐个枚举。
      * @param contextOnly 只进上下文、不渲染的行（工作流结束回执），按用户输入注入。
      */
-    fun modelRole(role: String, proactiveSource: String, contextOnly: Boolean): String? = when {
+    fun modelRole(
+        role: String,
+        proactiveSource: String,
+        contextOnly: Boolean,
+        eventKey: String? = null
+    ): String? = when {
+        isInternalNotice(role, eventKey) -> null
         contextOnly -> ROLE_USER
         role == ROLE_TOOL || role == ROLE_NOTE -> null
         // 主动消息是灵记自己说出去的话：必须以 assistant 身份回到上下文，
@@ -43,6 +49,10 @@ object ChatContextPolicy {
         role == ROLE_SYSTEM -> null
         else -> role
     }
+
+    fun isInternalNotice(role: String, eventKey: String?): Boolean =
+        role == ROLE_SYSTEM && eventKey != null &&
+            eventKey.startsWith("notice:") && eventKey.endsWith(":due")
 
     /**
      * 后台写入推进了会话 leaf 之后，界面持有的内存 leaf 是否应当跟随。
@@ -119,6 +129,16 @@ object ChatContextPolicy {
             }
         }
         return merged
+    }
+
+    fun normalizeForRequest(messages: List<ChatMessage>): List<ChatMessage> {
+        val merged = mergeConsecutiveRoles(messages)
+        val firstTurn = merged.indexOfFirst { it.role != ROLE_SYSTEM }
+        if (firstTurn < 0 || merged[firstTurn].role != ROLE_ASSISTANT) return merged
+        // 主动会话没有用户开场；仅在请求中补协议起点，不伪造用户发言或改写助手身份。
+        return merged.toMutableList().apply {
+            add(firstTurn, ChatMessage(ROLE_USER, "【主动会话上下文】以下历史消息由助手主动发送，之前没有用户提问。"))
+        }
     }
 
     private val MERGEABLE_ROLES = setOf(ROLE_USER, ROLE_ASSISTANT)

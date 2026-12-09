@@ -70,8 +70,6 @@ class ChatContextPolicyTest {
 
     @Test
     fun modelRole_proactiveSystemRowsEnterHistoryAsAssistant() {
-        // 定时提醒到期行：界面上是「灵记 · 定时提醒」气泡；dream 的问句是「灵记 · 待确认」，
-        // 两者来源标记不同但都必须以 assistant 回到上下文。
         assertEquals("assistant", ChatContextPolicy.modelRole("system", "NOTICE", contextOnly = false))
         assertEquals("assistant", ChatContextPolicy.modelRole("system", "CONFIRM", contextOnly = false))
         assertEquals("assistant", ChatContextPolicy.modelRole("system", "CHAT", contextOnly = false))
@@ -247,6 +245,53 @@ class ChatContextPolicyTest {
         )
 
         assertEquals("工具调用与其结果必须成对，tool 行允许连续", messages, ChatContextPolicy.mergeConsecutiveRoles(messages))
+    }
+
+    @Test
+    fun normalizeForRequest_preservesProactiveSpeakerAndIsIdempotent() {
+        val answer = ChatMessage("assistant", "今天复盘一下？", reasoning_content = "旧思考")
+        val input = listOf(ChatMessage("system", "系统提示"), answer, ChatMessage("user", "好"))
+        val normalized = ChatContextPolicy.normalizeForRequest(input)
+
+        assertEquals(listOf("system", "user", "assistant", "user"), normalized.map { it.role })
+        assertEquals(answer, normalized[2])
+        assertEquals(input.first(), normalized.first())
+        assertEquals(input.last(), normalized.last())
+        assertEquals(normalized, ChatContextPolicy.normalizeForRequest(normalized))
+        assertEquals(3, input.size)
+    }
+
+    @Test
+    fun normalizeForRequest_keepsToolPairsIntact() {
+        val call = ToolCall("call-1", function = ToolCallFunction("list_todos", "{}"))
+        val toolTurn = listOf(
+            ChatMessage("assistant", null, tool_calls = listOf(call)),
+            ChatMessage("tool", "结果", toolCallId = "call-1"),
+            ChatMessage("assistant", "查好了"),
+            ChatMessage("user", "好")
+        )
+        val normalized = ChatContextPolicy.normalizeForRequest(toolTurn)
+        assertEquals("user", normalized.first().role)
+        assertEquals(toolTurn, normalized.drop(1))
+    }
+
+    @Test
+    fun normalizeForRequest_doesNotChangeOrdinaryConversation() {
+        val ordinary = listOf(ChatMessage("system", "提示"), ChatMessage("user", "你好"), ChatMessage("assistant", "你好"))
+        assertEquals(ordinary, ChatContextPolicy.normalizeForRequest(ordinary))
+        assertTrue(ChatContextPolicy.normalizeForRequest(emptyList()).isEmpty())
+        assertEquals(ordinary.take(1), ChatContextPolicy.normalizeForRequest(ordinary.take(1)))
+    }
+
+    @Test
+    fun normalizeForRequest_mergesCurrentInputWithContextOnlyUser() {
+        val normalized = ChatContextPolicy.normalizeForRequest(listOf(
+            ChatMessage("system", "提示"),
+            ChatMessage("user", "工作流回执"),
+            ChatMessage("user", "继续")
+        ))
+        assertEquals(listOf("system", "user"), normalized.map { it.role })
+        assertEquals("工作流回执\n\n继续", normalized.last().content)
     }
 
     @Test
