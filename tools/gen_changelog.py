@@ -143,12 +143,24 @@ def load_existing() -> list:
         return []
 
 
+def preserve_release_history(entries, previous):
+    """迁移 GitHub 仓库后，重建的 Release 有新的发布时间和顺序。"""
+    dates = {e["version"]: e["date"] for e in previous if e.get("date")}
+    order = {v: i for i, v in enumerate(dates)}
+    for entry in entries:
+        if entry["version"] in dates:
+            entry["date"] = dates[entry["version"]]
+    # 新版本保持 GitHub 返回的顺序，已有版本沿用应用内的时间线。
+    entries.sort(key=lambda e: order.get(e["version"], -1))
+
+
 def main():
     version = app_version()
     today = today_string()
 
     try:
         entries = releases_to_entries(fetch_releases())
+        preserve_release_history(entries, load_existing())
         released = {e["version"] for e in entries}
         print("从 GitHub Release 取到 %d 个历史版本" % len(entries))
     except Exception as exc:  # 网络不通时不要抹掉历史日志

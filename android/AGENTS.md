@@ -178,6 +178,7 @@ enum class APIProvider { OPENAI, DOUBAO, XIAOMI, NEWPROVIDER }
    git push gitee main && git push gitee v{versionName}
    ```
 7. **创建 GitHub Release**：
+   - 主仓库为 `CaAlO22/LingBook`。为兼容 v3.6.2 及更早版本内置的 GitHub 更新地址，下一版公开发布时，请在 `CaAlO22/LingBook-Android` 同步发布相同标签、说明和 APK，并验证两边的 `/releases/latest`。
    - 标题格式：`灵记LingBook_{versionName}`
    - 安装包文件名：`LingBook_v{versionName}.apk`
    - Release Notes 详细列出所有更新内容，内容以 `docs/changelog/current.md` 为准，与内置更新日志保持一致
