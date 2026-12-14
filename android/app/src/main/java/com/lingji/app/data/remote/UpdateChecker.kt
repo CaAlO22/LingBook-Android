@@ -109,9 +109,9 @@ class UpdateChecker @Inject constructor(
         const val PART_FILE_NAME = "lingji-update.apk.part"
 
         // GitHub
-        const val GITHUB_API = "https://api.github.com/repos/CaAlO22/LingBook-Android/releases/latest"
-        const val GITHUB_LATEST_HTML = "https://github.com/CaAlO22/LingBook-Android/releases/latest"
-        const val GITHUB_REPO_RELEASES = "https://github.com/CaAlO22/LingBook-Android/releases"
+        const val GITHUB_API = "https://api.github.com/repos/CaAlO22/LingBook/releases/latest"
+        const val GITHUB_LATEST_HTML = "https://github.com/CaAlO22/LingBook/releases/latest"
+        const val GITHUB_REPO_RELEASES = "https://github.com/CaAlO22/LingBook/releases"
 
         // Gitee
         // 使用 /releases 列表而非 /releases/latest：后者在 Gitee 上可能返回非最新 Release，

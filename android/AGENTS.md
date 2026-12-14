@@ -190,13 +190,13 @@ enum class APIProvider { OPENAI, DOUBAO, XIAOMI, NEWPROVIDER }
        timeout 12 bash -c "exec 3<>/dev/tcp/github.com/22" && echo OK
        ssh -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -T git@github.com   # 期望 "Hi <user>! You've successfully authenticated"
        # 2. 用 SSH 地址推送（无需修改 origin）
-       git push git@github.com:CaAlO22/LingBook-Android.git main
-       git push git@github.com:CaAlO22/LingBook-Android.git v{versionName}
+       git push git@github.com:CaAlO22/LingBook.git main
+       git push git@github.com:CaAlO22/LingBook.git v{versionName}
        # 3. 之后照常使用 gh release create（走 api.github.com）
        ```
        排查代理干扰可用 `env -u HTTP_PROXY -u HTTPS_PROXY git ls-remote origin HEAD`。
      - **若 SSH 也不通**：不要改用 `gh release create --target` 绕过——本地提交尚未推送到 GitHub，以远端 main 为 target 会打出指向错误 commit 的标签。此时应如实告知用户 GitHub 侧未同步（含落后的 commit 数量），待网络恢复后补执行 `git push` 与 `gh release create`。Gitee 侧不受影响，应照常完成。
-     - 标签需单独推：`git push main` 不会带上标签；历史版本若曾漏推，可一次性补推（如 `git push git@github.com:CaAlO22/LingBook-Android.git v1.6.8 v1.6.9`）。
+     - 标签需单独推：`git push main` 不会带上标签；历史版本若曾漏推，可一次性补推（如 `git push git@github.com:CaAlO22/LingBook.git v1.6.8 v1.6.9`）。
 8. **创建 Gitee Release**：
    - Gitee 的 `/releases/latest` API 存在 bug（返回最旧而非最新 Release），app 已通过遍历 Release 列表按版本号取最大值绕过，但仍需在 Gitee 创建 Release 以上传 APK 供用户直接下载。
    - **编码注意（重要）**：PowerShell 默认编码为 GB2312 (CP936)，直接用 `curl.exe -d $body` 传参会将中文转码为 GB2312，Gitee 按 UTF-8 解析后变为乱码（`???`）。**必须用 `--data-binary "@file.json"`** 让 curl.exe 直接读取文件原始字节，绕过 PowerShell 编码转换。读取 token 时也必须用 `[System.IO.File]::ReadAllText(..., [System.Text.Encoding]::UTF8)` 而非 `Get-Content`。
