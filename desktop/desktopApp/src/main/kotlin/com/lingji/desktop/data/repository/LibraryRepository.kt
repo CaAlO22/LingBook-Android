@@ -1,5 +1,7 @@
 package com.lingji.desktop.data.repository
 
+import com.google.gson.Gson
+import com.lingji.core.model.PageIndexEntry
 import com.lingji.core.model.Folder
 import com.lingji.core.model.Fragment
 import com.lingji.core.model.NotebookPage
@@ -34,6 +36,15 @@ data class DbStats(
  */
 class LibraryRepository(private val db: LingjiDesktopDb) {
 
+    private val gson = Gson()
+
+    private fun indexes(json: String?): List<PageIndexEntry> = runCatching {
+        gson.fromJson(json, Array<PageIndexEntry>::class.java).orEmpty().map {
+            it.copy(title = it.title.orEmpty(), keywords = it.keywords.orEmpty().filterNotNull(),
+                summary = it.summary.orEmpty(), embedding = it.embedding.orEmpty())
+        }
+    }.getOrDefault(emptyList())
+
     suspend fun load(): LibrarySnapshot = withContext(Dispatchers.IO) {
         db.read { c -> readSnapshot(c) }
     }
@@ -58,12 +69,12 @@ class LibraryRepository(private val db: LingjiDesktopDb) {
                 ps.setString(1, id)
                 ps.executeQuery().use { rs ->
                     val parent = if (rs.next()) rs.getString("parentId") else null
-                    c.prepareStatement("UPDATE subjects SET folderId = ? WHERE folderId = ?").use {
+                    c.prepareStatement("UPDATE subjects SET folderId = ?, updatedAt = $now WHERE folderId = ?").use {
                         it.setString(1, parent)
                         it.setString(2, id)
                         it.executeUpdate()
                     }
-                    c.prepareStatement("UPDATE folders SET parentId = ? WHERE parentId = ?").use {
+                    c.prepareStatement("UPDATE folders SET parentId = ?, updatedAt = $now WHERE parentId = ?").use {
                         it.setString(1, parent)
                         it.setString(2, id)
                         it.executeUpdate()
@@ -80,7 +91,7 @@ class LibraryRepository(private val db: LingjiDesktopDb) {
     suspend fun createNote(type: SubjectType, folderId: String?, title: String): Subject =
         withContext(Dispatchers.IO) {
             val subject = Subject.create(title, type).copy(
-                id = generateId(),
+                aggregatedNote = "",
                 folderId = folderId,
                 orderIndex = nextSubjectOrder(folderId),
                 createdAt = System.currentTimeMillis(),
@@ -122,6 +133,79 @@ class LibraryRepository(private val db: LingjiDesktopDb) {
                 it.executeUpdate()
             }
         }
+    }
+
+    /** 只提交本次编辑变更的行，正文、页面顺序和删除墓碑在同一事务落盘。 */
+    suspend fun saveEdits(before: Subject, after: Subject) = withContext(Dispatchers.IO) {
+        require(before.id == after.id && before.type == after.type)
+        db.write { c ->
+            check(rowExists(c, "subjects", after.id)) { "笔记已被删除" }
+            val now = System.currentTimeMillis()
+            fun <T> diff(table: String, old: List<T>, new: List<T>, id: (T) -> String, write: (T, Int) -> Unit) {
+                val previous = old.withIndex().associateBy { id(it.value) }
+                new.forEachIndexed { i, item ->
+                    val was = previous[id(item)]
+                    if (was?.value != item || (table == "notebook_pages" && was.index != i)) write(item, i)
+                }
+                for (removed in previous.keys - new.map(id).toSet()) {
+                    c.prepareStatement("DELETE FROM $table WHERE id = ? AND subjectId = ?").use {
+                        it.setString(1, removed)
+                        it.setString(2, after.id)
+                        if (it.executeUpdate() > 0) recordTombstone(c, table, removed, now)
+                    }
+                }
+            }
+            diff("notebook_pages", before.pages.orEmpty(), after.pages.orEmpty(), NotebookPage::id) { page, i ->
+                upsertPage(c, after.id, page, i)
+            }
+            diff("fragments", before.fragments + before.unmergedFragments, after.fragments + after.unmergedFragments,
+                Fragment::id) { fragment, _ -> upsertFragment(c, after.id, fragment, !fragment.isMerged) }
+            diff("todo_items", before.todoItems, after.todoItems, TodoItem::id) { item, _ ->
+                upsertTodoItem(c, after.id, item)
+            }
+            if (before.studyPlan != after.studyPlan) {
+                c.prepareStatement("UPDATE subjects SET studyPlan=? WHERE id=?").use {
+                    it.setString(1, after.studyPlan)
+                    it.setString(2, after.id)
+                    it.executeUpdate()
+                }
+            }
+            if (before.pageIndexEntries != after.pageIndexEntries) {
+                c.prepareStatement("UPDATE subjects SET pageIndexJson=? WHERE id=?").use {
+                    it.setString(1, gson.toJson(after.pageIndexEntries.orEmpty()))
+                    it.setString(2, after.id)
+                    it.executeUpdate()
+                }
+            }
+            if (after.type == SubjectType.TODO) {
+                c.prepareStatement("""UPDATE subjects SET todoRepeatType=?, todoRepeatDays=?, todoIntervalDays=?,
+                    todoRepeatAnchorAt=?, todoLastResetAt=?, todoReminderEnabled=?, todoReminderMinutes=?, todoReminderAt=?
+                    WHERE id=?""").use {
+                    it.setString(1, after.todoRepeat.type.name)
+                    it.setString(2, after.todoRepeat.weekDays.sorted().joinToString(","))
+                    it.setInt(3, after.todoRepeat.intervalDays)
+                    it.setLong(4, after.todoRepeat.anchorAt)
+                    it.setLong(5, after.todoLastResetAt)
+                    it.setInt(6, if (after.todoReminderEnabled) 1 else 0)
+                    it.setInt(7, after.todoReminderMinutes)
+                    it.setLong(8, after.todoReminderAt)
+                    it.setString(9, after.id)
+                    it.executeUpdate()
+                }
+            }
+            c.prepareStatement("""UPDATE subjects SET title=?, aggregatedNote=?, prevAggregatedNote=?,
+                lastOpenedPageId=?, todoAutoSortDone=?, updatedAt=? WHERE id=?""").use {
+                it.setString(1, after.title)
+                it.setString(2, after.aggregatedNote)
+                it.setString(3, after.prevAggregatedNote)
+                it.setString(4, after.lastOpenedPageId)
+                it.setInt(5, if (after.todoAutoSortDone) 1 else 0)
+                it.setLong(6, now)
+                it.setString(7, after.id)
+                it.executeUpdate()
+            }
+        }
+        Unit
     }
 
     suspend fun updateSubject(subject: Subject) = withContext(Dispatchers.IO) {
@@ -323,7 +407,7 @@ class LibraryRepository(private val db: LingjiDesktopDb) {
             st.executeQuery(
                 """
                 SELECT id, title, type, aggregatedNote, prevAggregatedNote, studyPlan, createdAt,
-                       orderIndex, lastOpenedPageId, folderId, todoRepeatType, todoRepeatDays,
+                       orderIndex, pageIndexJson, lastOpenedPageId, folderId, todoRepeatType, todoRepeatDays,
                        todoIntervalDays, todoRepeatAnchorAt, todoLastResetAt, todoReminderEnabled,
                        todoReminderMinutes, todoReminderAt, todoAutoSortDone
                 FROM subjects ORDER BY orderIndex, createdAt
@@ -354,7 +438,7 @@ class LibraryRepository(private val db: LingjiDesktopDb) {
         return Subject(
             id = rs.getString("id"),
             title = rs.getString("title"),
-            type = runCatching { SubjectType.valueOf(rs.getString("type")) }.getOrDefault(SubjectType.NOTEBOOK),
+            type = runCatching { SubjectType.valueOf(rs.getString("type").uppercase()) }.getOrDefault(SubjectType.NOTEBOOK),
             aggregatedNote = rs.getString("aggregatedNote").orEmpty(),
             prevAggregatedNote = rs.getString("prevAggregatedNote"),
             studyPlan = rs.getString("studyPlan").orEmpty(),
@@ -362,12 +446,12 @@ class LibraryRepository(private val db: LingjiDesktopDb) {
             orderIndex = rs.getInt("orderIndex"),
             pages = null,
             pageIndex = null,
-            pageIndexEntries = null,
+            pageIndexEntries = indexes(rs.getString("pageIndexJson")),
             lastOpenedPageId = rs.getString("lastOpenedPageId"),
             folderId = rs.getString("folderId"),
             todoItems = emptyList(),
             todoRepeat = TodoRepeat(
-                type = runCatching { TodoRepeatType.valueOf(rs.getString("todoRepeatType")) }
+                type = runCatching { TodoRepeatType.valueOf(rs.getString("todoRepeatType").uppercase()) }
                     .getOrDefault(TodoRepeatType.ONCE),
                 weekDays = days,
                 intervalDays = rs.getInt("todoIntervalDays"),
@@ -474,7 +558,7 @@ class LibraryRepository(private val db: LingjiDesktopDb) {
             ps.setString(6, s.studyPlan)
             ps.setLong(7, s.createdAt)
             ps.setInt(8, s.orderIndex)
-            ps.setString(9, "")
+            ps.setString(9, gson.toJson(s.pageIndexEntries.orEmpty()))
             ps.setString(10, s.lastOpenedPageId)
             ps.setString(11, s.folderId)
             ps.setString(12, s.todoRepeat.type.name)
@@ -525,8 +609,9 @@ class LibraryRepository(private val db: LingjiDesktopDb) {
             ps.setString(4, page.content)
             ps.setInt(5, order)
             ps.setLong(6, page.createdAt)
-            ps.setLong(7, System.currentTimeMillis())
-            ps.setLong(8, page.indexedAt)
+            val now = System.currentTimeMillis()
+            ps.setLong(7, now)
+            ps.setLong(8, if (page.indexedAt > 0 && page.indexedAt >= page.updatedAt) now else 0)
             ps.executeUpdate()
         }
     }

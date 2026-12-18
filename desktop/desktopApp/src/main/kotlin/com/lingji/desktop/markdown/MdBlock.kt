@@ -4,6 +4,7 @@ import androidx.compose.ui.text.AnnotatedString
 
 /** Markdown 解析后的可渲染块；文本块已是带样式的 AnnotatedString。 */
 sealed interface MdBlock {
+    data class Picture(val uri: String) : MdBlock
     data class Heading(val level: Int, val text: AnnotatedString) : MdBlock
     data class Paragraph(val text: AnnotatedString) : MdBlock
     data class Quote(val text: AnnotatedString) : MdBlock

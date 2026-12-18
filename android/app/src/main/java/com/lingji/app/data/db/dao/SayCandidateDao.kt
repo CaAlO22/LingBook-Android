@@ -8,6 +8,12 @@ import com.lingji.app.data.db.entities.SayCandidateEntity
 
 @Dao
 interface SayCandidateDao {
+    @Query("DELETE FROM say_candidates WHERE status IN ('POOL','SCHEDULED','BLOCKED','RETRY_WAIT')")
+    suspend fun clearActive()
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun restore(rows: List<SayCandidateEntity>)
+
     @Query("SELECT * FROM say_candidates ORDER BY createdAt DESC")
     suspend fun getAllOnce(): List<SayCandidateEntity>
 

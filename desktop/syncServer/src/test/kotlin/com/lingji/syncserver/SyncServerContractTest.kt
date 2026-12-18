@@ -180,11 +180,80 @@ class SyncServerContractTest {
     // ── 用例（对应 Python 同名测试）──
 
     @Test
-    fun pingReportsSchemaV6() {
+    fun leaseFencesLateCommitsAndTransfersProgress() {
+        fun request(who: String, op: String, ticket: JsonObject? = null): JsonObject = JsonObject().apply {
+            addProperty("deviceId", "shared")
+            addProperty("schemaVersion", 7)
+            add("agent", JsonObject().apply {
+                addProperty("op", op)
+                addProperty("instance", who)
+                if (ticket != null) {
+                    add("epoch", ticket["epoch"])
+                    add("seq", ticket["seq"])
+                    add("checkpoint", JsonObject().apply {
+                        addProperty("lightRev", 0)
+                        addProperty("dailyDate", "2026-12-14")
+                    })
+                }
+            })
+            if (ticket != null) add("changes", JsonObject().apply {
+                add("agent_memories", JsonArray().apply {
+                    add(JsonObject().apply {
+                        addProperty("id", "memory-$who")
+                        addProperty("updatedAt", 123)
+                    })
+                })
+            })
+        }
+        fun agent(who: String, op: String) = sync(request(who, op)).getAsJsonObject("agent")
+        val first = agent("one", "begin")
+        assertTrue(first["active"].asBoolean)
+        assertFalse(agent("two", "begin")["active"].asBoolean)
+        assertTrue(agent("one", "acquire")["active"].asBoolean)
+        val commit = request("one", "commit", first)
+        assertTrue(sync(commit)["agent"].asJsonObject["committed"].asBoolean)
+        assertEquals(412, json("POST", "/api/sync", commit).first)
+        val late = agent("one", "begin")
+        assertTrue(agent("two", "take")["active"].asBoolean)
+        assertEquals(412, json("POST", "/api/sync", request("one", "commit", late)).first)
+        val b = sync(request("two", "begin"))
+        assertEquals(1, b["rev"].asInt)
+        assertEquals("2026-12-14", b["agent"].asJsonObject["checkpoint"].asJsonObject["dailyDate"].asString)
+        assertEquals(1, b["changes"].asJsonObject["agent_memories"].asJsonArray.size())
+        agent("two", "release")
+        assertTrue(agent("one", "acquire")["active"].asBoolean)
+    }
+
+    @Test
+    fun leaseSurvivesRestartAndExpiresExactlyAtDeadline() {
+        var time = 1000L
+        val file = File(tmp, "restart.db")
+        fun open() = SyncStore(file, File(tmp, "restart-assets")) { time }
+        fun acquire(db: SyncStore, name: String) = db.sync("same", 0L, null, null, 7, JsonObject().apply {
+            addProperty("op", "acquire")
+            addProperty("instance", name)
+        })["agent"].asJsonObject
+        val before = open()
+        val start = try { acquire(before, "first") } finally { before.close() }
+        val after = open()
+        try {
+            time = start["until"].asLong - 1
+            assertFalse(acquire(after, "second")["active"].asBoolean)
+            time++
+            val next = acquire(after, "second")
+            assertTrue(next["active"].asBoolean)
+            assertTrue(next["epoch"].asLong > start["epoch"].asLong)
+        } finally {
+            after.close()
+        }
+    }
+
+    @Test
+    fun pingReportsSchemaV7() {
         val (status, body) = json("GET", "/api/ping", null)
         assertEquals(200, status)
-        assertEquals(6, body.get("schemaVersion").asInt)
-        assertEquals(6, SyncContract.SCHEMA_VERSION)
+        assertEquals(7, body.get("schemaVersion").asInt)
+        assertEquals(7, SyncContract.SCHEMA_VERSION)
     }
 
     @Test
@@ -296,20 +365,20 @@ class SyncServerContractTest {
             add("tombstones", JsonArray())
         })
         assertEquals(200, status)
-        assertEquals(6, body.get("schemaVersion").asInt)
+        assertEquals(7, body.get("schemaVersion").asInt)
         assertFalse(body.getAsJsonObject("changes").has("not_a_table"))
     }
 
     @Test
     fun newClientAgainstOldServerRejectedWith409() {
         val (status, body) = json("POST", "/api/sync", JsonObject().apply {
-            addProperty("deviceId", "FUTURE"); addProperty("schemaVersion", 7); addProperty("lastRev", 0)
+            addProperty("deviceId", "FUTURE"); addProperty("schemaVersion", SyncContract.SCHEMA_VERSION + 1); addProperty("lastRev", 0)
             add("changes", JsonObject()); add("tombstones", JsonArray())
         })
         assertEquals(409, status)
         assertEquals("server_outdated", body.get("error").asString)
-        assertEquals(6, body.get("serverSchemaVersion").asInt)
-        assertEquals(7, body.get("clientSchemaVersion").asInt)
+        assertEquals(SyncContract.SCHEMA_VERSION, body.get("serverSchemaVersion").asInt)
+        assertEquals(SyncContract.SCHEMA_VERSION + 1, body.get("clientSchemaVersion").asInt)
     }
 
     @Test

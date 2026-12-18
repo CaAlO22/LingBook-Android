@@ -1,6 +1,7 @@
 package com.lingji.desktop.ui
 
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.Text
@@ -77,7 +78,7 @@ object ChatImages {
 }
 
 @Composable
-fun ChatImage(uri: String, modifier: Modifier = Modifier) {
+fun ChatImage(uri: String, modifier: Modifier = Modifier, page: Boolean = false) {
     val image by produceState<ImageBitmap?>(null, uri) {
         value = withContext(Dispatchers.IO) {
             runCatching {
@@ -90,6 +91,9 @@ fun ChatImage(uri: String, modifier: Modifier = Modifier) {
             }.getOrNull()
         }
     }
-    image?.let { Image(it, "附图", modifier.widthIn(max = 600.dp).heightIn(max = 320.dp), contentScale = ContentScale.Fit) }
+    image?.let {
+        val size = if (page) modifier.fillMaxWidth() else modifier.widthIn(max = 600.dp).heightIn(max = 320.dp)
+        Image(it, "附图", size, contentScale = if (page) ContentScale.Inside else ContentScale.Fit)
+    }
         ?: Text("图片加载中或格式不可用", color = InkSoft)
 }

@@ -61,6 +61,7 @@ class NoticeMessageVisibilityTest {
             subjectRepository = subjects, settingsRepository = settings,
             llmService = mockk(), providerBalanceService = mockk(), agentService = mockk(),
             homeAgentService = mockk(), indexService = mockk(), fileManager = fileManager,
+            homeFragmentDao = mockk { every { observe() } returns emptyFlow() },
             homeChatDao = dao, chatContentRepair = mockk(), notebookContentRepair = mockk(),
             conversationImageStore = mockk(), syncTombstoneDao = mockk(),
             agentRunStatusStore = AgentRunStatusStore(), workflowRunner = workflow,

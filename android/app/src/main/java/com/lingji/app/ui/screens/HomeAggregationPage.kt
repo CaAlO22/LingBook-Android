@@ -60,7 +60,7 @@ import com.lingji.app.ui.components.notificationSettingsIntent
 import com.lingji.app.ui.components.rememberEnsureNotificationPermission
 import com.lingji.app.ui.components.rememberReminderPermissions
 import com.lingji.app.ui.components.reminderShortText
-import com.lingji.app.ui.viewmodel.HomeFragmentData
+import com.lingji.app.data.db.entities.HomeFragmentEntity
 import com.lingji.app.util.TimeFormat
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
@@ -178,7 +178,7 @@ internal fun tempTodoNoteTarget(subjects: List<Subject>): String? =
     subjects.firstOrNull { it.type == SubjectType.TODO && it.isTempTodoSubject() }?.id
 
 /** 未收录碎片按写入时间最新在前；无时间戳的历史碎片视为最早。 */
-internal fun sortFragmentsNewestFirst(fragments: List<HomeFragmentData>): List<HomeFragmentData> =
+internal fun sortFragmentsNewestFirst(fragments: List<HomeFragmentEntity>): List<HomeFragmentEntity> =
     fragments.sortedByDescending { it.timestamp ?: 0L }
 
 /**
@@ -239,7 +239,7 @@ internal fun aggregationFocusIndex(
 @Composable
 fun HomeAggregationPage(
     subjects: List<Subject>,
-    fragments: List<HomeFragmentData>,
+    fragments: List<HomeFragmentEntity>,
     /**
      * 按 id 打开某篇笔记的编辑页（聚合页沿用宿主 `SubjectGalleryScreen.onSubjectClick`）。
      * 待办卡片用一次；临时代办标题行的笔记图标也用同一个入口打开载体笔记，不另起页面栈。
@@ -487,7 +487,7 @@ fun HomeAggregationPage(
                     stringResource(R.string.aggregation_fragment_section, sortedFragments.size)
                 )
             }
-            items(sortedFragments.size, key = { "frag_$it" }) { index ->
+            items(sortedFragments.size, key = { "frag_${sortedFragments[it].id}" }) { index ->
                 val fragment = sortedFragments[index]
                 AggregationCard(
                     icon = {

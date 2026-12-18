@@ -32,7 +32,7 @@ data class McpServer(
 
 data class MemorySaveResult(val memory: AgentMemory, val duplicate: Boolean = false, val evicted: Int = 0)
 
-/** 本地附加数据，不参与现有同步、不更改主库 schema_version；由主会话持有并关闭 db。 */
+/** 记忆随笔记同步，MCP 配置仅保存在本机；由主会话持有并关闭 db。 */
 class AgentExtrasRepository(private val db: LingjiDesktopDb) {
     private val lock = Any()
     private val mutableMemories = MutableStateFlow<List<AgentMemory>>(emptyList())
@@ -43,12 +43,6 @@ class AgentExtrasRepository(private val db: LingjiDesktopDb) {
     init {
         db.write { c ->
             c.createStatement().use { st ->
-                st.executeUpdate("""
-                    CREATE TABLE IF NOT EXISTS agent_memories (
-                        id TEXT PRIMARY KEY NOT NULL, content TEXT NOT NULL, category TEXT NOT NULL,
-                        createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL
-                    )
-                """.trimIndent())
                 st.executeUpdate("""
                     CREATE TABLE IF NOT EXISTS mcp_servers (
                         id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, url TEXT NOT NULL,
@@ -170,6 +164,16 @@ class AgentExtrasRepository(private val db: LingjiDesktopDb) {
     private fun ResultSet.server() = McpServer(getString("id"), getString("name"), getString("url"), getString("token"), getInt("enabled") != 0, getLong("createdAt"), getLong("updatedAt"))
 
     private fun delete(c: Connection, table: String, id: String) {
+        if (table == "agent_memories") {
+            c.prepareStatement("""
+                INSERT OR REPLACE INTO sync_tombstones(tbl,id,deletedAt)
+                SELECT 'agent_memories',id,MAX(updatedAt + 1, ?) FROM agent_memories WHERE id=?
+            """.trimIndent()).use {
+                it.setLong(1, System.currentTimeMillis())
+                it.setString(2, id)
+                it.executeUpdate()
+            }
+        }
         c.prepareStatement("DELETE FROM $table WHERE id = ?").use { st -> st.setString(1, id); st.executeUpdate() }
     }
 

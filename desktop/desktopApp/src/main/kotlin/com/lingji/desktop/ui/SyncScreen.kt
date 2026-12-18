@@ -13,6 +13,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -25,6 +27,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -38,15 +41,19 @@ import java.awt.Window
 import java.text.SimpleDateFormat
 import java.util.Date
 
-/** M4 云同步页：服务器 / 令牌 / 三类开关 / 手动同步与合并恢复 / 游标状态。 */
+/** M4 云同步页：客户端服务器 / 令牌 / 三类开关 / 手动同步与合并恢复 / 游标状态，以及本机内嵌服务的设置。 */
 @Composable
 fun SyncScreen(
     sync: SyncController,
+    server: EmbeddedServerController,
     syncState: SyncController.UiState,
     ownerWindow: Window,
     onClose: () -> Unit,
 ) {
     val config = syncState.config
+    val serverState by server.state.collectAsState()
+    var confirmRestore by remember { mutableStateOf(false) }
+    if (confirmRestore) Confirm("从云端合并恢复？", "云端更新的内容和删除记录将应用到本机。", "合并恢复", { confirmRestore = false }, sync::restoreMerge)
     var confirmModels by remember { mutableStateOf(false) }
     if (confirmModels) AlertDialog(onDismissRequest = { confirmModels = false },
         title = { Text("开启模型配置同步？") },
@@ -54,16 +61,11 @@ fun SyncScreen(
         confirmButton = { TextButton(onClick = { sync.setModels(true); confirmModels = false }) { Text("开启") } },
         dismissButton = { TextButton(onClick = { confirmModels = false }) { Text("取消") } })
     Column(
-        Modifier.fillMaxSize().background(Paper).padding(horizontal = 28.dp, vertical = 22.dp)
+        Modifier.fillMaxSize().background(Paper).wrapContentWidth(Alignment.CenterHorizontally).widthIn(max = 980.dp).fillMaxWidth().padding(28.dp)
             .verticalScroll(rememberScrollState())
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                "← 返回",
-                fontSize = 13.sp,
-                color = InkSoft,
-                modifier = Modifier.clickable { onClose() }.padding(4.dp),
-            )
+            DeskButton("返回", Mark.Back, onClick = onClose)
             Spacer(Modifier.width(14.dp))
             Text("云同步", fontSize = 22.sp, fontFamily = FontFamily.Serif,
                 fontWeight = FontWeight.SemiBold, color = Ink)
@@ -72,17 +74,9 @@ fun SyncScreen(
         }
 
         Spacer(Modifier.height(16.dp))
-        if (syncState.serverStatus != null) {
-            Text(
-                syncState.serverStatus,
-                fontSize = 12.sp,
-                color = if (syncState.serverStatus.contains("失败")) Color(0xFFB45309) else Color(0xFF047857),
-            )
-            Spacer(Modifier.height(12.dp))
-        }
         Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
             Column(Modifier.weight(1f)) {
-                SyncFieldLabel("服务器地址（内嵌 v6 服务默认 127.0.0.1，可改为外部服务）")
+                SyncFieldLabel("服务器地址")
                 NativeImeTextField(
                     value = config.host,
                     onValueChange = sync::setHost,
@@ -104,7 +98,7 @@ fun SyncScreen(
                 )
             }
             Column(Modifier.weight(1f)) {
-                SyncFieldLabel("访问令牌（可留空）")
+                SyncFieldLabel("访问令牌（可选）")
                 OutlinedTextField(value = config.token, onValueChange = sync::setToken,
                     singleLine = true, visualTransformation = PasswordVisualTransformation(),
                     enabled = !syncState.syncing, modifier = Modifier.fillMaxWidth())
@@ -114,7 +108,7 @@ fun SyncScreen(
         Spacer(Modifier.height(14.dp))
         SyncFieldLabel("同步内容")
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            SyncChip("笔记数据", config.syncNotes) { sync.setNotes(!config.syncNotes) }
+            SyncChip("笔记与助理记忆", config.syncNotes) { sync.setNotes(!config.syncNotes) }
             SyncChip("工作流", config.syncWorkflows) { sync.setWorkflows(!config.syncWorkflows) }
             SyncChip("对话", config.syncChat) { sync.setChat(!config.syncChat) }
             SyncChip("模型配置", config.syncModels) {
@@ -127,10 +121,10 @@ fun SyncScreen(
             SyncButton(if (syncState.syncing) "同步中 …" else "立即同步", primary = true) {
                 if (!syncState.syncing) sync.syncNow()
             }
-            SyncButton("从云端合并恢复") { if (!syncState.syncing) sync.restoreMerge() }
+            SyncButton("从云端合并恢复") { if (!syncState.syncing) confirmRestore = true }
             Spacer(Modifier.weight(1f))
             Text(
-                "lastRev ${syncState.lastRev} · " +
+                "同步版本 ${syncState.lastRev} · " +
                     if (syncState.lastSyncAt > 0) {
                         "上次同步 " + SimpleDateFormat("MM-dd HH:mm:ss").format(Date(syncState.lastSyncAt))
                     } else {
@@ -149,6 +143,11 @@ fun SyncScreen(
                 .padding(14.dp)
         ) {
             Text("同步结果", fontSize = 12.sp, color = InkSoft)
+            (syncState.lastResult as? com.lingji.core.sync.SyncResult.Success)?.agentOwner?.let { owner ->
+                Spacer(Modifier.height(6.dp))
+                val name = owner.ifBlank { "暂无" }
+                Text("本次同步时的主动任务执行设备为 $name。桌面端只同步结果。", fontSize = 12.sp, color = InkSoft)
+            }
             Spacer(Modifier.height(6.dp))
             val result = syncState.result ?: "尚未执行同步。"
             Text(
@@ -159,6 +158,8 @@ fun SyncScreen(
         }
 
         Spacer(Modifier.height(16.dp))
+        ServerPanel(sync, server, serverState, ownerWindow)
+        Spacer(Modifier.height(16.dp))
         Column(
             Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
                 .background(PaperDeep)
@@ -167,10 +168,8 @@ fun SyncScreen(
             Text("合并策略", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Ink)
             Spacer(Modifier.height(6.dp))
             Text(
-                "Last-Write-Wins：同一条记录按 updatedAt 比较，较新者胜出；" +
-                    "删除墓碑的 deletedAt ≥ 记录 updatedAt 时删除胜出。\n" +
-                    "工作流图片走 v6 分片通道（4 MB/片，整张 sha256 校验）；" +
-                    "同步前先比对服务端协议版本，低于本端（v6）时拒绝上传任何数据。",
+                "同一条记录在多台设备上修改时，保留最后一次修改。合并恢复会保留本地新增的笔记，也会应用云端较新的删除记录。\n" +
+                    "127.0.0.1 只能在本机访问。需要跨设备同步时，请填写各设备均能访问的同步服务地址。",
                 fontSize = 12.sp,
                 color = InkSoft,
                 lineHeight = 19.sp,
@@ -186,16 +185,88 @@ private fun SyncFieldLabel(text: String) {
 }
 
 @Composable
-private fun SyncChip(text: String, selected: Boolean, onClick: () -> Unit) {
-    val background = if (selected) Ink else CardWhite
+private fun SyncChip(text: String, selected: Boolean, value: String = if (selected) "开启" else "关闭",
+                     onClick: () -> Unit) {
+    val background = if (selected) Accent else CardWhite
     val foreground = if (selected) Color.White else Ink
     Row(
         Modifier.clip(RoundedCornerShape(8.dp)).background(background)
-            .border(1.dp, if (selected) Ink else Outline, RoundedCornerShape(8.dp))
+            .border(1.dp, if (selected) Accent else Outline, RoundedCornerShape(8.dp))
             .clickable { onClick() }
             .padding(horizontal = 14.dp, vertical = 8.dp)
     ) {
-        Text("$text ${if (selected) "开启" else "关闭"}", fontSize = 12.5.sp, color = foreground)
+        Text("$text $value", fontSize = 12.5.sp, color = foreground)
+    }
+}
+
+/** 信息岛：本机内嵌同步服务——监听范围、端口、令牌与启停；应用后立即重启服务。 */
+@Composable
+private fun ServerPanel(sync: SyncController, server: EmbeddedServerController,
+                        state: EmbeddedServerController.UiState, ownerWindow: Window) {
+    var draft by remember(state.config) { mutableStateOf(state.config) }
+    val dirty = draft != state.config
+    Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+            .background(CardWhite)
+            .border(1.dp, Outline, RoundedCornerShape(10.dp))
+            .padding(14.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("本机同步服务", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Ink)
+            Spacer(Modifier.weight(1f))
+            SyncChip("服务", state.config.enabled) { server.setEnabled(!state.config.enabled) }
+        }
+        Spacer(Modifier.height(8.dp))
+        Text(state.message, fontSize = 12.sp, color = if (state.running) Color(0xFF047857) else Color(0xFFB45309))
+        if (state.addresses.isNotEmpty()) {
+            Spacer(Modifier.height(6.dp))
+            Text("局域网设备请填写下面任一地址：", fontSize = 12.sp, color = InkSoft)
+            state.addresses.forEach { address -> Text(address, fontSize = 12.sp, color = Ink) }
+        }
+        Spacer(Modifier.height(12.dp))
+        SyncFieldLabel("监听范围")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            SyncChip("仅本机", !draft.lan, value = "127.0.0.1") { draft = draft.copy(lan = false) }
+            SyncChip("局域网", draft.lan, value = "0.0.0.0") { draft = draft.copy(lan = true) }
+        }
+        Spacer(Modifier.height(12.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+            Column(Modifier.width(120.dp)) {
+                SyncFieldLabel("服务端口")
+                NativeImeTextField(
+                    value = draft.port.toString(),
+                    onValueChange = { raw ->
+                        raw.filter(Char::isDigit).take(5).toIntOrNull()?.takeIf { it in 1..65535 }
+                            ?.let { draft = draft.copy(port = it) }
+                    },
+                    ownerWindow = ownerWindow,
+                    singleLine = true,
+                    placeholder = "8765",
+                    height = 42.dp,
+                )
+            }
+            Column(Modifier.weight(1f)) {
+                SyncFieldLabel("访问令牌（可选）")
+                OutlinedTextField(value = draft.token, onValueChange = { draft = draft.copy(token = it) },
+                    singleLine = true, visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth())
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        if (draft.lan && draft.token.isBlank()) {
+            Text("未设置访问令牌：局域网内任何设备都能读写并清空同步库，建议先填令牌再开启。",
+                fontSize = 12.sp, color = Color(0xFFB45309))
+        }
+        if (draft.lan) {
+            Text("首次监听 0.0.0.0 时 Windows 会弹出防火墙提示，请允许专用网络访问，否则局域网设备连不上。",
+                fontSize = 12.sp, color = InkSoft)
+        }
+        Spacer(Modifier.height(10.dp))
+        SyncButton(if (dirty) "应用并重启服务" else "重启服务", primary = dirty) {
+            server.apply(draft)
+            // 客户端仍指向本机服务时，端口与令牌会被一并对齐，这里刷新客户端配置显示
+            sync.reload()
+        }
     }
 }
 
@@ -203,8 +274,8 @@ private fun SyncChip(text: String, selected: Boolean, onClick: () -> Unit) {
 private fun SyncButton(text: String, primary: Boolean = false, onClick: () -> Unit) {
     Row(
         Modifier.clip(RoundedCornerShape(8.dp))
-            .background(if (primary) Ink else CardWhite)
-            .border(1.dp, if (primary) Ink else Outline, RoundedCornerShape(8.dp))
+            .background(if (primary) Accent else CardWhite)
+            .border(1.dp, if (primary) Accent else Outline, RoundedCornerShape(8.dp))
             .clickable { onClick() }
             .padding(horizontal = 14.dp, vertical = 8.dp)
     ) {

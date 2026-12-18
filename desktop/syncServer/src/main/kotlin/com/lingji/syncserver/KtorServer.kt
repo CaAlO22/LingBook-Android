@@ -211,9 +211,13 @@ fun Application.syncModule(store: SyncStore, token: String?) {
             val changes = payload.get("changes") as? JsonObject
             val tombstones = payload.get("tombstones") as? JsonArray ?: JsonArray()
             try {
-                val result = store.sync(deviceId, lastRev, changes, tombstones, clientSchema)
+                val agent = payload.get("agent")
+                if (agent != null && !agent.isJsonObject) throw ApiError(400, "invalid_agent", "expected object")
+                val result = store.sync(deviceId, lastRev, changes, tombstones, clientSchema, agent as? JsonObject)
                 result.addProperty("schemaVersion", SyncContract.SCHEMA_VERSION)
                 call.respondJson(HttpStatusCode.OK, result)
+            } catch (e: ApiError) {
+                call.respondJson(HttpStatusCode.fromValue(e.status), errorJson(e.code))
             } catch (t: Throwable) {
                 call.respondJson(HttpStatusCode.InternalServerError, serverError(t))
             }
@@ -248,6 +252,8 @@ fun Application.syncModule(store: SyncStore, token: String?) {
                 val result = store.reset(tables, deviceId)
                 result.addProperty("schemaVersion", SyncContract.SCHEMA_VERSION)
                 call.respondJson(HttpStatusCode.OK, result)
+            } catch (e: ApiError) {
+                call.respondJson(HttpStatusCode.fromValue(e.status), errorJson(e.code))
             } catch (t: Throwable) {
                 call.respondJson(HttpStatusCode.InternalServerError, serverError(t))
             }

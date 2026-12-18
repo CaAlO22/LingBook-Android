@@ -6,7 +6,6 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
 import com.lingji.app.data.db.entities.HomeConversationEntity
-import com.lingji.app.data.db.entities.HomeFragmentEntity
 import com.lingji.app.data.db.entities.HomeMessageEntity
 import kotlinx.coroutines.flow.Flow
 import java.time.Instant
@@ -245,18 +244,4 @@ interface HomeChatDao {
 
     @Query("DELETE FROM home_conversations")
     suspend fun deleteAllConversations()
-
-    // ── Home fragments ──
-
-    @Query("SELECT * FROM home_fragments ORDER BY position ASC")
-    fun getFragments(): Flow<List<HomeFragmentEntity>>
-
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertFragment(fragment: HomeFragmentEntity)
-
-    @Query("DELETE FROM home_fragments WHERE id = :id")
-    suspend fun deleteFragment(id: Long)
-
-    @Query("DELETE FROM home_fragments")
-    suspend fun clearAllFragments()
 }

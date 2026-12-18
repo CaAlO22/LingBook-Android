@@ -8,6 +8,15 @@ import com.lingji.app.data.db.entities.HabitEntity
 
 @Dao
 interface HabitDao {
+    @Query("SELECT * FROM habits WHERE updatedAt > :since")
+    suspend fun updatedSince(since: Long): List<HabitEntity>
+
+    @Query("DELETE FROM habits WHERE key = :id")
+    suspend fun removeSynced(id: String)
+
+    @Query("DELETE FROM habits")
+    suspend fun clearSynced()
+
     @Query("SELECT * FROM habits ORDER BY score DESC, updatedAt DESC")
     suspend fun getAllOnce(): List<HabitEntity>
 

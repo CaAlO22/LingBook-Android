@@ -1,8 +1,6 @@
 package com.lingji.app.data.dream
 
-import androidx.room.withTransaction
 import com.google.gson.Gson
-import com.lingji.app.data.db.LingjiDatabase
 import com.lingji.app.data.db.dao.AgentMemoryDao
 import com.lingji.app.data.db.dao.AgentNoticeDao
 import com.lingji.app.data.db.dao.DiaryDao
@@ -36,7 +34,6 @@ import com.lingji.app.domain.dream.HabitProposalError
 import com.lingji.app.domain.dream.HabitProposalException
 import com.lingji.app.domain.memory.MemoryPolicy
 import com.lingji.app.domain.model.toAISettings
-import kotlinx.coroutines.sync.withLock
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.time.LocalDate
@@ -49,7 +46,6 @@ import javax.inject.Singleton
 /** dream 的唯一执行入口：先校验模型输出，再在 Room 事务内落库并推进水位线。 */
 @Singleton
 class DreamCoordinator @Inject constructor(
-    private val database: LingjiDatabase,
     private val contentDao: DreamContentDao,
     private val stateDao: DreamStateDao,
     private val candidateDao: SayCandidateDao,
@@ -68,7 +64,11 @@ class DreamCoordinator @Inject constructor(
     private val dateFormat = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
     // dream 侧不再准备 HH:mm 格式器：提示词只喂日期，运行钟点进上下文就会被写成日记素材（见 DreamPrompt.user）。
 
-    suspend fun run(reason: String): DreamRunResult = executionGate.mutex.withLock {
+    suspend fun run(reason: String): DreamRunResult = executionGate.execute({ DreamRunResult.Skipped(it) }) {
+        runLocked(reason, it)
+    }
+
+    private suspend fun runLocked(reason: String, ticket: DreamExecutionGate.Ticket): DreamRunResult {
         val settings = settingsRepository.getSettingsOnce()
         if (!settings.dreamEnabled) return DreamRunResult.Skipped("dream 已关闭")
         // 信息岛：后台整理优先用辅助模型，降低主模型成本；辅助模型不可用时回退主模型
@@ -92,22 +92,26 @@ class DreamCoordinator @Inject constructor(
         ).also { stateDao.upsert(it) }
         val snapshotAt = now
         val today = dateFormat.format(Date(snapshotAt))
-        val dailyRun = reason == REASON_DAILY ||
-            (reason == REASON_CATCHUP && !isSameDay(state.lastDailyAt, snapshotAt))
+        val alreadyDone = ticket.shared && ticket.progress.dailyDone(today)
+        if (reason == REASON_DAILY && alreadyDone) return DreamRunResult.Skipped("今天已完成每日整理")
+        val dailyRun = !alreadyDone && (reason == REASON_DAILY ||
+            (reason == REASON_CATCHUP && (ticket.progress.dailyPending || !isSameDay(state.lastDailyAt, snapshotAt))))
         val since = if (dailyRun) {
             state.lastDailyAt.takeIf { it > 0 } ?: state.watermark
         } else {
             state.watermark
         }
+        val window = ticket.progress.window(dailyRun, since, snapshotAt)
         val latest = contentDao.latestContentAt() ?: 0L
         val hasNewContent = latest > since && latest <= snapshotAt
         val quota = if (state.quotaDate == today) state.chatQuota else DailyQuotaSampler.sample()
 
-        if (!hasNewContent && !dailyRun) return DreamRunResult.Skipped("没有新内容")
+        if (!ticket.shared && !hasNewContent && !dailyRun) return DreamRunResult.Skipped("没有新内容")
 
-        val inputItems = loadItems(since, snapshotAt).filter { it.text.isNotBlank() }
+        val inputItems = loadItems(window.lowerBound, snapshotAt).filter { it.text.isNotBlank() && window.accepts(it) }
         if (inputItems.isEmpty() && !dailyRun) {
-            database.withTransaction {
+            window.advance(null, today)
+            ticket.commit {
                 stateDao.initializeQuota(today, quota)
                 stateDao.complete(snapshotAt, snapshotAt)
             }
@@ -118,8 +122,8 @@ class DreamCoordinator @Inject constructor(
             return DreamRunResult.Skipped("单条内容超出 dream 输入预算，保留水位线等待后续处理")
         }
         val pendingAt = batch.nextPendingAt
-        val nextWatermark = pendingAt?.let { (it - 1).coerceAtLeast(since) } ?: snapshotAt
-        val hasBacklog = nextWatermark < snapshotAt
+        val nextWatermark = window.advance(pendingAt, today)
+        val hasBacklog = pendingAt != null
         val input = batch.input
         // 轻量整理也注入记忆上下文（档案 + 现有可维护记忆），否则模型看不见已记住的信息，
         // 会把同一件事再做成一条「要不要记住」。日记与习惯那几段仍只在每日整理注入。
@@ -131,25 +135,26 @@ class DreamCoordinator @Inject constructor(
             daily = dailyRun,
             context = context
         )
+        ticket.beforeModel()
         val raw = llmService.generate(prompt, dreamSettings, systemPrompt = DreamPrompt.system)
-        val output = parseWithOneRepair(raw, prompt, dreamSettings, dailyRun, today)
+        val output = parseWithOneRepair(ticket, raw, prompt, dreamSettings, dailyRun, today)
         val deliverySettings = settingsRepository.getSettingsOnce()
         if (!deliverySettings.dreamEnabled) return DreamRunResult.Skipped("dream 已关闭")
 
         val writeResult = try {
-            persist(output, dailyRun, today, quota, nextWatermark, snapshotAt, deliverySettings)
+            persist(ticket, output, dailyRun, today, quota, nextWatermark, snapshotAt, deliverySettings)
         } catch (identity: HabitProposalException) {
             // 身份闸门拒绝是结构化、可修复的错误；给模型一次改成 touch/revise 的机会。
             val repair = "上一次输出被应用的身份/证据闸门拒绝。请只重新输出完整 JSON 对象，不要解释。\n" +
                 "结构化错误：${gson.toJson(identity.errors)}\n" +
                 "如果错误包含 candidates，必须复用候选 key 改为 touch 或 revise；不要再次 create。\n\n$prompt"
+            ticket.beforeModel()
             val repairedRaw = llmService.generate(repair, dreamSettings, systemPrompt = DreamPrompt.system)
-            val repaired = parseWithOneRepair(repairedRaw, repair, dreamSettings, dailyRun, today)
-            persist(repaired, dailyRun, today, quota, nextWatermark, snapshotAt, deliverySettings)
+            val repaired = parseWithOneRepair(ticket, repairedRaw, repair, dreamSettings, dailyRun, today)
+            persist(ticket, repaired, dailyRun, today, quota, nextWatermark, snapshotAt, deliverySettings)
         }
         writeResult.notices.forEach { delivery.scheduleNotice(it) }
-        delivery.scheduleNextChat(snapshotAt)
-        DreamRunResult.Completed(
+        return DreamRunResult.Completed(
             memories = writeResult.memoryCount,
             memoryMaintained = writeResult.memoryMaintained,
             confirmations = writeResult.confirmCount,
@@ -161,6 +166,7 @@ class DreamCoordinator @Inject constructor(
     }
 
     private suspend fun persist(
+        ticket: DreamExecutionGate.Ticket,
         output: DreamOutput,
         dailyRun: Boolean,
         today: String,
@@ -177,7 +183,7 @@ class DreamCoordinator @Inject constructor(
         var urgentCount = 0
         var habitCount = 0
 
-        database.withTransaction {
+        ticket.commit {
             // 日记先落库，习惯证据校验才能引用本次生成的今天。
             output.diary?.let { diary -> appendDiary(diary, snapshotAt) }
             if (dailyRun && output.habits.isNotEmpty()) {
@@ -280,6 +286,7 @@ class DreamCoordinator @Inject constructor(
     }
 
     private suspend fun parseWithOneRepair(
+        ticket: DreamExecutionGate.Ticket,
         raw: String,
         prompt: String,
         settings: com.lingji.app.domain.model.AISettings,
@@ -298,6 +305,7 @@ class DreamCoordinator @Inject constructor(
         } catch (first: Exception) {
             val repair = "上一次输出无法解析或未满足约束：${first.message}\n" +
                 "请只重新输出完整 JSON 对象，不要解释。每日模式必须有 diary，date 必须为 $diaryDate。\n\n$prompt"
+            ticket.beforeModel()
             val repaired = llmService.generate(repair, settings, systemPrompt = DreamPrompt.system)
             validate(DreamOutputParser.parse(repaired))
         }
@@ -380,13 +388,13 @@ class DreamCoordinator @Inject constructor(
 
     private suspend fun loadItems(since: Long, snapshotAt: Long): List<DreamInputItem> = buildList {
         contentDao.subjectsSince(since, snapshotAt).forEach {
-            add(DreamInputItem("笔记", it.id, it.updatedAt, it.text))
+            add(DreamInputItem("笔记", it.id, it.updatedAt, it.text, "subjects"))
         }
         contentDao.pagesSince(since, snapshotAt).forEach {
-            add(DreamInputItem("笔记", it.id, it.updatedAt, it.text))
+            add(DreamInputItem("笔记", it.id, it.updatedAt, it.text, "notebook_pages"))
         }
         contentDao.fragmentsSince(since, snapshotAt).forEach {
-            add(DreamInputItem("碎片", it.id, it.updatedAt, it.text))
+            add(DreamInputItem("碎片", it.id, it.updatedAt, it.text, "fragments"))
         }
         contentDao.homeFragmentsSince(since, snapshotAt).forEach {
             add(DreamInputItem("碎片", it.id, it.updatedAt, it.text))
@@ -398,15 +406,16 @@ class DreamCoordinator @Inject constructor(
                     "待办",
                     it.id,
                     it.updatedAt,
-                    DreamInputBuilder.todoText(it.text, it.isDone, it.completedAt)
+                    DreamInputBuilder.todoText(it.text, it.isDone, it.completedAt),
+                    "todo_items"
                 )
             )
         }
         contentDao.messagesSince(since, snapshotAt).forEach {
-            add(DreamInputItem("对话", it.id, it.updatedAt, it.text))
+            add(DreamInputItem("对话", it.id, it.updatedAt, it.text, "home_messages"))
         }
         contentDao.workflowsSince(since, snapshotAt).forEach {
-            add(DreamInputItem("工作流", it.id, it.updatedAt, it.text))
+            add(DreamInputItem("工作流", it.id, it.updatedAt, it.text, "agent_workflows"))
         }
         contentDao.workflowRunsSince(since, snapshotAt).forEach {
             add(DreamInputItem("工作流运行", it.id, it.updatedAt, it.text))

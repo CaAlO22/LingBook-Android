@@ -2,8 +2,10 @@ package com.lingji.app.ui.viewmodel
 
 import com.lingji.agent.search.WebCitation
 import com.lingji.app.data.db.entities.HomeConversationEntity
+import com.lingji.app.data.db.entities.HomeFragmentEntity
 import com.lingji.app.domain.model.AISettings
 import com.lingji.app.domain.model.Folder
+import com.lingji.app.domain.model.FragmentAssignment
 import com.lingji.app.domain.model.HomeItem
 import com.lingji.app.domain.model.ModelConfig
 import com.lingji.app.domain.model.Subject
@@ -46,11 +48,6 @@ data class HomeChatMessage(
     val thinkingMillis: Long = 0
 )
 
-data class HomeFragmentData(
-    val content: String,
-    val timestamp: Long? = null
-)
-
 data class SubjectUiState(
     val subjects: List<Subject> = emptyList(),
     val currentSubjectId: String? = null,
@@ -83,7 +80,7 @@ data class SubjectUiState(
     // Home chat state
     val homeChatExpanded: Boolean = false,
     val homeChatMode: ChatMode = ChatMode.FRAGMENT,
-    /** 请求跳转到 Lingent 页的递增计数器（通知直达、系统分享、碎片整理等场景）。 */
+    /** 请求跳转到 Lingent 页的递增计数器（通知直达、系统分享等场景）。 */
     val lingentNavRequest: Int = 0,
     /**
      * 信息岛：点待办提醒通知进聚合页后定位分区的递增计数器（0 表示没有请求）。
@@ -109,7 +106,10 @@ data class SubjectUiState(
     /** Lingent 胶囊未读点：只统计主动会话中的主动消息。 */
     val unreadProactiveCount: Int = 0,
     /** 碎片输入模式下收集的碎片列表。 */
-    val homeFragments: List<HomeFragmentData> = emptyList(),
+    val homeFragments: List<HomeFragmentEntity> = emptyList(),
+    val fragmentPlan: List<FragmentAssignment> = emptyList(),
+    val archivingFragments: Boolean = false,
+    val fragmentNotice: Int? = null,
     val folders: List<Folder> = emptyList(),
     val currentFolderId: String? = null,
 ) {

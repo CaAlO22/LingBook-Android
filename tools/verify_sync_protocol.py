@@ -97,6 +97,7 @@ def run_child(*args):
 
 
 def main() -> int:
+    schema = 7
     tmp = tempfile.mkdtemp(prefix="lingji_sync_")
     db_path = os.path.join(tmp, "sync.db")
     port = free_port()
@@ -112,7 +113,7 @@ def main() -> int:
         print("[1] ping / 协议版本")
         ready = wait_ready(base, proc, "t0ken")
         check("ping 返回 serverTime", isinstance(ready.get("serverTime"), int) and ready["serverTime"] > 0)
-        check("ping 返回 schemaVersion=2", ready.get("schemaVersion") == 2, str(ready))
+        check(f"ping 返回 schemaVersion={schema}", ready.get("schemaVersion") == schema, str(ready))
         code, payload = request("GET", base + "/api/ping", token="wrong")
         check("错误令牌被拒", code == 401, str(code))
 
@@ -123,7 +124,7 @@ def main() -> int:
         }, token="t0ken")
         check("返回 409", code == 409, str(code))
         check("error=server_outdated", payload.get("error") == "server_outdated", str(payload))
-        check("回带 serverSchemaVersion=2", payload.get("serverSchemaVersion") == 2, str(payload))
+        check(f"回带 serverSchemaVersion={schema}", payload.get("serverSchemaVersion") == schema, str(payload))
         # 被拒后不应写入任何数据：用正常请求拉一次全量，应为空
         code, payload = request("POST", base + "/api/sync", {
             "deviceId": "LJ-TEST-0001", "schemaVersion": 1, "lastRev": 0, "changes": {},
@@ -138,7 +139,7 @@ def main() -> int:
             "tombstones": [],
         }, token="t0ken")
         check("同步成功", code == 200, str(code))
-        check("响应带 schemaVersion=2", payload.get("schemaVersion") == 2, str(payload))
+        check(f"响应带 schemaVersion={schema}", payload.get("schemaVersion") == schema, str(payload))
         check("rev 已推进", payload.get("rev", 0) >= 1, str(payload))
         code, payload = request("POST", base + "/api/sync", {
             "deviceId": "LJ-TEST-0002", "schemaVersion": 2, "lastRev": 0, "changes": {},

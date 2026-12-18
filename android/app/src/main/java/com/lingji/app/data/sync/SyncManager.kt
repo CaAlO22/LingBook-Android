@@ -1,5 +1,6 @@
 package com.lingji.app.data.sync
 
+import com.lingji.app.data.dream.DreamScheduler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -33,6 +34,8 @@ data class SyncUiStatus(
 class SyncManager @Inject constructor(
     private val syncRepository: SyncRepository,
     private val configStore: SyncConfigStore,
+    private val lease: AgentLeaseClient,
+    private val dreams: DreamScheduler,
     private val modelCatalogRepository: ModelCatalogRepository
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -118,11 +121,20 @@ class SyncManager @Inject constructor(
     private suspend fun doSync(operation: SyncOperation = SyncOperation.NORMAL) {
         if (_status.value.inProgress) return
         _status.update { it.copy(inProgress = true) }
+        val coordinate = operation == SyncOperation.NORMAL && configStore.loadConfig().coordinatesAgent
+        val agent = if (coordinate) lease.request(if (lease.eligible()) "acquire" else "release") else null
         val result = when (operation) {
-            SyncOperation.NORMAL -> syncRepository.syncNow()
+            SyncOperation.NORMAL -> syncRepository.syncNow(agent)
             SyncOperation.OVERWRITE_CLOUD -> syncRepository.overwriteCloud()
             SyncOperation.RESTORE_OVERWRITE_LOCAL -> syncRepository.restoreFromCloud(mergeLocal = false)
             SyncOperation.RESTORE_MERGE_LOCAL -> syncRepository.restoreFromCloud(mergeLocal = true)
+        }
+        if (coordinate) {
+            val reply = (result as? SyncResult.Success)?.agent
+            lease.received(reply)
+            if (reply?.get("active")?.asBoolean == true) {
+                scope.launch { runCatching { dreams.onLeaseSync(reply) } }
+            }
         }
         val now = System.currentTimeMillis()
         when (result) {

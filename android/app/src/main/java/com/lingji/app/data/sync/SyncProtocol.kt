@@ -23,7 +23,8 @@ object SyncProtocol {
      * v6：工作流资产二进制改走 /api/asset 分片接口，workflow_assets 行只带
      *     size / sha256 / storage=chunked；base64 行仍可读（旧数据 / 旧客户端）。
      */
-    const val SCHEMA_VERSION = 6
+    // v7：同步助理记忆、习惯、印象与档案线索，支持带代次的主动执行租约。
+    const val SCHEMA_VERSION = 7
 
     /**
      * 加版本号之前的客户端 / 服务器协议按 1 处理。

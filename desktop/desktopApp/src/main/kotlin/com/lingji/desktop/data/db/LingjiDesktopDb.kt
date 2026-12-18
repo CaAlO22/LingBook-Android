@@ -185,6 +185,16 @@ class LingjiDesktopDb(val dbFile: File) {
             )
             st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_messages_conversation ON home_messages(conversation_id)")
             st.executeUpdate("CREATE INDEX IF NOT EXISTS idx_nodes_workflow ON workflow_nodes(workflowId)")
+            st.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS agent_memories (
+                    id TEXT PRIMARY KEY NOT NULL, content TEXT NOT NULL, category TEXT NOT NULL,
+                    createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL
+                )
+            """.trimIndent())
+            for (table in listOf("diary", "habits", "impressions", "profile_clues")) {
+                val pk = if (table == "habits") "key" else "id"
+                st.executeUpdate("CREATE TABLE IF NOT EXISTS $table ($pk TEXT PRIMARY KEY NOT NULL, updatedAt INTEGER NOT NULL, data TEXT NOT NULL)")
+            }
             st.executeUpdate("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)")
             st.executeUpdate("INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', '1')")
             // M4 云同步：本地删除待传播的墓碑（与 Android 端语义一致，按 tbl+id 唯一）

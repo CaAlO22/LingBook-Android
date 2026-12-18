@@ -210,7 +210,8 @@ private fun FragmentBubble(
                                 modifier = Modifier.size(10.dp)
                             )
                             Text(
-                                text = SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.getDefault()).format(Date(fragment.timestamp)),
+                                text = if (fragment.timestamp == 0L) stringResource(R.string.fragment_time_unknown)
+                                    else SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.getDefault()).format(Date(fragment.timestamp)),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = metaColor,
                                 modifier = Modifier.padding(start = 3.dp)

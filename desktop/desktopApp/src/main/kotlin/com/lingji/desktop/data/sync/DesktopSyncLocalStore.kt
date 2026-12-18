@@ -108,7 +108,7 @@ class DesktopSyncLocalStore(private val db: LingjiDesktopDb) : SyncLocalStore {
         json: JsonObject
     ) {
         val insertColumns = buildList {
-            add("id")
+            add(meta.idField)
             addAll(meta.indexColumns.keys)
             add("updatedAt")
             add(meta.jsonColumn!!)
@@ -449,7 +449,13 @@ class DesktopSyncLocalStore(private val db: LingjiDesktopDb) : SyncLocalStore {
             indexColumns = mapOf("workflowId" to "workflowId"),
         )
 
-        private val metas = listOf(
+        private val extras = listOf("diary", "habits", "impressions", "profile_clues").map { name ->
+            val id = if (name == "habits") "key" else "id"
+            TableMeta(name, id, listOf(id), emptySet(), emptySet(), jsonColumn = "data")
+        }
+        private val metas = extras + listOf(
+            TableMeta("agent_memories", "id", listOf("id", "content", "category", "createdAt", "updatedAt"),
+                setOf("id", "content", "category"), emptySet()),
             subjectMeta, fragmentMeta, pageMeta, folderMeta, todoMeta, modelMeta,
             conversationMeta, messageMeta, workflowMeta, workflowNodeMeta,
         )

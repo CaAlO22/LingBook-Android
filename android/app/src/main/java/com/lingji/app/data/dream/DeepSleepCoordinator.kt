@@ -1,8 +1,6 @@
 package com.lingji.app.data.dream
 
-import androidx.room.withTransaction
 import com.google.gson.Gson
-import com.lingji.app.data.db.LingjiDatabase
 import com.lingji.app.data.db.dao.DiaryDao
 import com.lingji.app.data.db.dao.DreamStateDao
 import com.lingji.app.data.db.dao.HabitDao
@@ -24,7 +22,6 @@ import com.lingji.app.domain.dream.HabitProposalError
 import com.lingji.app.domain.dream.HabitProposalException
 import com.lingji.app.domain.dream.ImpressionPolicy
 import com.lingji.app.domain.model.toAISettings
-import kotlinx.coroutines.sync.withLock
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.ZoneId
@@ -35,7 +32,6 @@ import javax.inject.Singleton
 /** weekly deep_sleep：12 天日记深读，产出习惯、档案线索与隔离印象三类提案。 */
 @Singleton
 class DeepSleepCoordinator @Inject constructor(
-    private val database: LingjiDatabase,
     private val stateDao: DreamStateDao,
     private val diaryDao: DiaryDao,
     private val habitDao: HabitDao,
@@ -48,7 +44,10 @@ class DeepSleepCoordinator @Inject constructor(
 ) {
     private val gson = Gson()
 
-    suspend fun run(now: Long = System.currentTimeMillis()): DeepSleepRunResult = executionGate.mutex.withLock {
+    suspend fun run(now: Long = System.currentTimeMillis()): DeepSleepRunResult =
+        executionGate.execute({ DeepSleepRunResult.Skipped(it) }) { runLocked(now, it) }
+
+    private suspend fun runLocked(now: Long, ticket: DreamExecutionGate.Ticket): DeepSleepRunResult {
         val settings = settingsRepository.getSettingsOnce()
         if (!settings.dreamEnabled) return DeepSleepRunResult.Skipped("dream 已关闭")
         // 信息岛：后台整理优先用辅助模型，降低主模型成本；辅助模型不可用时回退主模型
@@ -85,30 +84,33 @@ class DeepSleepCoordinator @Inject constructor(
             },
             mergeCandidates = mergeCandidates
         )
+        ticket.beforeModel()
         val raw = llmService.generate(prompt, dreamSettings, systemPrompt = DreamPrompt.deepSleepSystem)
-        val output = parseWithOneRepair(raw, prompt, dreamSettings)
+        val output = parseWithOneRepair(ticket, raw, prompt, dreamSettings)
         val validDiaryDates = diaries.map { it.date }.toSet()
         val weekKey = today.with(DayOfWeek.MONDAY).toString()
 
         val result = try {
-            persist(output, validDiaryDates, weekKey, now)
+            persist(ticket, output, validDiaryDates, weekKey, now)
         } catch (identity: HabitProposalException) {
             val repair = "上一次 deep_sleep 输出被应用闸门拒绝。请只重新输出完整 JSON 对象，不要解释。\n" +
                 "结构化错误：${gson.toJson(identity.errors)}\n" +
                 "有 candidates 时必须复用候选 key 改为 touch/revise；证据不足就删除该提案。\n\n$prompt"
+            ticket.beforeModel()
             val repairedRaw = llmService.generate(repair, dreamSettings, systemPrompt = DreamPrompt.deepSleepSystem)
-            val repaired = parseWithOneRepair(repairedRaw, repair, dreamSettings)
-            persist(repaired, validDiaryDates, weekKey, now)
+            val repaired = parseWithOneRepair(ticket, repairedRaw, repair, dreamSettings)
+            persist(ticket, repaired, validDiaryDates, weekKey, now)
         }
-        DeepSleepRunResult.Completed(result.habits, result.profileClues, result.impressions)
+        return DeepSleepRunResult.Completed(result.habits, result.profileClues, result.impressions)
     }
 
     private suspend fun persist(
+        ticket: DreamExecutionGate.Ticket,
         output: DreamOutput,
         validDiaryDates: Set<String>,
         weekKey: String,
         now: Long
-    ): DeepSleepWriteResult = database.withTransaction {
+    ): DeepSleepWriteResult = ticket.commit {
         val habitResult = if (output.habits.isNotEmpty()) {
             habitMaintenance.applyActions(output.habits, now).also {
                 if (it.errors.isNotEmpty()) throw HabitProposalException(it.errors)
@@ -176,6 +178,7 @@ class DeepSleepCoordinator @Inject constructor(
     }
 
     private suspend fun parseWithOneRepair(
+        ticket: DreamExecutionGate.Ticket,
         raw: String,
         prompt: String,
         settings: com.lingji.app.domain.model.AISettings
@@ -184,6 +187,7 @@ class DeepSleepCoordinator @Inject constructor(
     } catch (first: Exception) {
         val repair = "上一次 deep_sleep 输出无法解析：${first.message}\n" +
             "请只重新输出完整 JSON 对象，不要解释。没有可靠发现时输出空数组。\n\n$prompt"
+        ticket.beforeModel()
         DreamOutputParser.parse(llmService.generate(repair, settings, systemPrompt = DreamPrompt.deepSleepSystem))
     }
 

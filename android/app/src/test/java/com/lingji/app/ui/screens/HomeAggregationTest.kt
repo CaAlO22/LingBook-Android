@@ -6,7 +6,7 @@ import com.lingji.app.domain.model.TempTodo
 import com.lingji.app.domain.model.TodoItem
 import com.lingji.app.domain.model.TodoRepeat
 import com.lingji.app.domain.model.TodoRepeatType
-import com.lingji.app.ui.viewmodel.HomeFragmentData
+import com.lingji.app.data.db.entities.HomeFragmentEntity
 import com.lingji.app.util.TimeFormat
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -162,9 +162,9 @@ class HomeAggregationTest {
     @Test
     fun fragments_sortedNewestFirst_nullTimestampLast() {
         val fragments = listOf(
-            HomeFragmentData(content = "无时间戳", timestamp = null),
-            HomeFragmentData(content = "较早", timestamp = now - 5000),
-            HomeFragmentData(content = "最新", timestamp = now)
+            HomeFragmentEntity(id = 1, position = 0, content = "无时间戳", timestamp = null),
+            HomeFragmentEntity(id = 2, position = 1, content = "较早", timestamp = now - 5000),
+            HomeFragmentEntity(id = 3, position = 2, content = "最新", timestamp = now)
         )
         val result = sortFragmentsNewestFirst(fragments)
         assertEquals(listOf("最新", "较早", "无时间戳"), result.map { it.content })

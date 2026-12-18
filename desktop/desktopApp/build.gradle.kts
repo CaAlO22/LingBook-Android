@@ -6,7 +6,7 @@ plugins {
 }
 
 group = "com.lingji.desktop"
-version = "0.1.0"
+version = "0.1.1"
 
 kotlin { jvmToolchain(21) }
 
@@ -27,6 +27,7 @@ dependencies {
     implementation(libs.commonmark.ext.gfm.tables)
     implementation(libs.commonmark.ext.gfm.strikethrough)
     implementation(libs.jsoup)
+    implementation(libs.pdfbox)
 
     testImplementation(kotlin("test"))
     testImplementation(libs.junit.jupiter)
@@ -34,6 +35,9 @@ dependencies {
 }
 
 tasks.processResources {
+    from("../../android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png") {
+        rename { "lingji.png" }
+    }
     from("../../android/app/src/main/res/raw/changelog.json") {
         rename { "android-changelog.json" }
     }
@@ -54,10 +58,11 @@ compose.desktop {
         mainClass = "com.lingji.desktop.MainKt"
         nativeDistributions {
             targetFormats(org.jetbrains.compose.desktop.application.dsl.TargetFormat.Msi)
+            windows { iconFile.set(project.file("lingji.ico")) }
             packageName = "Lingji"
-            packageVersion = "0.1.0"
+            packageVersion = "0.1.1"
             // JavaFX 模块随包携带，供复杂 HTML 块 WebView 兜底
-            modules("java.sql", "java.net.http", "jdk.unsupported")
+            modules("java.sql", "java.net.http", "jdk.unsupported", "jdk.unsupported.desktop", "jdk.localedata", "jdk.charsets", "java.management", "java.naming", "jdk.httpserver")
         }
     }
 }

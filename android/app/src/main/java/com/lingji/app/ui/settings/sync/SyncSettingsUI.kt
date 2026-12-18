@@ -127,6 +127,40 @@ fun SyncSettingsContent(
         singleLine = true
     )
 
+    if (config.syncNotes || config.syncChat || config.syncWorkflows) {
+        val lease by viewModel.agentStatus.collectAsState()
+        val allow by viewModel.allowAgent.collectAsState()
+        val activeHere = lease.local && lease.expiresElapsed > android.os.SystemClock.elapsedRealtime()
+        val owner = when {
+            lease.unavailable -> stringResource(R.string.sync_agent_unavailable)
+            lease.owner.isBlank() || lease.expiresElapsed <= android.os.SystemClock.elapsedRealtime() ->
+                stringResource(R.string.sync_agent_wait)
+            activeHere -> stringResource(R.string.sync_agent_local)
+            else -> stringResource(R.string.sync_agent_remote, (lease.label + " " + lease.owner.take(6)).trim())
+        }
+        SyncCategoryRow(
+            title = stringResource(R.string.sync_agent_allow),
+            hint = stringResource(R.string.sync_agent_status, owner),
+            checked = allow,
+            onCheckedChange = viewModel::setAllowAgent
+        )
+        if (allow) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(onClick = { viewModel.agentAction("take") }, enabled = !status.inProgress && !activeHere) {
+                    Text(stringResource(R.string.sync_agent_take))
+                }
+                TextButton(onClick = { viewModel.agentAction("prefer") }, enabled = !status.inProgress) {
+                    Text(stringResource(R.string.sync_agent_prefer))
+                }
+                if (lease.preferred.isNotEmpty()) {
+                    TextButton(onClick = { viewModel.agentAction("auto") }, enabled = !status.inProgress) {
+                        Text(stringResource(R.string.sync_agent_auto))
+                    }
+                }
+            }
+        }
+    }
+
     ScanLanSection(
         state = scanState,
         onScan = { viewModel.scanLan() }

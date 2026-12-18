@@ -5,6 +5,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -20,11 +21,13 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -37,6 +40,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -56,7 +60,8 @@ import com.lingji.app.ui.components.LingjiDialogConfirmButton
 import com.lingji.app.ui.components.LingjiDialogDismissButton
 import com.lingji.app.ui.components.arrowKeyCursorBehavior
 import com.lingji.app.ui.components.enterSendBehavior
-import com.lingji.app.ui.viewmodel.HomeFragmentData
+import com.lingji.app.data.db.entities.HomeFragmentEntity
+import com.lingji.app.domain.model.FragmentAssignment
 import com.lingji.app.util.copyPlainText
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -70,31 +75,53 @@ import java.util.Locale
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun HomeChatSheet(
-    fragments: List<HomeFragmentData>,
-    onRecord: (String) -> Unit,
-    onDeleteFragment: (Int) -> Unit,
-    onEditFragment: (Int, String) -> Unit,
+    fragments: List<HomeFragmentEntity>,
+    onRecord: (String, (Boolean) -> Unit) -> Unit,
+    onDeleteFragment: (HomeFragmentEntity, (Boolean) -> Unit) -> Unit,
+    onEditFragment: (HomeFragmentEntity, String, (Boolean) -> Unit) -> Unit,
     onOrganizeFragments: () -> Unit,
+    plan: List<FragmentAssignment>,
+    archiving: Boolean,
+    onConfirmPlan: (Set<Long>) -> Unit,
+    onDismissPlan: () -> Unit,
+    notice: Int?,
+    onNoticeShown: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    var inputText by remember { mutableStateOf(TextFieldValue("")) }
+    var inputText by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue("")) }
     var textLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
     val inputFocusRequester = remember { FocusRequester() }
-    var pendingDeleteFragmentIndex by remember { mutableStateOf<Int?>(null) }
-    var editingFragmentIndex by remember { mutableStateOf<Int?>(null) }
+    var deleting by remember { mutableStateOf<HomeFragmentEntity?>(null) }
+    var editing by remember { mutableStateOf<HomeFragmentEntity?>(null) }
+    var writing by remember { mutableStateOf(false) }
     var showOrganizeConfirm by remember { mutableStateOf(false) }
     val fragmentDateFormat = remember { SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.getDefault()) }
     val context = LocalContext.current
 
-    val submitInput: () -> Unit = {
-        val text = inputText.text.trim()
-        if (text.isNotBlank()) {
-            onRecord(text)
-            inputText = TextFieldValue("")
+    LaunchedEffect(notice) {
+        if (notice != null) {
+            Toast.makeText(context, notice, Toast.LENGTH_LONG).show()
+            onNoticeShown()
         }
     }
 
-    BackHandler(onBack = onDismiss)
+    fun finishWrite(saved: Boolean) {
+        writing = false
+        if (!saved) Toast.makeText(context, R.string.fragment_write_failed, Toast.LENGTH_LONG).show()
+    }
+
+    val submitInput: () -> Unit = {
+        val text = inputText.text.trim()
+        if (!writing && text.isNotBlank()) {
+            writing = true
+            onRecord(text) { saved ->
+                if (saved) inputText = TextFieldValue("")
+                finishWrite(saved)
+            }
+        }
+    }
+
+    BackHandler { if (!writing) onDismiss() }
 
     Box(
         modifier = Modifier
@@ -124,6 +151,7 @@ fun HomeChatSheet(
                 Spacer(modifier = Modifier.weight(1f))
                 IconButton(
                     onClick = onDismiss,
+                    enabled = !writing,
                     modifier = Modifier.size(36.dp)
                 ) {
                     Icon(
@@ -142,7 +170,7 @@ fun HomeChatSheet(
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp)
             ) {
-                items(fragments.size) { index ->
+                items(fragments.size, key = { fragments[it].id }) { index ->
                     val fragment = fragments[index]
                     Row(
                         modifier = Modifier
@@ -187,7 +215,7 @@ fun HomeChatSheet(
                                     }
                                 }
                                 IconButton(
-                                    onClick = { editingFragmentIndex = index },
+                                    onClick = { editing = fragment },
                                     modifier = Modifier.size(20.dp)
                                 ) {
                                     Icon(
@@ -198,12 +226,12 @@ fun HomeChatSheet(
                                     )
                                 }
                                 IconButton(
-                                    onClick = { pendingDeleteFragmentIndex = index },
+                                    onClick = { deleting = fragment },
                                     modifier = Modifier.size(20.dp)
                                 ) {
                                     Icon(
                                         imageVector = Icons.Filled.Close,
-                                        contentDescription = "删除碎片",
+                                        contentDescription = stringResource(R.string.cd_delete),
                                         tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
                                         modifier = Modifier.size(14.dp)
                                     )
@@ -218,6 +246,7 @@ fun HomeChatSheet(
             if (fragments.isNotEmpty()) {
                 Surface(
                     onClick = { showOrganizeConfirm = true },
+                    enabled = !writing,
                     shape = RoundedCornerShape(12.dp),
                     color = MaterialTheme.colorScheme.tertiary,
                     modifier = Modifier
@@ -225,7 +254,7 @@ fun HomeChatSheet(
                         .padding(horizontal = 16.dp, vertical = 8.dp)
                 ) {
                     Text(
-                        text = "整理 (${fragments.size} 条碎片)",
+                        text = stringResource(R.string.fragment_organize_count, fragments.size),
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.onTertiary,
                         modifier = Modifier.padding(horizontal = 24.dp, vertical = 10.dp)
@@ -247,6 +276,7 @@ fun HomeChatSheet(
                 ) {
                     BasicTextField(
                         value = inputText,
+                        readOnly = writing,
                         onValueChange = { inputText = it },
                         modifier = Modifier
                             .fillMaxWidth()
@@ -275,7 +305,7 @@ fun HomeChatSheet(
                     )
                 }
                 Spacer(modifier = Modifier.width(8.dp))
-                val canSend = inputText.text.isNotBlank()
+                val canSend = !writing && inputText.text.isNotBlank()
                 TextButton(
                     onClick = submitInput,
                     enabled = canSend,
@@ -283,7 +313,7 @@ fun HomeChatSheet(
                     modifier = Modifier.height(44.dp)
                 ) {
                     Text(
-                        text = "记录",
+                        text = stringResource(R.string.fragment_record),
                         style = MaterialTheme.typography.labelLarge,
                         color = if (canSend) MaterialTheme.colorScheme.tertiary
                             else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
@@ -293,67 +323,150 @@ fun HomeChatSheet(
         }
     }
 
-    pendingDeleteFragmentIndex?.let { index ->
+    deleting?.let { row ->
         DeleteConfirmDialog(
             title = stringResource(R.string.delete),
             text = stringResource(R.string.delete_fragment_confirm),
             onConfirm = {
-                onDeleteFragment(index)
-                pendingDeleteFragmentIndex = null
+                if (!writing) {
+                    writing = true
+                    onDeleteFragment(row) { saved ->
+                        deleting = null
+                        finishWrite(saved)
+                    }
+                }
             },
-            onDismiss = { pendingDeleteFragmentIndex = null }
+            onDismiss = { if (!writing) deleting = null }
         )
     }
 
-    editingFragmentIndex?.let { index ->
-        val fragment = fragments.getOrNull(index)
-        if (fragment == null) {
-            // 碎片已在编辑期间被移除（如被整理），关闭编辑弹窗。
-            LaunchedEffect(Unit) { editingFragmentIndex = null }
-        } else {
-            var editContent by remember(index, fragment.content) { mutableStateOf(fragment.content) }
-            LingjiDialog(
-                onDismissRequest = { editingFragmentIndex = null },
-                title = { Text(stringResource(R.string.edit_fragment)) },
-                text = {
-                    GlassOutlinedTextField(
-                        value = editContent,
-                        onValueChange = { editContent = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        minLines = 4,
-                        maxLines = 8
-                    )
-                },
-                confirmButton = {
-                    LingjiDialogConfirmButton(
-                        text = stringResource(R.string.save),
-                        enabled = editContent.isNotBlank(),
-                        onClick = {
-                            onEditFragment(index, editContent)
-                            editingFragmentIndex = null
+    editing?.let { row ->
+        var editContent by remember(row.id) { mutableStateOf(row.content) }
+        val dismiss = { if (!writing) editing = null }
+        LingjiDialog(
+            onDismissRequest = dismiss,
+            title = { Text(stringResource(R.string.edit_fragment)) },
+            text = {
+                GlassOutlinedTextField(
+                    value = editContent,
+                    onValueChange = { editContent = it },
+                    readOnly = writing,
+                    modifier = Modifier.fillMaxWidth(),
+                    minLines = 4,
+                    maxLines = 8
+                )
+            },
+            confirmButton = {
+                LingjiDialogConfirmButton(
+                    text = stringResource(R.string.save),
+                    enabled = !writing && editContent.isNotBlank(),
+                    onClick = {
+                        if (!writing) {
+                            writing = true
+                            onEditFragment(row, editContent) { saved ->
+                                if (saved) editing = null
+                                finishWrite(saved)
+                            }
                         }
-                    )
-                },
-                dismissButton = {
-                    LingjiDialogDismissButton(
-                        text = stringResource(R.string.cancel),
-                        onClick = { editingFragmentIndex = null }
-                    )
-                }
-            )
-        }
+                    }
+                )
+            },
+            dismissButton = {
+                LingjiDialogDismissButton(text = stringResource(R.string.cancel), onClick = dismiss)
+            }
+        )
     }
 
     if (showOrganizeConfirm) {
-        DeleteConfirmDialog(
-            title = stringResource(R.string.organize),
-            text = stringResource(R.string.organize_clear_confirm),
-            confirmText = stringResource(R.string.organize),
-            onConfirm = {
-                onOrganizeFragments()
-                showOrganizeConfirm = false
+        LingjiDialog(
+            onDismissRequest = { showOrganizeConfirm = false },
+            title = { Text(stringResource(R.string.organize)) },
+            text = { Text(stringResource(R.string.fragment_plan_request)) },
+            confirmButton = {
+                LingjiDialogConfirmButton(
+                    text = stringResource(R.string.fragment_plan_generate),
+                    onClick = {
+                        showOrganizeConfirm = false
+                        onOrganizeFragments()
+                    }
+                )
             },
-            onDismiss = { showOrganizeConfirm = false }
+            dismissButton = {
+                LingjiDialogDismissButton(
+                    text = stringResource(R.string.cancel),
+                    onClick = { showOrganizeConfirm = false }
+                )
+            }
         )
     }
+
+    // 方案到达时不能打断正在进行的编辑或删除。
+    if (plan.isNotEmpty() && editing == null && deleting == null && !showOrganizeConfirm && !writing) {
+        FragmentPlanDialog(plan, fragments, archiving, onConfirmPlan, onDismissPlan)
+    }
+}
+
+@Composable
+private fun FragmentPlanDialog(
+    plan: List<FragmentAssignment>,
+    fragments: List<HomeFragmentEntity>,
+    archiving: Boolean,
+    onConfirm: (Set<Long>) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val dateFormat = remember { SimpleDateFormat("yyyy/MM/dd HH:mm:ss", Locale.getDefault()) }
+    val current = remember(fragments) { fragments.associateBy { it.id } }
+    var excluded by remember(plan) { mutableStateOf(emptySet<Long>()) }
+    val eligible = plan.filter { current[it.source.id] == it.source }.map { it.source.id }.toSet()
+    val selected = eligible - excluded
+    LingjiDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.fragment_plan_title)) },
+        text = {
+            LazyColumn {
+                items(plan, key = { it.source.id }) { (source, target) ->
+                    val checked = source.id in selected
+                    Row(
+                        modifier = Modifier.fillMaxWidth().toggleable(
+                            value = checked,
+                            enabled = !archiving && source.id in eligible,
+                            onValueChange = { checkedNow ->
+                                excluded = if (checkedNow) excluded - source.id else excluded + source.id
+                            }
+                        ).padding(vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(checked, onCheckedChange = null, enabled = !archiving && source.id in eligible)
+                        Column(Modifier.padding(start = 12.dp)) {
+                            Text(
+                                text = source.timestamp?.let { dateFormat.format(Date(it)) }
+                                    ?: stringResource(R.string.fragment_time_unknown),
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                            Text(source.content)
+                            Text(
+                                text = when {
+                                    source.id !in eligible -> stringResource(R.string.fragment_source_changed)
+                                    target.create -> stringResource(R.string.fragment_target_new, target.title)
+                                    else -> stringResource(R.string.fragment_target_existing, target.title)
+                                },
+                                color = MaterialTheme.colorScheme.tertiary
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            LingjiDialogConfirmButton(
+                text = if (archiving) stringResource(R.string.fragment_archiving)
+                    else stringResource(R.string.fragment_archive_confirm, selected.size),
+                enabled = !archiving && selected.isNotEmpty(),
+                onClick = { onConfirm(selected) }
+            )
+        },
+        dismissButton = {
+            if (!archiving) LingjiDialogDismissButton(text = stringResource(R.string.cancel), onClick = onDismiss)
+        }
+    )
 }

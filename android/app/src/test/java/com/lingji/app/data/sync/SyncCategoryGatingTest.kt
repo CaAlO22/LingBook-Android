@@ -55,6 +55,7 @@ class SyncCategoryGatingTest {
     val tmp = TemporaryFolder()
 
     private lateinit var configStore: SyncConfigStore
+    private lateinit var agentRows: AgentSyncRows
     private lateinit var api: SyncApi
     private lateinit var subjectDao: SubjectDao
     private lateinit var fragmentDao: FragmentDao
@@ -126,6 +127,7 @@ class SyncCategoryGatingTest {
         val context = mockk<Context>(relaxed = true)
         every { context.filesDir } returns filesDir
 
+        agentRows = mockk(relaxed = true)
         repository = SyncRepository(
             configStore = configStore,
             api = api,
@@ -135,6 +137,7 @@ class SyncCategoryGatingTest {
             folderDao = folderDao,
             homeChatDao = homeChatDao,
             diaryDao = diaryDao,
+            agentRows = agentRows,
             summaryDao = summaryDao,
             tombstoneDao = tombstoneDao,
             todoItemDao = todoItemDao,
@@ -320,6 +323,40 @@ class SyncCategoryGatingTest {
         assertFalse(sent.has("agent_workflows"))
         coVerify { subjectDao.insert(any()) }
         assertTrue(configStore.watermarkNotes >= now)
+    }
+
+    @Test
+    fun agentLeaseAndPreUpgradeMemoriesTravelWithNotes() = runTest {
+        configStore.syncNotes = true
+        configStore.lastRev = 9
+        val memory = com.lingji.app.data.db.entities.AgentMemoryEntity("m", "old", "fact", 4, 4)
+        coEvery { agentRows.rows(-1) } returns listOf(AgentSyncRows.Row("agent_memories", "m", 4, memory))
+        val lease = JsonObject().apply { addProperty("op", "begin") }
+        response = responseWith().apply {
+            add("agent", JsonObject().apply { addProperty("active", false) })
+        }
+        val result = repository.syncNow(lease) as SyncResult.Success
+        assertFalse(result.agent!!["active"].asBoolean)
+        val sent = payloads.single()
+        assertEquals(lease, sent["agent"])
+        assertEquals(0L, sent["lastRev"].asLong)
+        assertEquals("m", sent["changes"].asJsonObject["agent_memories"].asJsonArray[0].asJsonObject["id"].asString)
+        assertTrue(configStore.agentMigrated)
+        repository.syncNow()
+        assertEquals(10L, payloads.last()["lastRev"].asLong)
+        assertFalse(payloads.last()["changes"].asJsonObject.has("agent_memories"))
+    }
+
+    @Test
+    fun disabledNotesDoNotLeakAgentMemoriesOrApplyRemoteDeletions() = runTest {
+        configStore.syncNotes = false
+        configStore.syncChat = true
+        response = responseWith("agent_memories" to listOf(JsonObject()),
+            tombstones = listOf(tombstoneJson("agent_memories", "m", 20)))
+        assertTrue(repository.syncNow() is SyncResult.Success)
+        coVerify(exactly = 0) { agentRows.rows(any()) }
+        coVerify(exactly = 0) { agentRows.apply(any()) }
+        coVerify(exactly = 0) { agentRows.delete(any(), any()) }
     }
 
     // ── 辅助 ──

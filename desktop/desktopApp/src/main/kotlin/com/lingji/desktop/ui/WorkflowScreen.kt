@@ -246,7 +246,14 @@ fun WorkflowScreen(controller: WorkflowController, ownerWindow: Window, onBack: 
                             confirm = "此工作流将在 Windows 上读取和操控前台窗口，截图及节点图示可能发送给当前模型。请先关闭隐私界面，确认工作流内容可信后继续。" to controller::start
                         }
                     }
-                } else Text("选择工作流查看节点，或新建一个工作流。", color = InkSoft, modifier = Modifier.padding(24.dp))
+                } else Box(Modifier.fillMaxSize().background(CardWhite, RoundedCornerShape(18.dp)), Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                        Box(Modifier.size(58.dp).background(AccentSoft, RoundedCornerShape(19.dp)), Alignment.Center) { Glyph(Mark.Flow, Accent, 32) }
+                        Text("将常用任务保存为工作流", fontWeight = FontWeight.SemiBold, color = Ink, fontSize = 21.sp)
+                        Text("为每一步添加说明、图示和完成条件，也可以导入手机端的 ZIP 文件。", color = InkSoft, fontSize = 13.sp)
+                        DeskButton("新建工作流", Mark.Plus, primary = true) { if (!state.busy) controller.newWorkflow() }
+                    }
+                }
             }
         }
     }
@@ -366,8 +373,8 @@ private fun WorkflowCard(content: @Composable ColumnScope.() -> Unit) {
 
 @Composable
 private fun WorkflowButton(text: String, primary: Boolean = false, enabled: Boolean = true, action: () -> Unit) {
-    Button(action, enabled = enabled, shape = RoundedCornerShape(10.dp), border = BorderStroke(1.dp, if (primary) Ink else Outline),
-        colors = ButtonDefaults.buttonColors(containerColor = if (primary) Ink else CardWhite, contentColor = if (primary) Color.White else Ink)) { Text(text, fontSize = 12.sp) }
+    Button(action, enabled = enabled, shape = RoundedCornerShape(10.dp), border = BorderStroke(1.dp, if (primary) Accent else Outline),
+        colors = ButtonDefaults.buttonColors(containerColor = if (primary) Accent else CardWhite, contentColor = if (primary) Color.White else Ink)) { Text(text, fontSize = 12.sp) }
 }
 
 private fun workflowStatus(run: WorkflowRun): String = when (run.status) {

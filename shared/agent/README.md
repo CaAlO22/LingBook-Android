@@ -1,7 +1,8 @@
-# shared/agent — 跨端共享的 Agent 内核
+# 共享 Agent 内核
 
-纯 Kotlin/JVM（无 Android、无 Compose 依赖）的单一真源模块，被 `android` 与
-`desktop` 通过 **源码目录（source dir）** 方式复用，不复制代码、不发布构建产物。
+[文档索引](../../docs/README.md) · [架构](../../docs/architecture/README.md) · [源码](src/main/kotlin/com/lingji/agent/)
+
+Android 和桌面端通过各自的 Gradle 源码目录编译这份 Kotlin 代码。这里不依赖 Android 或 Compose，也不单独发布构建产物。
 
 - 包根：`com.lingji.agent`
 - 源码：`shared/agent/src/main/kotlin/com/lingji/agent`
@@ -65,7 +66,7 @@ kotlin {
    `null`，工作流标题为“已保存的电脑操控工作流”）。共享的 `SystemPromptBuilder` 直接拼装
    `DeviceProfile` 的文本，保证 Android 侧提示词逐字不变。
 
-两种运行配置：
+Android 的两种运行配置如下。桌面端的工作流开关和迭代上限由 [DesktopAgentRuntime](../core/src/main/kotlin/com/lingji/core/agent/desktop/DesktopAgentRuntime.kt) 设置。
 
 | 场景 | maxIterations / maxTotal | 工具集 | 图片 | 工作流提示词 |
 | --- | --- | --- | --- | --- |
@@ -75,7 +76,7 @@ kotlin {
 > 单笔记场景不再注入工作流清单：该作用域没有 `run_workflow` 工具，注入会让模型看到
 > 无法执行的能力。工作流属于“设备操控”能力，绑定笔记时不应出现。
 
-## 桌面工具映射（M-C）
+## 桌面工具映射
 
 桌面端（`desktop`）复用同一 `Tool` 协议与 `SystemPromptBuilder`，工具名、参数 schema、
 返回 JSON 与手机端一致；差异只在实现层（`shared/core/src/main/kotlin/com/lingji/core/agent/windows`）。
@@ -160,8 +161,6 @@ kotlin {
 `## 操作` 中每行一个工具调用，格式 `工具(参数=值; 参数=值)`，目标以 `END`/`结束` 表示终止。
 `validate()` 对工具名与参数做静态校验（按 `WorkflowAgents.known`）。
 
-## 证据与验证
+## 验证
 
-- 桌面构建：`cd desktop && ./gradlew build`（含 core 纯净度校验）。
-- Android 编译：`cd android && ./gradlew :app:compileDebugKotlin`。
-- 证据目录约定：仓库外 `I:/LingBook/desktop-spike/evidence/<里程碑>/`，每次验证新建目录，不覆盖旧证据。
+修改共享层后，按[双端构建与回归](../../docs/development/README.md)运行 Android 单测、桌面完整构建与核心依赖检查。涉及设备工具时，使用独立目录进行[桌面工具验证](../../docs/development/README.md#桌面-agent)，不要将私人数据或测试截图提交到仓库。

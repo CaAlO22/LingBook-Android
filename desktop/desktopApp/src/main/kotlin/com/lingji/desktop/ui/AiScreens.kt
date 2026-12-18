@@ -63,7 +63,7 @@ fun AiChatPanel(
 
     fun submit() {
         val text = question.trim()
-        if (text.isEmpty()) return
+        if (text.isEmpty() || aiState.running) return
         ai.ask(noteContent, noteTitle, text)
         question = ""
     }
@@ -72,9 +72,9 @@ fun AiChatPanel(
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("AI 对话", fontSize = 16.sp, fontFamily = FontFamily.Serif, color = Ink)
             Spacer(Modifier.width(10.dp))
-            Text("基于当前页内容 · ${aiState.settings.modelName.ifBlank { "未设置模型" }}", fontSize = 11.sp, color = InkSoft)
+            Text(aiState.settings.modelName.ifBlank { "未设置模型" }, Modifier.weight(1f), maxLines = 1, fontSize = 11.sp, color = InkSoft)
             Spacer(Modifier.weight(1f))
-            AiChip("关闭") { onClose() }
+            AiChip(if (aiState.running) "停止并关闭" else "关闭") { onClose() }
         }
         Spacer(Modifier.height(8.dp))
         LazyColumn(
@@ -167,13 +167,13 @@ fun AiOrganizePanel(
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("AI 整理", fontSize = 16.sp, fontFamily = FontFamily.Serif, color = Ink)
             Spacer(Modifier.width(10.dp))
-            Text("保留信息 · 重排结构 · 输出 Markdown", fontSize = 11.sp, color = InkSoft)
+
             Spacer(Modifier.weight(1f))
-            if (!aiState.running && aiState.streamOutput.isNotBlank()) {
+            if (!aiState.running && aiState.error == null && aiState.streamOutput.isNotBlank()) {
                 AiButton("应用到当前页", primary = true) { onApply() }
                 Spacer(Modifier.width(8.dp))
             }
-            AiChip("关闭") { onClose() }
+            AiChip(if (aiState.running) "停止并关闭" else "关闭") { onClose() }
         }
         Spacer(Modifier.height(8.dp))
         if (aiState.streamReasoning.isNotBlank()) {
@@ -220,11 +220,11 @@ private fun ReasoningBox(reasoning: String, maxHeight: androidx.compose.ui.unit.
     Column(
         Modifier.fillMaxWidth().heightIn(max = maxHeight)
             .clip(RoundedCornerShape(8.dp))
-            .background(Color(0xFFF7F4EE))
+            .background(PaperDeep)
             .padding(horizontal = 10.dp, vertical = 8.dp)
             .verticalScroll(rememberScrollState()),
     ) {
-        Text("思考过程（完整）", fontSize = 10.5.sp, color = Accent, fontWeight = FontWeight.SemiBold)
+        Text("思考过程", fontSize = 10.5.sp, color = Accent, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(4.dp))
         SelectionContainer {
             Text(reasoning, fontSize = 11.sp, lineHeight = 17.sp, color = InkSoft, fontFamily = FontFamily.Monospace)
@@ -238,8 +238,8 @@ private fun AiButton(text: String, primary: Boolean, onClick: () -> Unit) {
     Box(
         Modifier
             .clip(shape)
-            .background(if (primary) Ink else CardWhite)
-            .border(1.dp, if (primary) Ink else Outline, shape)
+            .background(if (primary) Accent else CardWhite)
+            .border(1.dp, if (primary) Accent else Outline, shape)
             .clickable { onClick() }
             .padding(horizontal = 13.dp, vertical = 8.dp),
     ) {

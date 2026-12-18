@@ -1,5 +1,6 @@
 package com.lingji.app.data.dream
 
+import com.google.gson.JsonObject
 import com.lingji.app.data.db.dao.AgentNoticeDao
 import com.lingji.app.data.db.dao.DreamContentDao
 import com.lingji.app.data.db.dao.DreamStateDao
@@ -25,6 +26,38 @@ class DreamScheduler @Inject constructor(
     private val delivery: SayDeliveryCoordinator
 ) {
     private val dateFormat = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
+
+    private var restoredEpoch = -1L
+
+    /** 没有新本地写入也能接手离线期间积压的任务。续期不能不断推迟停笔闹钟。 */
+    suspend fun onLeaseSync(lease: JsonObject) {
+        val epoch = lease["epoch"].asLong
+        val now = System.currentTimeMillis()
+        val takeover = restoredEpoch != epoch
+        if (takeover) {
+            delivery.reconcileSettings(now)
+            restoredEpoch = epoch
+        }
+        val calendar = Calendar.getInstance().apply { timeInMillis = now }
+        val afterAnchor = calendar.get(Calendar.HOUR_OF_DAY) * 60 + calendar.get(Calendar.MINUTE) >= 270
+        val dates = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
+        val today = dates.format(Date(now))
+        val daily = lease["dailyDate"]?.asString.orEmpty().ifEmpty {
+            // 升级当天沿用已有的本机进度，避免只因开启同步就重跑今日任务。
+            stateDao.getOnce()?.lastDailyAt?.takeIf { it > 0 }?.let { dates.format(Date(it)) }.orEmpty()
+        }
+        if (lease["dailyPending"]?.asBoolean == true || (afterAnchor && daily.isNotEmpty() && daily < today)) {
+            putNotice(DAILY_ID, "补算同步设备尚未完成的每日整理", now)
+        } else if (lease["pending"]?.asBoolean == true &&
+            noticeDao.getByIdOnce(DEBOUNCE_ID)?.status !in setOf("pending", "running")) {
+            val delay = settingsRepository.getSettingsOnce().dreamDebounceMinutes.coerceIn(5, 180) * 60_000L
+            putNotice(DEBOUNCE_ID, "整理同步收到的内容", now + delay)
+        }
+        val lastDeep = lease["lastDeepSleepAt"]?.asLong ?: 0
+        if (lastDeep > 0 && now - lastDeep >= DEEP_SLEEP_INTERVAL_MS) {
+            putNotice(DEEP_SLEEP_ID, "补跑同步设备错过的每周深读", now)
+        }
+    }
 
     suspend fun onAppOpened(now: Long = System.currentTimeMillis()) {
         val settings = settingsRepository.getSettingsOnce()
@@ -98,7 +131,7 @@ class DreamScheduler @Inject constructor(
         }
         if (reason == DreamCoordinator.REASON_DAILY) ensureDaily(now)
         ensureWeekly(now)
-        delivery.scheduleNextChat(now)
+        if (completed) delivery.scheduleNextChat(now)
     }
 
     suspend fun restore(now: Long = System.currentTimeMillis()) {

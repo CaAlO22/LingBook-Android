@@ -166,7 +166,7 @@ fun SubjectGalleryScreen(
     val impression by impressionViewModel.impression.collectAsState()
     LaunchedEffect(Unit) { impressionViewModel.load() }
     // 三页重构：Lingent(0) | 笔记列表(1) | 聚合(2)。pagerState 提升到顶层，
-    // 通知直达 / 系统分享 / 碎片整理等场景需要从 ViewModel 事件触发跳页。
+    // 通知直达 / 系统分享等场景需要从 ViewModel 事件触发跳页。
     val pagerState = rememberPagerState(
         initialPage = when (uiState.settings.homePageMode) {
             HomePageMode.LINGENT -> 0
@@ -191,7 +191,7 @@ fun SubjectGalleryScreen(
         viewModel.requestAggregationFocus(landing.section, landing.itemId)
         onTodoReminderConsumed()
     }
-    // ViewModel 请求跳转 Lingent 页（分享接力、碎片整理等）
+    // ViewModel 请求跳转 Lingent 页（分享接力等）
     LaunchedEffect(uiState.lingentNavRequest) {
         if (uiState.lingentNavRequest > 0) {
             pagerState.animateScrollToPage(0)
@@ -465,7 +465,6 @@ fun SubjectGalleryScreen(
                             isLoading = uiState.homeIsLoading,
                             conversations = uiState.homeConversations,
                             currentConversationId = uiState.homeCurrentConversationId,
-                            fragmentCount = uiState.homeFragments.size,
                             errorMessage = uiState.aiErrorMessage,
                             supportsVision = ProviderRegistry.supportsVision(uiState.settings.provider, uiState.settings.modelName),
                             selectedImages = lingentImages,
@@ -986,10 +985,16 @@ fun SubjectGalleryScreen(
     ) {
         HomeChatSheet(
             fragments = uiState.homeFragments,
-            onRecord = { viewModel.addHomeFragment(it) },
-            onDeleteFragment = { viewModel.removeHomeFragment(it) },
-            onEditFragment = { index, content -> viewModel.updateHomeFragment(index, content) },
-            onOrganizeFragments = { viewModel.organizeHomeFragments() },
+            onRecord = viewModel::addHomeFragment,
+            onDeleteFragment = viewModel::removeHomeFragment,
+            onEditFragment = viewModel::updateHomeFragment,
+            onOrganizeFragments = { viewModel.organizeHomeFragments(context.getString(R.string.fragment_planning)) },
+            plan = uiState.fragmentPlan,
+            archiving = uiState.archivingFragments,
+            onConfirmPlan = viewModel::confirmFragmentPlan,
+            onDismissPlan = viewModel::dismissFragmentPlan,
+            notice = uiState.fragmentNotice,
+            onNoticeShown = viewModel::clearFragmentNotice,
             onDismiss = { viewModel.toggleHomeChat() }
         )
     }

@@ -119,6 +119,10 @@ TABLES = {
     "folders": ("id", "updatedAt"),
     "home_conversations": ("id", "updated_at"),
     "home_messages": ("id", "updatedAt"),
+    "agent_memories": ("id", "updatedAt"),
+    "habits": ("key", "updatedAt"),
+    "impressions": ("id", "updatedAt"),
+    "profile_clues": ("id", "updatedAt"),
     "diary": ("id", "updatedAt"),
     "subject_summaries": ("subjectId", "updatedAt"),
     "todo_items": ("id", "updatedAt"),
@@ -177,9 +181,14 @@ class AssetError(Exception):
 # v6：workflow_assets 行可省略 base64，改为携带 size/sha256/storage=chunked，
 #     二进制经 /api/asset/{init,chunk,complete} 与 GET /api/asset 分片传输。
 #     v5 及更早客户端仍可继续推送/读取 base64 行（服务端原样保存）。
-SCHEMA_VERSION = 6
+# v7：共享助理记忆、习惯、印象与档案线索。租约和进度只通过 agent 操作更新。
+SCHEMA_VERSION = 7
+AGENT_TTL = 600_000
+AGENT_INPUTS = ("subjects", "notebook_pages", "fragments", "todo_items",
+                "home_messages", "agent_workflows")
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS agent_control (id INTEGER PRIMARY KEY, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS entities (
     tbl        TEXT NOT NULL,
     id         TEXT NOT NULL,
@@ -212,6 +221,7 @@ CREATE TABLE IF NOT EXISTS change_log (
     at     INTEGER NOT NULL,
     label  TEXT NOT NULL DEFAULT ''
 );
+CREATE INDEX IF NOT EXISTS idx_entities_rev ON entities(rev);
 CREATE INDEX IF NOT EXISTS idx_change_log_rev ON change_log(rev);
 CREATE TABLE IF NOT EXISTS model_catalog (
     provider        TEXT NOT NULL,
@@ -913,6 +923,9 @@ class SyncStore:
                         raise ValueError("no known tables to reset")
                 else:
                     allowed = list(TABLES.keys())
+                if "agent_memories" in allowed:
+                    cur.execute("UPDATE agent_control SET data=json_object('epoch',json_extract(data,'$.epoch')+1,"
+                                "'owner','','until',0,'seq',0,'preferred','','preferUntil',0)")
                 rev = self._next_rev(cur)
                 for tbl in allowed:
                     cur.execute("SELECT id, data FROM entities WHERE tbl=?", (tbl,))
@@ -1150,11 +1163,79 @@ class SyncStore:
                 self._conn.rollback()
                 raise
 
+    def _agent(self, cur, req, rev):
+        """必须和本轮 changes / 墓碑在同一个写事务中。租约不参与普通 LWW。"""
+        if not isinstance(req, dict):
+            raise AssetError(400, "invalid_agent", "expected object")
+        who, op = req.get("instance"), req.get("op")
+        if (not isinstance(who, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", who)
+                or op not in ("observe", "acquire", "release", "take", "prefer", "auto", "begin", "commit")):
+            raise AssetError(400, "invalid_agent", "invalid instance or operation")
+        row = cur.execute("SELECT data FROM agent_control WHERE id=1").fetchone()
+        s = json.loads(row[0]) if row else dict(owner="", epoch=0, until=0, seq=0, preferred="", preferUntil=0)
+        now = now_ms()
+        if now >= s.get("begunUntil", 0):
+            s["begun"] = False
+        if now >= s["until"]:
+            s.update(owner="", until=0)
+        if op == "commit":
+            if (s["owner"] != who or req.get("epoch") != s["epoch"] or
+                    req.get("seq") != s["seq"] or not s.get("begun")):
+                raise AssetError(412, "agent_stale", "lease expired or superseded")
+            if not isinstance(req.get("checkpoint"), dict):
+                raise AssetError(400, "invalid_checkpoint", "expected object")
+            s.update(checkpoint=req["checkpoint"], begun=False)
+        if op == "release":
+            if s["owner"] == who:
+                s.update(owner="", until=0, begun=False)
+            if s["preferred"] == who:
+                s["preferUntil"] = 0
+        if op == "auto":
+            s.update(preferred="", preferUntil=0)
+        if op == "prefer":
+            s["preferred"] = who
+        if op in ("acquire", "take", "prefer", "begin"):
+            if s["preferred"] == who:
+                s["preferUntil"] = now + AGENT_TTL
+            # 首选设备仅影响空闲时的竞选，只有用户手动接管能抢占。
+            free = not s["owner"] and (s["preferred"] == who or now >= s["preferUntil"])
+            preferred_ready = s["preferred"] == who and not s.get("begun")
+            if s["owner"] != who and (free or op == "take" or preferred_ready):
+                s.update(owner=who, epoch=s["epoch"] + 1, begun=False)
+            if s["owner"] == who:
+                s["until"] = now + AGENT_TTL
+                s["label"] = str(req.get("label") or "")[:48]
+        active = s["owner"] == who
+        out = {k: s[k] for k in ("owner", "epoch", "until", "preferred")}
+        out.update(active=active, serverTime=now, label=s.get("label", "") if s["owner"] else "")
+        if op == "begin" and active:
+            s.update(seq=s["seq"] + 1, begun=True, begunUntil=s["until"])
+            cp = s.get("checkpoint", {})
+            out.update(seq=s["seq"], checkpoint=cp, rev=rev)
+            # 按接收顺序识别迟到的离线编辑。第一次接管沿用设备原有时间水位。
+            since = min(cp.get("lightRev", rev), cp.get("dailyRev", rev))
+            out["inputs"] = [list(r) for r in cur.execute(
+                "SELECT rev,tbl,id,updated_at FROM entities WHERE rev>? AND tbl IN (?,?,?,?,?,?) ORDER BY rev",
+                (since, *AGENT_INPUTS))]
+        if active and op == "acquire":
+            cp = s.get("checkpoint", {})
+            out["dailyPending"] = bool(cp.get("dailyPending"))
+            out["pending"] = bool(cp.get("lightPending") or cur.execute(
+                "SELECT 1 FROM entities WHERE rev>? AND tbl IN (?,?,?,?,?,?) LIMIT 1",
+                (cp.get("lightRev", rev), *AGENT_INPUTS)).fetchone())
+            out["dailyDate"] = cp.get("dailyDate", "")
+            out["lastDeepSleepAt"] = cp.get("state", {}).get("lastDeepSleepAt", 0)
+        if op != "observe":
+            cur.execute("INSERT OR REPLACE INTO agent_control(id,data) VALUES(1,?)",
+                        (json.dumps(s, ensure_ascii=False),))
+        return out
+
     def sync(self, device_id: str, last_rev: int, changes: dict, tombstones: list,
-             client_schema: int = SCHEMA_VERSION) -> dict:
+             client_schema: int = SCHEMA_VERSION, agent=None) -> dict:
         with self._lock:
             cur = self._conn.cursor()
             try:
+                cur.execute("BEGIN IMMEDIATE")
                 # 本轮开始前的全局 rev：响应里只返回这个位置之前的数据，
                 # 从而排除「本轮自己刚推上去的记录」，同时不依赖 deviceId 过滤
                 # （多台设备共用同一个 deviceId 时也能互相同步）。
@@ -1162,6 +1243,11 @@ class SyncStore:
                 row = cur.fetchone()
                 base_rev = int(row[0]) if row else 0
 
+                if agent is not None and client_schema < 7:
+                    raise AssetError(400, "invalid_agent", "v7 required")
+                committing = isinstance(agent, dict) and agent.get("op") == "commit"
+                if committing:
+                    self._agent(cur, agent, base_rev)
                 # ---- 1. 合并客户端推送的实体（LWW）----
                 for tbl, rows in (changes or {}).items():
                     table_conf = TABLES.get(tbl)
@@ -1206,6 +1292,9 @@ class SyncStore:
                             if isinstance(prev, dict) and prev.get("parentId"):
                                 row["parentId"] = prev["parentId"]
 
+                        # 重试 / 旧版本升级重放相同记录时不能制造新的素材版本。
+                        if e and int(e[0]) == updated_at and row == json.loads(e[1]):
+                            continue
                         rev = self._next_rev(cur)
                         cur.execute(
                             "INSERT INTO entities(tbl, id, updated_at, device, rev, data) "
@@ -1298,8 +1387,12 @@ class SyncStore:
                 row = cur.fetchone()
                 current_rev = int(row[0]) if row else 0
 
+                result = {"rev": current_rev, "changes": out_changes, "tombstones": out_tombstones}
+                if agent is not None:
+                    result["agent"] = ({"committed": True} if committing else
+                                       self._agent(cur, agent, current_rev))
                 self._conn.commit()
-                return {"rev": current_rev, "changes": out_changes, "tombstones": out_tombstones}
+                return result
             except Exception:
                 self._conn.rollback()
                 raise
@@ -1956,7 +2049,10 @@ class SyncHandler(BaseHTTPRequestHandler):
                 changes=payload.get("changes") or {},
                 tombstones=payload.get("tombstones") or [],
                 client_schema=client_schema,
+                agent=payload.get("agent"),
             )
+        except AssetError as exc:
+            return self._send_json(exc.status, {"ok": False, "error": exc.code})
         except Exception as exc:  # noqa: BLE001 - 服务器不应因单请求崩溃
             return self._send_json(500, {"ok": False, "error": str(exc)})
 

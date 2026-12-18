@@ -4,13 +4,17 @@ import com.lingji.core.model.NotebookPage
 import com.lingji.core.model.Subject
 import com.lingji.core.model.SubjectType
 import com.lingji.desktop.data.repository.LibrarySnapshot
+import com.lingji.core.codec.Codec82
+import com.lingji.core.model.generateId
+import com.lingji.core.model.TodoRepeat
+import com.google.gson.JsonParser
 import com.google.gson.GsonBuilder
 import com.google.gson.JsonSyntaxException
 import java.io.File
 
 /**
  * 导入导出：整库 JSON（桌面自有格式 v1，字段与 core 模型一致）与单篇 Markdown。
- * `.ling`（LING82GZ）互通留给同步/迁移阶段，此处不混入。
+ * 与 Android 一致，单篇使用 LING64GZ，兼容 LING82GZ 和纯 JSON。
  */
 object LibraryIo {
 
@@ -58,6 +62,52 @@ object LibraryIo {
         return LibrarySnapshot(folders, subjects)
     }
 
+    fun writeLing(file: File, subject: Subject) {
+        val text = Codec82.encodeBase64(subject)
+        require(text.length <= 8 * 1024 * 1024) { "超过手机端单篇导入上限，请拆分笔记" }
+        file.writeText(text)
+    }
+
+    /** 导入为独立副本，重建父子引用，避免旧备份覆盖正在使用的笔记。 */
+    fun readImport(file: File, folderId: String?): LibrarySnapshot {
+        if (file.extension.equals("md", true)) return LibrarySnapshot(subjects = listOf(markdownAsSubject(file, folderId)))
+        val tree = if (file.extension.equals("ling", true)) {
+            require(file.length() <= 16L * 1024 * 1024) { "文件过大" }
+            gson.toJsonTree(Codec82.decode(file.readText()))
+        } else file.reader().use { JsonParser.parseReader(it) }
+        require(tree.isJsonObject) { "无法识别的文件" }
+        val obj = tree.asJsonObject
+        val snapshot = if (obj.has("subjects")) {
+            require(obj["app"]?.asString == APP) { "不是灵记笔记库" }
+            readJson(file)
+        } else {
+            require(obj.has("title") && (obj.has("type") || obj.has("fragments") || obj.has("aggregatedNote"))) { "不是灵记笔记" }
+            obj.addProperty("type", obj["type"]?.asString?.uppercase() ?: "FRAGMENT")
+            val raw = gson.fromJson(obj, Subject::class.java)
+            @Suppress("USELESS_ELVIS")
+            val normalized = raw.copy(id = generateId(), fragments = raw.fragments ?: emptyList(),
+                unmergedFragments = raw.unmergedFragments ?: emptyList(), aggregatedNote = raw.aggregatedNote ?: "",
+                studyPlan = raw.studyPlan ?: "", todoItems = raw.todoItems ?: emptyList(), todoRepeat = raw.todoRepeat ?: TodoRepeat())
+            LibrarySnapshot(subjects = listOf(normalized))
+        }
+        val folders = snapshot.folders.associate { it.id to generateId() }
+        return LibrarySnapshot(snapshot.folders.map { it.copy(id = folders.getValue(it.id), parentId = folders[it.parentId] ?: folderId) },
+            snapshot.subjects.map { note ->
+                val pages = note.pages?.map { it.copy(id = generateId()) }
+                val pageIds = note.pages.orEmpty().zip(pages.orEmpty()).associate { (old, new) -> old.id to new.id }
+                val index = note.pages.orEmpty().indexOfFirst { it.id == note.lastOpenedPageId }
+                note.copy(id = generateId(), folderId = folders[note.folderId] ?: folderId,
+                    pages = if (note.type == SubjectType.NOTEBOOK && pages.isNullOrEmpty()) listOf(NotebookPage()) else pages,
+                    lastOpenedPageId = pages?.getOrNull(index)?.id, pageIndex = null,
+                    pageIndexEntries = note.pageIndexEntries?.mapNotNull { entry ->
+                        pageIds[entry.pageId]?.let { entry.copy(pageId = it) }
+                    },
+                    fragments = note.fragments.map { it.copy(id = generateId(), isMerged = true) },
+                    unmergedFragments = note.unmergedFragments.map { it.copy(id = generateId(), isMerged = false) },
+                    todoItems = note.todoItems.map { it.copy(id = generateId()) })
+            })
+    }
+
     /** 笔记导出为 Markdown：笔记本按页拼接，片段/待办按语义化文本输出。 */
     fun noteMarkdown(subject: Subject): String = buildString {
         append("# ").append(subject.title.ifBlank { "未命名" }).append("\n\n")
@@ -76,6 +126,11 @@ object LibraryIo {
                     subject.fragments.joinToString("\n\n") { "- ${it.content}" }
                 }
                 append(body.trimEnd()).append("\n")
+                if (subject.studyPlan.isNotBlank()) append("\n## 学习计划\n\n").append(subject.studyPlan).append("\n")
+                if (subject.unmergedFragments.isNotEmpty()) {
+                    append("\n## 待整理碎片\n\n")
+                    subject.unmergedFragments.forEach { append("- ").append(it.content).append("\n") }
+                }
             }
             SubjectType.TODO -> subject.todoItems.forEach { item ->
                 append(if (item.isDone) "- [x] " else "- [ ] ").append(item.content).append("\n")
@@ -97,7 +152,7 @@ object LibraryIo {
             val base = safeFileName(subject.title.ifBlank { "未命名" })
             var name = "$base.md"
             var index = 2
-            while (name in used) {
+            while (name in used || File(dir, name).exists()) {
                 name = "$base-$index.md"
                 index++
             }

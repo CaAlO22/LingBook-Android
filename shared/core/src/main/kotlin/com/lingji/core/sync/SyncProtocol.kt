@@ -22,7 +22,8 @@ object SyncProtocol {
      *     lingent 对话（home_conversations / home_messages），工作流图片以 base64 内嵌；
      * v6：工作流图片改为元数据行 + 分片二进制通道（/api/asset 接口组），JSON 不再携带大图。
      */
-    const val SCHEMA_VERSION = 6
+    // v7：同步助理记忆、习惯、印象与档案线索，支持带代次的主动执行租约。
+    const val SCHEMA_VERSION = 7
 
     /**
      * 加版本号之前的客户端 / 服务器协议按 1 处理。

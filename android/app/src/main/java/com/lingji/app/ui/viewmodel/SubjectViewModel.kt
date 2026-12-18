@@ -6,8 +6,10 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.gson.Gson
 import com.google.gson.JsonObject
+import com.lingji.app.R
 import com.lingji.app.data.db.ChatContentRepair
 import com.lingji.app.data.db.dao.HomeChatDao
+import com.lingji.app.data.db.dao.HomeFragmentDao
 import com.lingji.app.data.db.dao.SyncTombstoneDao
 import com.lingji.agent.conversation.ChatAnswerVersions
 import com.lingji.agent.conversation.ChatContextPolicy
@@ -54,6 +56,7 @@ import com.lingji.app.ui.viewmodel.AiIslandLine
 import com.lingji.app.domain.model.Folder
 import com.lingji.app.domain.model.Fragment
 import com.lingji.app.domain.model.HomeItem
+import com.lingji.app.domain.model.HomeFragmentPlan
 import com.lingji.app.domain.model.NotebookPage
 import com.lingji.app.domain.model.PageIndex
 import com.lingji.app.domain.model.PageIndexEntry
@@ -86,6 +89,7 @@ import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -108,6 +112,7 @@ class SubjectViewModel @Inject constructor(
     private val indexService: IndexService,
     private val fileManager: FileManager,
     private val homeChatDao: HomeChatDao,
+    private val homeFragmentDao: HomeFragmentDao,
     private val chatContentRepair: ChatContentRepair,
     private val notebookContentRepair: com.lingji.app.data.db.NotebookContentRepair,
     private val conversationImageStore: ConversationImageStore,
@@ -149,12 +154,15 @@ class SubjectViewModel @Inject constructor(
     private val noteAgentMessageCache = mutableMapOf<String, List<ChatMessage>>()
     private var messagesCollectJob: Job? = null
     private var conversationsCollectJob: Job? = null
-    private var fragmentsCollectJob: Job? = null
     private var processingJob: Job? = null
     /** 工作流回执自动汇报：与普通生成共用 processingJob 槽位，保证串行。 */
     private var workflowReportJob: Job? = null
 
     init {
+        homeFragmentDao.observe().onEach { rows ->
+            _uiState.update { it.copy(homeFragments = rows) }
+        }.launchIn(viewModelScope)
+
         combine(
             subjectRepository.getAllSubjects(),
             subjectRepository.getAllFolders(),
@@ -1492,11 +1500,7 @@ class SubjectViewModel @Inject constructor(
 
     fun toggleHomeChat() {
         val expanding = !_uiState.value.homeChatExpanded
-        Log.d("Fragment", "========== toggleHomeChat | expanding=$expanding ==========")
-        _uiState.update { it.copy(homeChatExpanded = expanding, homeStreamLine = "") }
-        if (expanding) {
-            loadHomeFragments()
-        }
+        _uiState.update { it.copy(homeChatExpanded = expanding) }
     }
 
     // 信息岛：助理通知点击后定位到 Lingent 页对应的主动会话
@@ -1532,18 +1536,6 @@ class SubjectViewModel @Inject constructor(
         }
     }
 
-    private fun loadHomeFragments() {
-        Log.d("Fragment", "loadHomeFragments | starting Flow collection")
-        fragmentsCollectJob?.cancel()
-        fragmentsCollectJob = viewModelScope.launch {
-            homeChatDao.getFragments().collect { entities ->
-                val items = entities.map { e -> HomeFragmentData(e.content, e.timestamp) }
-                Log.d("Fragment", "loadHomeFragments -> Flow EMIT | count=${items.size} contents=${items.map { it.content }}")
-                _uiState.update { it.copy(homeFragments = items) }
-            }
-        }
-    }
-
     fun setHomeChatMode(mode: ChatMode) {
         _uiState.update { it.copy(homeChatMode = mode) }
     }
@@ -1555,8 +1547,6 @@ class SubjectViewModel @Inject constructor(
                 _uiState.update { it.copy(homeConversations = conversations) }
             }
         }
-        // Lingent 页「新对话」确认需要碎片数量，会话列表拉起时一并收集碎片
-        if (fragmentsCollectJob == null) loadHomeFragments()
     }
 
     fun startNewConversation() {
@@ -1578,11 +1568,9 @@ class SubjectViewModel @Inject constructor(
             homeMessages = emptyList(),
             homeStreamLine = "",
             homeThinkingMillis = 0L,
-            homeFragments = emptyList(),
             homeIsLoading = false,
             aiErrorMessage = null
         ) }
-        viewModelScope.launch { homeChatDao.clearAllFragments() }
         homeAgentMessageCache.remove("_current")
     }
 
@@ -2103,73 +2091,99 @@ class SubjectViewModel @Inject constructor(
         }
     }
 
-    fun addHomeFragment(text: String) {
-        val current = _uiState.value.homeFragments
-        val updated = current + HomeFragmentData(text, System.currentTimeMillis())
-        Log.d("Fragment", "addHomeFragment | BEFORE count=${current.size} | ADDING '$text' | AFTER count=${updated.size}")
-        viewModelScope.launch { persistHomeFragments(updated) }
+    fun addHomeFragment(text: String, onResult: (Boolean) -> Unit) {
+        val timestamp = System.currentTimeMillis()
+        writeFragment(onResult) { homeFragmentDao.append(text.trim(), timestamp) > 0 }
     }
 
-    fun removeHomeFragment(index: Int) {
-        val current = _uiState.value.homeFragments
-        val updated = current.filterIndexed { i, _ -> i != index }
-        Log.d("Fragment", "removeHomeFragment | index=$index | BEFORE count=${current.size} | AFTER count=${updated.size}")
-        viewModelScope.launch { persistHomeFragments(updated) }
-    }
+    fun removeHomeFragment(row: HomeFragmentEntity, onResult: (Boolean) -> Unit) =
+        writeFragment(onResult) { homeFragmentDao.remove(row.id, row.content, row.timestamp) == 1 }
 
-    /** 编辑首页碎片内容，保留原始记录时间。 */
-    fun updateHomeFragment(index: Int, content: String) {
-        val current = _uiState.value.homeFragments
-        val trimmed = content.trim()
-        if (index !in current.indices || trimmed.isEmpty() || trimmed == current[index].content) return
-        val updated = current.toMutableList().apply {
-            this[index] = this[index].copy(content = trimmed)
+    fun updateHomeFragment(row: HomeFragmentEntity, content: String, onResult: (Boolean) -> Unit) =
+        writeFragment(onResult) {
+            val trimmed = content.trim()
+            trimmed.isNotEmpty() && homeFragmentDao.edit(row.id, row.content, trimmed) == 1
         }
-        Log.d("Fragment", "updateHomeFragment | index=$index | newContent='${trimmed.take(40)}'")
-        viewModelScope.launch { persistHomeFragments(updated) }
+
+    private fun writeFragment(onResult: (Boolean) -> Unit, write: suspend () -> Boolean) {
+        viewModelScope.launch {
+            val saved = try {
+                write()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                false
+            }
+            onResult(saved)
+        }
     }
 
-    fun organizeHomeFragments() {
-        val fragments = _uiState.value.homeFragments
-        Log.d("Fragment", "========== organizeHomeFragments | count=${fragments.size} ==========")
-        Log.d("Fragment", "organizeHomeFragments | fragments=$fragments")
-        if (fragments.isEmpty() || !ensureAiConfigured()) {
-            Log.d("Fragment", "organizeHomeFragments | ABORT empty=${fragments.isEmpty()}")
+    fun clearFragmentNotice() = _uiState.update { it.copy(fragmentNotice = null) }
+
+    fun organizeHomeFragments(progressTitle: String) {
+        val snapshot = _uiState.value
+        if (snapshot.homeFragments.isEmpty() || snapshot.fragmentPlan.isNotEmpty()) return
+        if (snapshot.isProcessing || processingJob?.isActive == true) {
+            _uiState.update { it.copy(fragmentNotice = R.string.fragment_ai_busy) }
             return
         }
-
-        val timeFmt = java.text.SimpleDateFormat("yyyy/MM/dd HH:mm", java.util.Locale.getDefault())
-        val prompt = buildString {
-            append("请阅读以下碎片知识，先提出一个整理方案（说明每条碎片应归入哪个已有主题或创建新主题），")
-            append("等待用户确认后再执行。不要直接修改笔记。\n\n")
-            append("步骤：\n")
-            append("1. 先用 summarize_all_notes 查看所有笔记的标题和摘要，了解现有笔记内容\n")
-            append("2. 根据碎片内容与笔记摘要的匹配程度，制定整理方案\n")
-            append("3. 向用户展示方案，等待确认\n\n")
-            append("碎片列表：\n")
-            fragments.forEachIndexed { i, f ->
-                val timeStr = f.timestamp?.let { timeFmt.format(java.util.Date(it)) } ?: "未知时间"
-                append("[碎片${i + 1}] ($timeStr, timestamp=${f.timestamp ?: 0}) ${f.content}\n")
+        if (!snapshot.settings.isConfigured()) {
+            _uiState.update { it.copy(fragmentNotice = R.string.fragment_ai_setup) }
+            return
+        }
+        // 独立只读请求，不开放 Agent 写入工具，也不依赖聊天回复判断归档结果。
+        val batch = HomeFragmentPlan(snapshot.homeFragments, snapshot.subjects)
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            setProcessing(true, progressTitle)
+            try {
+                val answer = llmService.streamGenerate(
+                    prompt = batch.prompt(), settings = snapshot.settings,
+                    systemPrompt = batch.instructions,
+                    onToken = ::appendStream, onReasoning = ::appendReasoning
+                )
+                ensureActive()
+                val plan = batch.parse(answer)
+                _uiState.update { it.copy(fragmentPlan = plan) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update { it.copy(fragmentNotice = R.string.fragment_plan_failed) }
+            } finally {
+                if (processingJob === coroutineContext[Job]) setProcessing(false)
             }
-            append("\n注意：使用 add_fragment 工具添加碎片时，请传入该碎片对应的 timestamp 参数（上方括号中的毫秒时间戳），以保留碎片原始发送时间。\n")
         }
-
-        Log.d("Fragment", "organizeHomeFragments | sending organize prompt to Agent")
-        val accepted = sendHomeMessage(prompt, clearFragmentsAfterSend = true)
-        if (accepted) {
-            // 整理请求发给 Agent，回复落在 Lingent 页，跳过去让用户看到方案
-            requestLingentPage()
-        }
+        processingJob = job
+        job.start()
     }
 
-    private suspend fun persistHomeFragments(fragments: List<HomeFragmentData>) {
-        Log.d("Fragment", "persistHomeFragments -> CLEAR_ALL count=${fragments.size}")
-        homeChatDao.clearAllFragments()
-        fragments.forEachIndexed { i, item ->
-            Log.d("Fragment", "persistHomeFragments -> INSERT pos=$i content='${item.content.take(40)}'")
-            homeChatDao.insertFragment(HomeFragmentEntity(position = i, content = item.content, timestamp = item.timestamp))
+    fun dismissFragmentPlan() = _uiState.update {
+        if (it.archivingFragments) it else it.copy(fragmentPlan = emptyList())
+    }
+
+    fun confirmFragmentPlan(selected: Set<Long>) {
+        val state = _uiState.value
+        val items = state.fragmentPlan.filter { it.source.id in selected }
+        if (state.archivingFragments || items.isEmpty()) return
+        _uiState.update { it.copy(archivingFragments = true) }
+        viewModelScope.launch {
+            var saved = 0
+            try {
+                for (item in items) {
+                    ensureActive()
+                    try {
+                        if (homeFragmentDao.archive(item)) saved++
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        // 事务已回滚，其他条目仍可独立归档。
+                    }
+                }
+                val notice = if (saved == items.size) R.string.fragment_archived else R.string.fragment_archive_incomplete
+                _uiState.update { it.copy(fragmentNotice = notice, fragmentPlan = emptyList()) }
+            } finally {
+                _uiState.update { it.copy(archivingFragments = false) }
+            }
         }
-        Log.d("Fragment", "persistHomeFragments -> DONE count=${fragments.size}")
     }
 
     /**
@@ -2291,9 +2305,7 @@ class SubjectViewModel @Inject constructor(
         // 信息岛：系统分享——气泡与会话标题单独使用分享原文，Agent 仍接收带处理要求的完整提示词
         displayText: String? = null,
         /** 用户消息成功落库后才通知 UI 消费草稿，避免保存失败时丢失输入。 */
-        onMessagePersisted: (() -> Unit)? = null,
-        /** 碎片整理只在整理消息成功落库后清空碎片。 */
-        clearFragmentsAfterSend: Boolean = false
+        onMessagePersisted: (() -> Unit)? = null
     ): Boolean {
         Log.d("Fragment", "sendHomeMessage | text='${text.take(50)}' images=${images.size}")
         if (text.isBlank() && images.isEmpty()) return false
@@ -2344,10 +2356,6 @@ class SubjectViewModel @Inject constructor(
                 )
                 activeLeafId = userMsgId
                 onMessagePersisted?.invoke()
-                if (clearFragmentsAfterSend) {
-                    _uiState.update { it.copy(homeFragments = emptyList()) }
-                    viewModelScope.launch { homeChatDao.clearAllFragments() }
-                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

@@ -15,6 +15,12 @@ class DesktopSyncConfigStore(private val db: LingjiDesktopDb) : SyncConfigStore 
 
     init {
         db.write { c ->
+            // v7 前的独立记忆库可能比笔记水位更早，首次升级同时重放远端与本地。
+            c.createStatement().use { st ->
+                if (st.executeUpdate("INSERT OR IGNORE INTO meta(key,value) VALUES('sync_agent_v7','1')") == 1) {
+                    st.executeUpdate("UPDATE meta SET value='0' WHERE key IN ('sync_last_rev','sync_wm_notes')")
+                }
+            }
             val initialized = c.createStatement().use { st ->
                 st.executeQuery("SELECT 1 FROM meta WHERE key = 'sync_models_local_storage_v1'").use { it.next() }
             }
@@ -39,7 +45,9 @@ class DesktopSyncConfigStore(private val db: LingjiDesktopDb) : SyncConfigStore 
 
     fun saveConfig(config: SyncConfig) {
         // 关闭期间全局游标仍前进，重新开启时重放远端历史，按原有 LWW 合并。
-        if (config.syncModels && meta("sync_models") != "1") lastRev = 0L
+        if ((config.syncModels && meta("sync_models") != "1") ||
+            (config.syncNotes && meta("sync_notes") != "1") ||
+            (config.syncChat && meta("sync_chat") != "1")) lastRev = 0L
         putMeta("sync_notes", if (config.syncNotes) "1" else "0")
         putMeta("sync_workflows", if (config.syncWorkflows) "1" else "0")
         putMeta("sync_chat", if (config.syncChat) "1" else "0")

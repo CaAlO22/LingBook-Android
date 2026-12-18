@@ -80,8 +80,9 @@ fun LingentScreen(
     }
     Column(Modifier.fillMaxSize().background(Paper).padding(20.dp)) {
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = onBack) { Text("返回笔记") }
-            Text("Lingent", fontFamily = FontFamily.Serif, fontSize = 26.sp, color = Ink)
+            DeskButton("笔记库", Mark.Back, onClick = onBack)
+            Spacer(Modifier.width(18.dp))
+            Text("Lingent 助手", fontWeight = FontWeight.SemiBold, fontSize = 22.sp, color = Ink)
             Spacer(Modifier.width(24.dp))
             TextButton(onClick = onMemory) { Text("记忆") }
             TextButton(onClick = onMcp) { Text("MCP 服务器") }
@@ -126,9 +127,17 @@ fun LingentScreen(
                 if (state.messages.isEmpty() && !state.running) {
                     Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Box(Modifier.size(58.dp).background(AccentSoft, RoundedCornerShape(19.dp)), Alignment.Center) { Glyph(Mark.Spark, Accent, 32) }
+                            Spacer(Modifier.height(18.dp))
                             Text("有什么需要一起完成？", fontFamily = FontFamily.Serif, fontSize = 24.sp, color = Ink)
                             Spacer(Modifier.height(12.dp))
-                            Text("对话、笔记工具与电脑操作 · 图片和截图仅在发送后交给模型", color = InkSoft, fontSize = 12.sp)
+                            Text("图片和截图只在发送后交给模型", color = InkSoft, fontSize = 13.sp)
+                            Spacer(Modifier.height(24.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+                                DeskButton("查找笔记", Mark.Search, selected = true) { controller.setDraft("帮我查找与这个主题相关的笔记：") }
+                                DeskButton("梳理知识点", Mark.Book, selected = true) { controller.setDraft("请梳理这篇笔记的知识点，并列出需要复习的部分：") }
+                                DeskButton("制定计划", Mark.Todo, selected = true) { controller.setDraft("帮我制定一份一周学习计划，目标是：") }
+                            }
                         }
                     }
                 } else {
@@ -187,7 +196,7 @@ fun LingentScreen(
                 }
                 Spacer(Modifier.height(10.dp))
                 NativeImeTextField(state.draft, controller::setDraft, Modifier.fillMaxWidth(), ownerWindow,
-                    singleLine = false, placeholder = "输入消息；发送后将调用当前主模型", height = 80.dp,
+                    singleLine = false, placeholder = "输入消息，Enter 发送，Shift + Enter 换行", height = 80.dp,
                     onSubmit = { controller.setDraft(it); controller.send() })
                 Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
                     TextButton(enabled = !state.running, onClick = {

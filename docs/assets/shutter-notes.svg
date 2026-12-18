@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 314" width="960" height="314" role="img" aria-labelledby="title desc">
+  <title id="title">摄影练习 · 从两条碎片到一篇笔记</title>
+  <desc id="desc">快门为三十分之一秒时，车灯留下光轨。五百分之一秒时，水滴轮廓清晰。整理后的笔记保留两条来源编号。</desc>
+  <defs>
+    <pattern id="grid" width="18" height="18" patternUnits="userSpaceOnUse"><circle cx="4" cy="4" r="1" fill="#bcd5cd"/></pattern>
+    <linearGradient id="sky" x2="0%" y2="100%"><stop stop-color="#183348"/><stop offset="1" stop-color="#527585"/></linearGradient>
+    <linearGradient id="aqua" x2="0%" y2="100%"><stop stop-color="#c5ebe6"/><stop offset="1" stop-color="#73c3be"/></linearGradient>
+  </defs>
+  <rect width="960" height="314" rx="23" fill="#eaf3ee"/>
+  <rect width="960" height="314" rx="23" fill="url(#grid)"/>
+  <g font-family="Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif" fill="#1e3938">
+    <g transform="translate(34 42)">
+      <rect y="4" width="368" height="105" rx="15" fill="#d8e5df"/>
+      <rect width="368" height="105" rx="15" fill="#fffefa"/>
+      <g transform="translate(12 12)">
+        <rect width="86" height="81" rx="9" fill="url(#sky)"/>
+        <path d="M0 53V28H13V18H27V38H35V30H47V44H65V25H78V38H86V59Z" fill="#102e39"/>
+        <path d="M17 24h5m-5 6h5m-5 6h5M5 34h4m28 3h4m29-6h4m-4 6h4" stroke="#ffe0a8" stroke-width="2"/>
+        <path d="M0 52Q27 44 57 51T86 49V72Q86 81 77 81H9Q0 81 0 72Z" fill="#1b3948"/>
+        <path d="M0 58Q30 46 86 63M0 62Q30 49 86 67" fill="none" stroke="#ffa984" stroke-width="2.3"/>
+        <path d="M0 69Q37 55 86 73" fill="none" stroke="#fff3c8" stroke-width="2.5"/>
+        <circle cx="55" cy="15" r="5" fill="#fff4cc"/>
+      </g>
+      <text x="117" y="38" fill="#08786e" font-size="16" font-weight="bold">#1　街角 · 1/30 s</text>
+      <text x="117" y="74" font-size="20">车灯拉出一条光轨。</text>
+    </g>
+    <g transform="translate(34 165)">
+      <rect y="4" width="368" height="105" rx="15" fill="#d8e5df"/>
+      <rect width="368" height="105" rx="15" fill="#fffefa"/>
+      <g transform="translate(12 12)">
+        <rect width="86" height="81" rx="9" fill="url(#aqua)"/>
+        <path d="M0 56Q23 51 46 56T86 54V72Q86 81 77 81H9Q0 81 0 72Z" fill="#368d91"/>
+        <g stroke="#b9eeea" fill="none" stroke-width="1.7"><ellipse cx="43" cy="61" rx="32" ry="7"/><ellipse cx="43" cy="60" rx="18" ry="3.5"/></g>
+        <path d="M43 10C40 20 29 27 29 36a14 14 0 0 0 28 0C57 27 47 20 43 10Z" fill="#267d88"/>
+        <path d="M39 27Q30 38 39 42" stroke="#d1fbfb" stroke-width="3.5" stroke-linecap="round" fill="none"/>
+        <circle cx="65" cy="32" r="4" fill="#41969c"/><circle cx="20" cy="45" r="3" fill="#fff"/>
+      </g>
+      <text x="117" y="38" fill="#08786e" font-size="16" font-weight="bold">#2　喷泉 · 1/500 s</text>
+      <text x="117" y="74" font-size="20">水滴的轮廓很清楚。</text>
+    </g>
+    <g fill="none" stroke="#60958b" stroke-width="2" stroke-linecap="round">
+      <path d="M411 95Q445 95 445 126V187Q445 218 411 218M445 157H504M497 150l7 7-7 7"/>
+    </g>
+    <circle cx="445" cy="157" r="26" fill="#0b8076"/>
+    <path d="M442 141Q443 155 456 158Q444 159 442 173Q440 160 428 158Q440 156 442 141M456 139Q456 145 463 146Q456 147 456 154Q455 147 448 146Q455 145 456 139" fill="#fffdf6"/>
+    <g transform="translate(515 26)">
+      <rect x="5" y="6" width="404" height="261" rx="15" fill="#d1e0d8"/>
+      <rect width="404" height="261" rx="15" fill="#fffefa"/>
+      <path d="M345 0h24v46l-12-9-12 9Z" fill="#0d9488"/>
+      <text x="30" y="43" font-weight="bold" fill="#08786e" font-size="16" letter-spacing="2">摄影笔记</text>
+      <text x="29" y="85" font-size="29" font-weight="bold">快门与运动</text>
+      <path d="M30 107H372" stroke="#dde6df" stroke-width="1.5"/>
+      <g font-size="20">
+        <text x="30" y="148">慢门留下了车灯的轨迹。</text>
+        <text x="30" y="192">高速快门定格了水滴。</text>
+      </g>
+      <g fill="#dff3ec"><rect x="308" y="125" width="63" height="30" rx="8"/><rect x="308" y="169" width="63" height="30" rx="8"/></g>
+      <g font-size="16" fill="#08685e" text-anchor="middle"><text x="339" y="146">【#1】</text><text x="339" y="190">【#2】</text></g>
+      <path d="M30 222H202M30 234H155" fill="none" stroke="#dce6e0" stroke-width="5" stroke-linecap="round"/>
+    </g>
+  </g>
+</svg>

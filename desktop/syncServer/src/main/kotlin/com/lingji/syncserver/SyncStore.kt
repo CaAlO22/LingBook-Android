@@ -279,11 +279,15 @@ class SyncStore(
         changes: JsonObject?,
         tombstones: JsonArray?,
         clientSchema: Int,
+        agent: JsonObject? = null,
     ): JsonObject = writeTx { c ->
+        if (agent != null && clientSchema < 7) throw ApiError(400, "invalid_agent", "v7 required")
         val baseRev = c.prep("SELECT value FROM meta WHERE key='rev'") { rs ->
             if (rs.next()) rs.getInt(1) else 0
         }
 
+        val committing = agent?.get("op")?.asString == "commit"
+        if (committing) AgentLease.apply(c, agent, baseRev, clock())
         // 1. 合并客户端推送的实体（LWW）
         changes?.entrySet()?.forEach { (tbl, value) ->
             val conf = SyncContract.TABLES[tbl] ?: return@forEach
@@ -328,6 +332,8 @@ class SyncStore(
                     }
                 }
 
+                // 同一版本重放不产生新的 Dream 素材。
+                if (existing?.first == updatedAt && JsonParser.parseString(existing.second) == outRow) continue
                 val rev = c.nextRev()
                 c.prepareStatement(
                     "INSERT INTO entities(tbl, id, updated_at, device, rev, data) VALUES(?,?,?,?,?,?) " +
@@ -432,6 +438,9 @@ class SyncStore(
         }
         val currentRev = c.prep("SELECT value FROM meta WHERE key='rev'") { rs -> if (rs.next()) rs.getInt(1) else 0 }
         JsonObject().apply {
+            if (agent != null) add("agent", if (committing) JsonObject().apply {
+                addProperty("committed", true)
+            } else AgentLease.apply(c, agent, currentRev, clock()))
             addProperty("rev", currentRev)
             add("changes", outChanges)
             add("tombstones", outTombstones)
@@ -448,6 +457,9 @@ class SyncStore(
             }
         }
         val rev = c.nextRev()
+        if ("agent_memories" in allowed) c.createStatement().use {
+            it.executeUpdate("UPDATE agent_control SET data=json_object('epoch',json_extract(data,'$.epoch')+1,'owner','','until',0,'seq',0,'preferred','','preferUntil',0)")
+        }
         allowed.forEach { tbl ->
             c.prepareStatement("SELECT id, data FROM entities WHERE tbl=?").use { ps ->
                 ps.setString(1, tbl)
@@ -965,6 +977,7 @@ class SyncStore(
             MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
         private val SCHEMA_STATEMENTS = listOf(
+            "CREATE TABLE IF NOT EXISTS agent_control (id INTEGER PRIMARY KEY, data TEXT NOT NULL)",
             """
             CREATE TABLE IF NOT EXISTS entities (
                 tbl        TEXT NOT NULL,
@@ -1004,6 +1017,7 @@ class SyncStore(
                 label  TEXT NOT NULL DEFAULT ''
             )
             """.trimIndent(),
+            "CREATE INDEX IF NOT EXISTS idx_entities_rev ON entities(rev)",
             "CREATE INDEX IF NOT EXISTS idx_change_log_rev ON change_log(rev)",
             """
             CREATE TABLE IF NOT EXISTS model_catalog (

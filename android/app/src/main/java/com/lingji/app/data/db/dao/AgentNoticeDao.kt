@@ -8,6 +8,9 @@ import com.lingji.app.data.db.entities.AgentNoticeEntity
 
 @Dao
 interface AgentNoticeDao {
+    @Query("DELETE FROM agent_notices WHERE status = 'pending' AND (id LIKE 'say:%' OR id LIKE 'urgent:%')")
+    suspend fun clearPendingSay()
+
 
     @Query("SELECT * FROM agent_notices WHERE id = :id")
     suspend fun getByIdOnce(id: String): AgentNoticeEntity?

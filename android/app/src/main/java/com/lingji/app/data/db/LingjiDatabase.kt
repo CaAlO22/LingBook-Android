@@ -20,6 +20,7 @@ import com.lingji.app.data.db.dao.SayCandidateDao
 import com.lingji.app.data.db.dao.FragmentDao
 import com.lingji.app.data.db.dao.FolderDao
 import com.lingji.app.data.db.dao.HomeChatDao
+import com.lingji.app.data.db.dao.HomeFragmentDao
 import com.lingji.app.data.db.dao.ModelConfigDao
 import com.lingji.app.data.db.dao.NotebookPageDao
 import com.lingji.app.data.db.dao.NoteRevisionDao
@@ -1065,6 +1066,7 @@ abstract class LingjiDatabase : RoomDatabase() {
     abstract fun settingsDao(): SettingsDao
     abstract fun subjectSummaryDao(): SubjectSummaryDao
     abstract fun homeChatDao(): HomeChatDao
+    abstract fun homeFragmentDao(): HomeFragmentDao
     abstract fun folderDao(): FolderDao
     abstract fun noteRevisionDao(): NoteRevisionDao
     abstract fun syncTombstoneDao(): SyncTombstoneDao

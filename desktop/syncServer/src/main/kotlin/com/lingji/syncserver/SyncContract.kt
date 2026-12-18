@@ -14,6 +14,10 @@ object SyncContract {
         "folders" to TableConf("id", "updatedAt"),
         "home_conversations" to TableConf("id", "updated_at"),
         "home_messages" to TableConf("id", "updatedAt"),
+        "agent_memories" to TableConf("id", "updatedAt"),
+        "habits" to TableConf("key", "updatedAt"),
+        "impressions" to TableConf("id", "updatedAt"),
+        "profile_clues" to TableConf("id", "updatedAt"),
         "diary" to TableConf("id", "updatedAt"),
         "subject_summaries" to TableConf("subjectId", "updatedAt"),
         "todo_items" to TableConf("id", "updatedAt"),
@@ -24,7 +28,8 @@ object SyncContract {
         "workflow_assets" to TableConf("id", "updatedAt"),
     )
 
-    const val SCHEMA_VERSION = 6
+    // v7：同步助理记忆、习惯、印象与档案线索，支持带代次的主动执行租约。
+    const val SCHEMA_VERSION = 7
 
     const val MAX_BODY_BYTES = 64L * 1024 * 1024
     const val ASSET_CHUNK_SIZE = 4 * 1024 * 1024

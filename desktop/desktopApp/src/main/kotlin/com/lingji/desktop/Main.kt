@@ -5,21 +5,24 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Window
+import androidx.compose.ui.window.WindowDecoration
 import androidx.compose.ui.window.WindowPosition
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import com.lingji.desktop.data.db.LingjiDesktopDb
 import com.lingji.desktop.data.repository.LibraryRepository
 import com.lingji.desktop.data.repository.SettingsRepository
+import com.lingji.desktop.data.sync.DesktopServerConfigStore
 import com.lingji.desktop.data.sync.DesktopSyncConfigStore
 import com.lingji.desktop.data.sync.DesktopSyncLocalStore
 import com.lingji.core.sync.SyncApi
 import com.lingji.core.sync.SyncRepository
 import com.lingji.core.sync.WorkflowAssetFiles
-import com.lingji.syncserver.EmbeddedSyncServer
 import com.lingji.desktop.ui.AiController
+import com.lingji.desktop.ui.EmbeddedServerController
 import com.lingji.desktop.ui.LibraryApp
 import com.lingji.desktop.ui.LibraryStore
 import com.lingji.desktop.ui.LingjiTheme
@@ -37,6 +40,7 @@ import kotlinx.coroutines.launch
  * - `--api-key-env DIR --api-key-env-phase 1..4`：API Key 环境变量引用取证。
  * - M1 的 `--verify` / `--probe` / `--hidden` / `--helper` 仍保留，用于原生 IME 回归。
  */
+@OptIn(ExperimentalComposeUiApi::class)
 fun main(args: Array<String>) {
     // 打包后的 app-image 运行时没有 bin/java.exe：主程序用自身启动器再起一个
     // helper 进程（Lingji.exe --ime-helper），保证原生 IME 输入在安装包里同样可用。
@@ -107,28 +111,20 @@ fun main(args: Array<String>) {
         return
     }
 
-    // 进程内 v6 同步服务：只绑回环地址，数据落在桌面应用数据目录。
+    // 进程内 v7 同步服务：默认只绑回环地址，监听范围 / 端口 / 令牌在云同步页里改。
     // 端口被占用 / 启动失败时只提示并回退为连接外部服务，绝不影响客户端启动。
-    // `--sync-port` 仅用于 8765 被系统占用时的调试 / 取证场景，默认仍是 8765。
-    val syncPort = arg("--sync-port")?.toIntOrNull() ?: 8765
-    val embeddedSync = EmbeddedSyncServer(dataDir = dataDir, port = syncPort)
-    val embeddedResult = embeddedSync.start()
-    if (embeddedResult is EmbeddedSyncServer.StartResult.Started &&
-        !syncConfigStore.hasConfiguredServer()
-    ) {
-        // 首次启动默认连接内嵌服务；用户改过地址后不再覆盖
-        syncConfigStore.saveConfig(
-            syncConfigStore.loadConfig().copy(host = embeddedSync.host, port = embeddedSync.port)
-        )
-    }
-    val embeddedStatus = when (embeddedResult) {
-        is EmbeddedSyncServer.StartResult.Started ->
-            "内嵌同步服务已启动：${embeddedResult.baseUrl}（协议 v${embeddedResult.schemaVersion}，" +
-                "数据 ${dataDir.absolutePath}）"
-
-        is EmbeddedSyncServer.StartResult.Failed ->
-            "内嵌同步服务启动失败（${embeddedResult.message}），已回退为连接外部服务"
-    }
+    // `--sync-port` 仅用于 8765 被系统占用时的调试 / 取证场景，只影响本次运行，不写入设置。
+    val serverConfigStore = DesktopServerConfigStore(db)
+    val embeddedServer = EmbeddedServerController(
+        dataDir = dataDir,
+        configStore = serverConfigStore,
+        syncConfigStore = syncConfigStore,
+        initial = serverConfigStore.load().let { config ->
+            arg("--sync-port")?.toIntOrNull()?.takeIf { it in 1..65535 }
+                ?.let { config.copy(port = it) } ?: config
+        },
+    )
+    embeddedServer.start()
 
     application {
         val scope = rememberCoroutineScope()
@@ -167,7 +163,12 @@ fun main(args: Array<String>) {
                 ),
             )
         }
-        val sync = remember { SyncController(syncConfigStore, syncRepository, store, scope, embeddedStatus, ai::refreshModels) }
+        val sync = remember {
+            SyncController(syncConfigStore, syncRepository, store, scope) {
+                ai.refreshModels()
+                extras.repository.reload()
+            }
+        }
         // agent 发起的工作流结束后，把回执写回 Lingent 会话（共享层已按 origin 过滤与去重）。
         LaunchedEffect(workflows, lingent) {
             workflows.onAgentRunFinished = { report -> lingent.appendWorkflowReport(report) }
@@ -175,33 +176,47 @@ fun main(args: Array<String>) {
         val exitStarted = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
         val closeApp: () -> Unit = {
             if (exitStarted.compareAndSet(false, true)) scope.launch {
+                if (!store.finish()) {
+                    exitStarted.set(false)
+                    return@launch
+                }
+                ai.closePanel()
                 ai.cancelSettingsRequest()
                 lingent.stop()
                 workflows.shutdown()
                 extras.close()
-                runCatching { embeddedSync.stop() }
+                runCatching { embeddedServer.stop() }
                 runCatching { db.close() }
                 exitApplication()
             }
         }
+        val windowState = rememberWindowState(
+            position = WindowPosition(Alignment.Center),
+            width = 1200.dp,
+            height = 790.dp,
+        )
         Window(
             onCloseRequest = closeApp,
             title = "灵记 Desktop",
-            state = rememberWindowState(
-                position = WindowPosition(0.dp, 0.dp),
-                width = 1140.dp,
-                height = 800.dp,
-            ),
+            state = windowState,
+            // 信息岛：去掉系统标题栏，窗口控制按钮改由 App 内自绘顶栏提供
+            decoration = WindowDecoration.Undecorated(),
         ) {
+            LaunchedEffect(window) {
+                window.minimumSize = java.awt.Dimension(820, 560)
+                window.iconImages = listOfNotNull(javaClass.getResource("/lingji.png")?.let { javax.imageio.ImageIO.read(it) })
+            }
             LingjiTheme {
                 LibraryApp(
                     store = store,
                     ai = ai,
                     sync = sync,
+                    server = embeddedServer,
                     lingent = lingent,
                     workflows = workflows,
                     extras = extras,
                     ownerWindow = window,
+                    windowState = windowState,
                     automationLingentDir = lingentVerifyDir ?: lingentCheckDir,
                     automationLingentCheck = lingentCheckDir != null,
                     automationWorkflowDir = workflowVerifyDir ?: workflowCheckDir,

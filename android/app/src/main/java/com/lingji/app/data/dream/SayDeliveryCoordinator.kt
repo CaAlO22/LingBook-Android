@@ -41,6 +41,7 @@ class SayDeliveryCoordinator @Inject constructor(
     private val homeChatDao: HomeChatDao,
     private val memoryDao: AgentMemoryDao,
     private val settingsRepository: SettingsRepository,
+    private val executionGate: DreamExecutionGate,
     private val scheduler: NoticeScheduler
 ) {
     private val mutex = Mutex()
@@ -48,32 +49,53 @@ class SayDeliveryCoordinator @Inject constructor(
 
     fun scheduleNotice(notice: AgentNoticeEntity) = scheduler.schedule(notice)
 
-    /** NoticeReceiver / 恢复入口共用；返回 true 表示该 id 属于灵记想说。 */
-    suspend fun handleAlarm(id: String): Boolean = mutex.withLock {
-        val notice = noticeDao.getByIdOnce(id) ?: return false
-        if (notice.status != "pending") return true
-        when {
-            id == CHAT_NOTICE_ID -> handleChat(notice)
-            id.startsWith(RETRY_PREFIX) -> handleRetry(id.removePrefix(RETRY_PREFIX), notice)
-            id.startsWith(MIDNIGHT_PREFIX) -> handleMidnight(id.removePrefix(MIDNIGHT_PREFIX), notice)
-            id.startsWith(URGENT_PREFIX) -> handleUrgent(notice)
-            else -> return false
+    // 外部副作用只能在租约提交成功后发生。队列与日期格式器都受 mutex 保护。
+    private val effects = mutableListOf<suspend () -> Unit>()
+
+    private suspend fun coordinated(block: suspend () -> Unit) = mutex.withLock {
+        effects.clear()
+        try {
+            executionGate.execute({ Unit }) { ticket ->
+                ticket.commit { block() }
+                effects.forEach { it() }
+            }
+        } finally {
+            effects.clear()
         }
-        true
     }
 
-    suspend fun scheduleNextChat(now: Long = System.currentTimeMillis()) = mutex.withLock {
+    private fun scheduleAfterCommit(notice: AgentNoticeEntity) {
+        effects.add { scheduler.schedule(notice) }
+    }
+
+    /** 失去执行权的旧闹钟也在这里消费，绝不降级为普通 user 通知。 */
+    suspend fun handleAlarm(id: String): Boolean {
+        if (id != CHAT_NOTICE_ID && !id.startsWith(RETRY_PREFIX) &&
+            !id.startsWith(MIDNIGHT_PREFIX) && !id.startsWith(URGENT_PREFIX)) return false
+        coordinated {
+            val notice = noticeDao.getByIdOnce(id) ?: return@coordinated
+            if (notice.status != "pending" || notice.triggerAt > System.currentTimeMillis()) return@coordinated
+            when {
+                id == CHAT_NOTICE_ID -> handleChat(notice)
+                id.startsWith(RETRY_PREFIX) -> handleRetry(id.removePrefix(RETRY_PREFIX), notice)
+                id.startsWith(MIDNIGHT_PREFIX) -> handleMidnight(id.removePrefix(MIDNIGHT_PREFIX), notice)
+                else -> handleUrgent(notice)
+            }
+        }
+        return true
+    }
+
+    suspend fun scheduleNextChat(now: Long = System.currentTimeMillis()) = coordinated {
         scheduleNextChatLocked(now)
     }
 
-    /** 系统勿扰广播、应用内设置保存、回到前台时调用。 */
-    suspend fun onDndMayHaveChanged(now: Long = System.currentTimeMillis()) = mutex.withLock {
+    suspend fun onDndMayHaveChanged(now: Long = System.currentTimeMillis()) = coordinated {
         candidateDao.expire(now, now)
         resumeBlocked(now)
         scheduleNextChatLocked(now)
     }
 
-    suspend fun reconcileSettings(now: Long = System.currentTimeMillis()) = mutex.withLock {
+    suspend fun reconcileSettings(now: Long = System.currentTimeMillis()) = coordinated {
         candidateDao.expire(now, now)
         val settings = settingsRepository.getSettingsOnce()
         if (!settings.dreamEnabled || !settings.chatSayEnabled) disableChatCandidates(now)
@@ -84,6 +106,10 @@ class SayDeliveryCoordinator @Inject constructor(
         }
         resumeBlocked(now)
         scheduleNextChatLocked(now)
+        // 接管后在新设备上恢复仍有效的投递闹钟。
+        noticeDao.getPendingOnce().filter {
+            it.id.startsWith("say:") || it.id.startsWith("urgent:")
+        }.forEach { scheduleAfterCommit(it) }
     }
 
     suspend fun markNotUrgent(eventKey: String, content: String) {
@@ -140,7 +166,7 @@ class SayDeliveryCoordinator @Inject constructor(
             return
         }
         val conversationId = deliverChat(candidate, now)
-        if (conversationId != null) scheduler.notifyProactive(urgent = false, text = candidate.content, conversationId = conversationId)
+        if (conversationId != null) effects.add { scheduler.notifyProactive(urgent = false, text = candidate.content, conversationId = conversationId) }
         noticeDao.updateStatus(notice.id, "done", if (conversationId != null) null else "消息已存在", now)
         scheduleNextChatLocked(now)
     }
@@ -183,8 +209,8 @@ class SayDeliveryCoordinator @Inject constructor(
                 updatedAt = now
             )
         )
-        scheduler.schedule(noticeDao.getByIdOnce(retryId)!!)
-        scheduler.schedule(noticeDao.getByIdOnce(midnightId)!!)
+        scheduleAfterCommit(noticeDao.getByIdOnce(retryId)!!)
+        scheduleAfterCommit(noticeDao.getByIdOnce(midnightId)!!)
     }
 
     private suspend fun handleRetry(candidateId: String, notice: AgentNoticeEntity) {
@@ -208,7 +234,7 @@ class SayDeliveryCoordinator @Inject constructor(
             candidateDao.updateState(
                 candidate.id, "SENT", notice.id, now, candidate.blockedDay, now
             )
-            if (conversationId != null) scheduler.notifyProactive(urgent = false, text = candidate.content, conversationId = conversationId)
+            if (conversationId != null) effects.add { scheduler.notifyProactive(urgent = false, text = candidate.content, conversationId = conversationId) }
         }
         noticeDao.updateStatus(
             notice.id, "done",
@@ -256,7 +282,7 @@ class SayDeliveryCoordinator @Inject constructor(
         candidateDao.updateState(candidate.id, "SENT", notice.id, now, null, now)
         noticeDao.updateStatus(notice.id, "done", null, now)
         // 紧急不受免打扰与闲聊额度限制，但仍受系统通知权限约束。
-        if (conversationId != null) scheduler.notifyProactive(urgent = true, text = candidate.content, conversationId = conversationId)
+        if (conversationId != null) effects.add { scheduler.notifyProactive(urgent = true, text = candidate.content, conversationId = conversationId) }
     }
 
     private suspend fun deliverChat(candidate: SayCandidateEntity, now: Long): String? = database.withTransaction {
@@ -323,7 +349,7 @@ class SayDeliveryCoordinator @Inject constructor(
                         updatedAt = now
                     )
                     noticeDao.insert(retry)
-                    scheduler.schedule(retry)
+                    scheduleAfterCommit(retry)
                 }
             }
         }
@@ -364,8 +390,8 @@ class SayDeliveryCoordinator @Inject constructor(
             updatedAt = now
         )
         noticeDao.insert(notice)
-        scheduler.cancel(CHAT_NOTICE_ID)
-        scheduler.schedule(notice)
+        effects.add { scheduler.cancel(CHAT_NOTICE_ID) }
+        scheduleAfterCommit(notice)
     }
 
     private suspend fun disableChatCandidates(now: Long) {
@@ -373,7 +399,7 @@ class SayDeliveryCoordinator @Inject constructor(
             .filter { it.level == "chat" && it.status in ACTIVE_STATUSES }
             .forEach { voidAndCancel(it, now) }
         noticeDao.getByIdOnce(CHAT_NOTICE_ID)?.let {
-            scheduler.cancel(it.id)
+            effects.add { scheduler.cancel(it.id) }
             if (it.status == "pending") noticeDao.updateStatus(it.id, "cancelled", "闲聊已关闭", now)
         }
     }
@@ -381,12 +407,12 @@ class SayDeliveryCoordinator @Inject constructor(
     private suspend fun voidAndCancel(candidate: SayCandidateEntity, now: Long) {
         candidate.noticeId?.let { noticeId ->
             if (noticeId != CHAT_NOTICE_ID) {
-                scheduler.cancel(noticeId)
+                effects.add { scheduler.cancel(noticeId) }
                 noticeDao.updateStatus(noticeId, "cancelled", "候选已作废", now)
             }
         }
         candidate.id.let { id ->
-            scheduler.cancel("$MIDNIGHT_PREFIX$id")
+            effects.add { scheduler.cancel("$MIDNIGHT_PREFIX$id") }
             noticeDao.updateStatus("$MIDNIGHT_PREFIX$id", "cancelled", "候选已作废", now)
         }
         // blockedDay 只在 BLOCKED（免打扰拦截）时写入，等价于「这条候选已预占了当日闲聊额度」。

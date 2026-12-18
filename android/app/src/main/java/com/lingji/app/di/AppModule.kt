@@ -90,6 +90,9 @@ object AppModule {
     fun provideHomeChatDao(database: LingjiDatabase) = database.homeChatDao()
 
     @Provides
+    fun provideHomeFragmentDao(database: LingjiDatabase) = database.homeFragmentDao()
+
+    @Provides
     fun provideFolderDao(database: LingjiDatabase) = database.folderDao()
 
     @Provides

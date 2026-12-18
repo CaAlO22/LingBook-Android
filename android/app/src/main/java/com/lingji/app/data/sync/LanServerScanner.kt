@@ -2,6 +2,7 @@ package com.lingji.app.data.sync
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import com.lingji.app.data.remote.sync.SyncApi
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
@@ -87,11 +88,18 @@ class LanServerScanner @Inject constructor(
     /** 本机当前的局域网 IPv4 地址。 */
     private fun localIpv4(): String? {
         val manager = context.getSystemService(ConnectivityManager::class.java) ?: return null
-        val link = manager.getLinkProperties(manager.activeNetwork ?: return null) ?: return null
-        return link.linkAddresses
-            .map { it.address }
-            .filterIsInstance<Inet4Address>()
-            .firstOrNull { it.isSiteLocalAddress }
+        // 信息岛：代理 / VPN 开启时 activeNetwork 是虚拟网卡，扫的是代理网段，必须改用真实网卡
+        val physical = manager.allNetworks.firstOrNull { network ->
+            val caps = manager.getNetworkCapabilities(network) ?: return@firstOrNull false
+            !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
+        }
+        val network = physical ?: manager.activeNetwork ?: return null
+        return manager.getLinkProperties(network)?.linkAddresses
+            ?.map { it.address }
+            ?.filterIsInstance<Inet4Address>()
+            ?.firstOrNull { it.isSiteLocalAddress }
             ?.hostAddress
     }
 

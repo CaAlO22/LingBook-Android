@@ -16,6 +16,14 @@ sealed interface MemoryInsertResult {
 
 @Dao
 interface AgentMemoryDao {
+    @Query("SELECT * FROM agent_memories WHERE updatedAt > :since")
+    suspend fun updatedSince(since: Long): List<AgentMemoryEntity>
+
+    @Query("DELETE FROM agent_memories WHERE id = :id")
+    suspend fun removeSynced(id: String)
+
+    @Query("DELETE FROM agent_memories")
+    suspend fun clearSynced()
 
     @Query("SELECT * FROM agent_memories ORDER BY createdAt ASC")
     suspend fun getAllOnce(): List<AgentMemoryEntity>
@@ -35,8 +43,14 @@ interface AgentMemoryDao {
     @Query("UPDATE agent_memories SET content = :content, category = :category, updatedAt = :updatedAt WHERE id = :id")
     suspend fun update(id: String, content: String, category: String, updatedAt: Long)
 
-    @Query("DELETE FROM agent_memories WHERE id = :id")
-    suspend fun deleteById(id: String)
+    @Query("INSERT OR REPLACE INTO sync_tombstones(tbl,id,deletedAt) SELECT 'agent_memories',id,MAX(:now,updatedAt+1) FROM agent_memories WHERE id=:id")
+    suspend fun markDeletion(id: String, now: Long)
+
+    @Transaction
+    suspend fun deleteById(id: String) {
+        markDeletion(id, System.currentTimeMillis())
+        removeSynced(id)
+    }
 
     /**
      * 事务内完成去重、档案上限校验与超限淘汰。

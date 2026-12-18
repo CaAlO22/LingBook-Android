@@ -53,7 +53,8 @@ sealed interface SyncResult {
         val pulled: Int,
         val deleted: Int,
         /** 服务端协议版本（正常同步时必然 >= 本端版本）。 */
-        val serverSchemaVersion: Int = SyncProtocol.SCHEMA_VERSION
+        val serverSchemaVersion: Int = SyncProtocol.SCHEMA_VERSION,
+        val agent: JsonObject? = null
     ) : SyncResult
 
     /**
@@ -89,6 +90,7 @@ class SyncRepository @Inject constructor(
     private val folderDao: FolderDao,
     private val homeChatDao: HomeChatDao,
     private val diaryDao: DiaryDao,
+    private val agentRows: AgentSyncRows,
     private val summaryDao: SubjectSummaryDao,
     private val tombstoneDao: SyncTombstoneDao,
     private val todoItemDao: TodoItemDao,
@@ -124,7 +126,10 @@ class SyncRepository @Inject constructor(
         val key: String get() = "$workflowId/$name"
     }
 
-    suspend fun syncNow(): SyncResult = syncMutex.withLock { syncLocked() }
+    suspend fun syncNow(agent: JsonObject? = null): SyncResult = syncMutex.withLock { syncLocked(agent) }
+
+    /** 防止主动结果在租约确认之前被普通同步读出。模型调用不占用同步锁。 */
+    internal suspend fun <T> exclusive(block: suspend () -> T): T = syncMutex.withLock { block() }
 
     // 信息岛：云同步「覆盖云端数据」——清空云端启用表后全量回推本机数据
     /**
@@ -208,6 +213,7 @@ class SyncRepository @Inject constructor(
                 pulled += applyFolders(changes, onlyIfNewer = mergeLocal)
                 pulled += applySubjects(changes, onlyIfNewer = mergeLocal)
                 pulled += applyDiaries(changes, onlyIfNewer = mergeLocal)
+                pulled += agentRows.apply(changes)
                 pulled += applyFragments(changes, onlyIfNewer = mergeLocal)
                 pulled += applyPages(changes, onlyIfNewer = mergeLocal)
                 pulled += applySummaries(changes, onlyIfNewer = mergeLocal)
@@ -259,6 +265,7 @@ class SyncRepository @Inject constructor(
                         pulled += applyFolders(pushedChanges, onlyIfNewer = true)
                         pulled += applySubjects(pushedChanges, onlyIfNewer = true)
                         pulled += applyDiaries(pushedChanges, onlyIfNewer = true)
+                        pulled += agentRows.apply(pushedChanges)
                         pulled += applyFragments(pushedChanges, onlyIfNewer = true)
                         pulled += applyPages(pushedChanges, onlyIfNewer = true)
                         pulled += applySummaries(pushedChanges, onlyIfNewer = true)
@@ -363,7 +370,7 @@ class SyncRepository @Inject constructor(
         }
     }
 
-    private suspend fun syncLocked(): SyncResult {
+    private suspend fun syncLocked(agent: JsonObject? = null): SyncResult {
         val config = configStore.loadConfig()
         if (!config.enabled || !config.isValid) return SyncResult.Disabled
 
@@ -445,6 +452,7 @@ class SyncRepository @Inject constructor(
                 if (chatOn) homeChatDao.getConversationsUpdatedSince(wmChat) else emptyList()
             val messages =
                 if (chatOn) homeChatDao.getMessagesUpdatedSince(wmChat) else emptyList()
+            val cognition = if (notesOn) agentRows.rows(if (configStore.agentMigrated) wmNotes else -1) else emptyList()
             val diaries = if (notesOn) diaryDao.getUpdatedSince(wmNotes) else emptyList()
             val summaries = if (notesOn) summaryDao.getUpdatedSince(wmNotes) else emptyList()
             val todoItems = if (notesOn) todoItemDao.getUpdatedSince(wmNotes) else emptyList()
@@ -477,7 +485,8 @@ class SyncRepository @Inject constructor(
                 addProperty("deviceId", configStore.deviceId)
                 // 服务端据此兜底：客户端版本高于自己时返回 409，防止「检查通过后服务器被换回旧版」
                 addProperty("schemaVersion", SyncProtocol.SCHEMA_VERSION)
-                addProperty("lastRev", configStore.lastRev)
+                if (agent != null) add("agent", agent)
+                addProperty("lastRev", if (notesOn && !configStore.agentMigrated) 0L else configStore.lastRev)
                 add("changes", JsonObject().apply {
                     addEntityArray(TBL_SUBJECTS, subjects)
                     addEntityArray(TBL_FRAGMENTS, fragments)
@@ -486,6 +495,9 @@ class SyncRepository @Inject constructor(
                     addEntityArray(TBL_CONVERSATIONS, conversations)
                     addEntityArray(TBL_MESSAGES, messages.map { it.copy(read_at = 0) })
                     addEntityArray(TBL_DIARY, diaries)
+                    cognition.groupBy { it.table }.forEach { (table, rows) ->
+                        addEntityArray(table, rows.map { it.entity })
+                    }
                     addEntityArray(TBL_SUMMARIES, summaries)
                     addEntityArray(TBL_TODOS, todoItems)
                     addEntityArray(TBL_MODEL_CONFIGS, modelConfigs)
@@ -594,10 +606,12 @@ class SyncRepository @Inject constructor(
             val changes = response.getAsJsonObject("changes") ?: JsonObject()
             // 远端记录的时间戳也必须计入水位线，否则下一轮会把这些刚拉下来的数据再推回去（回声）
             if (notesOn) {
-                maxNotes = maxOf(maxNotes, maxUpdatedAtFor(changes, NOTES_TABLES))
+                maxNotes = maxOf(maxNotes, maxUpdatedAtFor(changes, NOTES_TABLES),
+                    cognition.maxOfOrNull { it.updatedAt } ?: 0L)
                 pulled += applyFolders(changes)
                 pulled += applySubjects(changes)
                 pulled += applyDiaries(changes)
+                pulled += agentRows.apply(changes)
                 pulled += applyFragments(changes)
                 pulled += applyPages(changes)
                 pulled += applySummaries(changes)
@@ -645,6 +659,7 @@ class SyncRepository @Inject constructor(
 
             // ── 4. 推进游标（仅在整轮成功后）──
             configStore.lastRev = response.get("rev")?.asLong ?: configStore.lastRev
+            if (notesOn) configStore.agentMigrated = true
             configStore.watermarkNotes = maxNotes
             configStore.watermarkModels = maxModels
             configStore.watermarkTokens = maxTokens
@@ -657,7 +672,7 @@ class SyncRepository @Inject constructor(
             // 信息岛：远端可能带来新的待办提醒，同步落库后重排本机闹钟
             if (notesOn) reminderScheduler.refreshAll()
 
-            val pushed = subjects.size + fragments.size + pages.size + folders.size +
+            val pushed = cognition.size + subjects.size + fragments.size + pages.size + folders.size +
                 conversations.size + messages.size + diaries.size + summaries.size + todoItems.size +
                 modelConfigs.size + workflows.size + workflowNodes.size + workflowAssets.size +
                 tombstones.size + derivedWorkflowTombstones.size + if (pushTokens) 1 else 0
@@ -665,6 +680,7 @@ class SyncRepository @Inject constructor(
                 pushed = pushed,
                 pulled = pulled,
                 deleted = deleted,
+                agent = response.getAsJsonObject("agent"),
                 serverSchemaVersion = serverInfo.schemaVersion
             )
         } catch (e: SyncApiException) {
@@ -1039,6 +1055,10 @@ class SyncRepository @Inject constructor(
             TBL_CONVERSATIONS -> homeChatDao.deleteConversation(id) // FK 级联删消息
             TBL_MESSAGES -> homeChatDao.deleteMessageById(id)
             TBL_DIARY -> diaryDao.deleteById(id)
+            in AgentSyncRows.TABLES -> {
+                if ((agentRows.updatedAt(tbl, id) ?: -1) > deletedAt) return@runCatching false
+                agentRows.delete(tbl, id)
+            }
             TBL_SUMMARIES -> summaryDao.deleteBySubjectId(id)
             TBL_TODOS -> {
                 todoItemDao.deleteById(id)
@@ -1264,6 +1284,7 @@ class SyncRepository @Inject constructor(
     private suspend fun wipeLocalData(config: SyncConfig, cloudChanges: JsonObject) {
         if (config.syncNotes) {
             diaryDao.deleteAll()
+            agentRows.clear()
             fragmentDao.deleteAll()
             pageDao.deleteAll()
             summaryDao.deleteAll()
@@ -1309,6 +1330,7 @@ class SyncRepository @Inject constructor(
             fragmentDao.getAllOnce().forEach { rows += SyncRow(TBL_FRAGMENTS, it.id, it.updatedAt, it) }
             pageDao.getAllOnce().forEach { rows += SyncRow(TBL_PAGES, it.id, it.updatedAt, it) }
             folderDao.getAllOnce().forEach { rows += SyncRow(TBL_FOLDERS, it.id, it.updatedAt, it) }
+            agentRows.rows(-1).forEach { rows += SyncRow(it.table, it.id, it.updatedAt, it.entity) }
             diaryDao.getAllOnce().forEach {
                 rows += SyncRow(TBL_DIARY, it.id, it.updatedAt, it)
             }
@@ -1361,7 +1383,11 @@ class SyncRepository @Inject constructor(
     }
 
     private fun remoteVersionMap(changes: JsonObject, tbl: String): Map<String, Long> {
-        val idField = if (tbl == TBL_SUMMARIES) "subjectId" else "id"
+        val idField = when (tbl) {
+            TBL_SUMMARIES -> "subjectId"
+            AgentSyncRows.HABIT -> "key"
+            else -> "id"
+        }
         val result = HashMap<String, Long>()
         for (json in entityRows(changes, tbl)) {
             val id = json.get(idField)?.takeIf { it.isJsonPrimitive }?.asString ?: continue
@@ -1415,6 +1441,7 @@ class SyncRepository @Inject constructor(
         TBL_CONVERSATIONS -> homeChatDao.getConversationById(id)?.updated_at
         TBL_MESSAGES -> homeChatDao.getMessageById(id)?.updatedAt
         TBL_DIARY -> diaryDao.getById(id)?.updatedAt
+        in AgentSyncRows.TABLES -> agentRows.updatedAt(tbl, id)
         TBL_SUMMARIES -> summaryDao.getBySubjectId(id)?.updatedAt
         TBL_TODOS -> todoItemDao.getByIdOnce(id)?.updatedAt
         TBL_MODEL_CONFIGS -> modelConfigDao.getById(id)?.updatedAt
@@ -1450,7 +1477,7 @@ class SyncRepository @Inject constructor(
         const val APP_SETTINGS_ID = "singleton"
 
         /** 笔记类表集合（不含 lingent 对话）：用于按类别汇总水位线与最大时间戳。 */
-        private val NOTES_TABLES = setOf(
+        private val NOTES_TABLES = AgentSyncRows.TABLES + setOf(
             TBL_SUBJECTS, TBL_FRAGMENTS, TBL_PAGES, TBL_FOLDERS,
             TBL_DIARY, TBL_SUMMARIES, TBL_TODOS
         )

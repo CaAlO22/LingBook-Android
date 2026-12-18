@@ -1,6 +1,8 @@
 package com.lingji.desktop.ui
 
 import com.lingji.core.llm.LLMService
+import com.lingji.core.model.NotebookPage
+import com.lingji.core.model.PageIndexEntry
 import com.lingji.core.model.APIProvider
 import com.lingji.core.model.AISettings
 import com.lingji.core.model.ThinkingLevel
@@ -205,13 +207,54 @@ class AiController(
 
     // ───────────────────────── 对话 / 整理 ─────────────────────────
 
-    fun openPanel(panel: Panel) = _state.update {
-        it.copy(panel = panel, error = null, streamOutput = "", streamReasoning = "")
+    private var generation: Job? = null
+    @Volatile private var request = 0L
+
+    fun openPanel(panel: Panel) {
+        closePanel()
+        _state.update { it.copy(panel = panel) }
     }
 
-    fun closePanel() = _state.update { it.copy(panel = Panel.NONE, running = false) }
+    fun closePanel() {
+        request++
+        generation?.cancel()
+        _state.update { it.copy(panel = Panel.NONE, running = false, error = null, streamOutput = "", streamReasoning = "") }
+    }
+
+    fun leavePage() {
+        closePanel()
+        _state.update { it.copy(turns = emptyList()) }
+    }
 
     fun clearError() = _state.update { it.copy(error = null) }
+
+    private val imagePattern = Regex("""!\[[^\]]*]\((data:image/[^)]+)\)""")
+    private fun images(content: String): List<String> = imagePattern.findAll(content).map { it.groupValues[1] }.toList()
+
+    internal suspend fun studyPlan(content: String, deadline: String, onToken: (String) -> Unit,
+                                   onReasoning: (String) -> Unit): String {
+        val raw = imagePattern.replace(content, "").trim()
+        require(raw.isNotBlank()) { "请先填写正文或添加文字碎片" }
+        require(settings.modelName.isNotBlank()) { "请先在设置中选择主模型" }
+        return llm.generateStudyPlan(raw, settings, deadline, onToken, onReasoning)
+    }
+
+    internal suspend fun generateIndex(page: NotebookPage, config: AISettings,
+                                       onToken: (String) -> Unit, onReasoning: (String) -> Unit): PageIndexEntry {
+        require(config.modelName.isNotBlank()) { "请在设置中先选择主模型，或手动编辑索引。" }
+        val attachments = images(page.content)
+        require(attachments.isEmpty() || ProviderRegistry.supportsVision(config.provider, config.modelName)) {
+            "本页包含图片，请选择支持图片识别的主模型或手动编辑索引。"
+        }
+        val output = llm.streamGenerate(
+            prompt = "页面标题：${page.title}\n页面正文：\n" + LLMService.stripDataImages(page.content),
+            systemPrompt = """根据笔记文字和图片生成联想搜索索引，返回严格 JSON，不要输出说明。
+                summary 为不超过 100 字的中文摘要，keywords 为 10 到 20 个联想搜索词。
+                保留原文的专有名词、缩写、英文、拼音、公式、符号写法和别名，并加入常见同义词。
+                格式为 {"summary":"摘要","keywords":["关键词","同义词"]}。""".trimIndent(),
+            settings = config, images = attachments, onToken = onToken, onReasoning = onReasoning)
+        return parsePageIndex(page, output)
+    }
 
     fun ask(noteContent: String, noteTitle: String, question: String) {
         if (question.isBlank() || _state.value.running) return
@@ -224,24 +267,30 @@ class AiController(
                 panel = Panel.CHAT,
             )
         }
-        scope.launch {
+        val ticket = ++request
+        generation = scope.launch {
             runCatching {
                 llm.chatWithPage(
                     pageContent = noteContent,
+                    images = images(noteContent),
+                    onWarning = { message -> if (ticket == request) _state.update { it.copy(error = message) } },
+                    conversationHistory = _state.value.turns.take(index).filter { it.answer.isNotBlank() }
+                        .takeLast(10).map { it.question to it.answer },
                     question = question.trim(),
                     settings = _state.value.settings,
-                    onToken = { token -> appendTurn(index, answerDelta = token) },
-                    onReasoning = { reasoning -> appendTurn(index, reasoningDelta = reasoning) },
+                    onToken = { token -> if (ticket == request) appendTurn(index, answerDelta = token) },
+                    onReasoning = { reasoning -> if (ticket == request) appendTurn(index, reasoningDelta = reasoning) },
                     pageTitle = noteTitle,
                 )
             }.onFailure { e ->
+                if (ticket != request) return@launch
                 _state.update { it.copy(error = "对话失败：${e.message ?: e.javaClass.simpleName}") }
             }
-            _state.update { it.copy(running = false) }
+            if (ticket == request) _state.update { it.copy(running = false) }
         }
     }
 
-    fun organize(noteContent: String, noteTitle: String) {
+    fun organize(noteContent: String, noteTitle: String, fragments: Boolean = false) {
         if (noteContent.isBlank() || _state.value.running) return
         _state.update {
             it.copy(
@@ -253,23 +302,29 @@ class AiController(
             )
         }
         val systemPrompt = "你是知识整理助手。请把用户提供的笔记整理得更清晰，保留全部信息，合并重复，" +
-            "用 Markdown 输出。不要添加来源编号，不要输出任何解释或客套话。"
-        val prompt = "笔记标题：$noteTitle\n\n笔记内容：\n$noteContent\n\n请输出整理后的完整 Markdown 笔记。"
-        scope.launch {
+            "用 Markdown 输出，不要输出任何解释或客套话。" +
+            if (fragments) "保留已有来源，为新增或修改的知识点按所给碎片编号标注【#编号】或【#编号1,#编号2】。" else "保留原文来源。"
+        val prompt = "笔记标题：$noteTitle\n\n笔记内容：\n${LLMService.stripDataImages(noteContent)}" +
+            "\n\n保留原文的[图片1]等图片标记。请输出整理后的完整 Markdown 笔记。"
+        val ticket = ++request
+        generation = scope.launch {
             runCatching {
                 llm.streamGenerate(
                     prompt = prompt,
+                    images = images(noteContent),
+                    onWarning = { message -> if (ticket == request) _state.update { it.copy(error = message) } },
                     settings = _state.value.settings,
                     systemPrompt = systemPrompt,
-                    onToken = { token -> _state.update { it.copy(streamOutput = it.streamOutput + token) } },
+                    onToken = { token -> if (ticket == request) _state.update { it.copy(streamOutput = it.streamOutput + token) } },
                     onReasoning = { reasoning ->
-                        _state.update { it.copy(streamReasoning = it.streamReasoning + reasoning) }
+                        if (ticket == request) _state.update { it.copy(streamReasoning = it.streamReasoning + reasoning) }
                     },
                 )
             }.onFailure { e ->
+                if (ticket != request) return@launch
                 _state.update { it.copy(error = "整理失败：${e.message ?: e.javaClass.simpleName}") }
             }
-            _state.update { it.copy(running = false) }
+            if (ticket == request) _state.update { it.copy(running = false) }
         }
     }
 

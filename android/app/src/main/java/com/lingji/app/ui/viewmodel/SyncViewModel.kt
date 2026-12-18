@@ -3,6 +3,7 @@ package com.lingji.app.ui.viewmodel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.lingji.app.data.remote.sync.SyncApi
+import com.lingji.app.data.sync.AgentLeaseClient
 import com.lingji.app.data.sync.DeviceIdFormat
 import com.lingji.app.data.sync.LanScanResult
 import com.lingji.app.data.sync.LanServerScanner
@@ -52,6 +53,7 @@ sealed interface ScanUiState {
 class SyncViewModel @Inject constructor(
     private val configStore: SyncConfigStore,
     private val syncManager: SyncManager,
+    private val lease: AgentLeaseClient,
     private val syncApi: SyncApi,
     private val lanScanner: LanServerScanner
 ) : ViewModel() {
@@ -72,6 +74,28 @@ class SyncViewModel @Inject constructor(
     val config: StateFlow<SyncConfigUiState> = _config.asStateFlow()
 
     val status: StateFlow<SyncUiStatus> = syncManager.status
+    val agentStatus = lease.status
+    private val _allowAgent = MutableStateFlow(configStore.allowAgent)
+    val allowAgent = _allowAgent.asStateFlow()
+
+    fun setAllowAgent(enabled: Boolean) {
+        configStore.allowAgent = enabled
+        _allowAgent.value = enabled
+        syncManager.requestSync()
+    }
+
+    fun agentAction(op: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val target = configStore.loadConfig()
+            if (!target.isValid) return@launch
+            val reply = runCatching {
+                if (op != "auto" && !lease.eligible()) return@runCatching null
+                lease.command(target, lease.request(op))
+            }.getOrNull()
+            lease.received(reply)
+            if (reply != null) syncManager.requestSync()
+        }
+    }
 
     /** 云端模型目录的版本与刷新状态。 */
     val catalogStatus: StateFlow<ModelCatalogStatus> = syncManager.catalogStatus

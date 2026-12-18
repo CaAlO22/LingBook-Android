@@ -123,11 +123,11 @@ class WorkflowSyncServerTest(unittest.TestCase):
 
     # ---- 用例 ----
 
-    def test_ping_reports_schema_v6(self):
+    def test_ping_reports_schema_v7(self):
         status, body = self._request("/api/ping")
         self.assertEqual(status, 200)
-        self.assertEqual(6, body["schemaVersion"])
-        self.assertEqual(6, self.mod.SCHEMA_VERSION)
+        self.assertEqual(7, body["schemaVersion"])
+        self.assertEqual(7, self.mod.SCHEMA_VERSION)
 
     def test_workflow_tables_in_whitelist(self):
         for tbl in ("agent_workflows", "workflow_nodes", "workflow_assets"):
@@ -209,7 +209,7 @@ class WorkflowSyncServerTest(unittest.TestCase):
             "tombstones": [],
         })
         self.assertEqual(200, status)
-        self.assertEqual(6, body["schemaVersion"])
+        self.assertEqual(7, body["schemaVersion"])
         self.assertNotIn("not_a_table", body.get("changes", {}))
 
     def test_new_client_against_old_server_is_rejected(self):

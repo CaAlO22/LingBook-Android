@@ -37,7 +37,7 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
- * 桌面客户端 ↔ 进程内 v6 服务端端到端：
+ * 桌面客户端 ↔ 进程内 v7 服务端端到端：
  * 笔记 / 工作流 / 对话往返、17 MB 分片资产上传下载、对话 read_at 归零、
  * 工作流墓碑级联删除（含资产文件）、空轮防回声。
  *
@@ -84,6 +84,32 @@ class DesktopSyncIntegrationTest {
             store = DesktopSyncLocalStore(db),
             assetFiles = assets,
         )
+    }
+
+    @Test
+    fun agentMemoryRoundtripAndDeletion() = runBlocking {
+        val clientA = com.lingji.desktop.data.repository.AgentExtrasRepository(db)
+        val secondDb = LingjiDesktopDb(File(tmp, "other/lingji.db"))
+        try {
+            val clientB = com.lingji.desktop.data.repository.AgentExtrasRepository(secondDb)
+            val settingsB = DesktopSyncConfigStore(secondDb)
+            settingsB.saveConfig(configStore.loadConfig())
+            val b = SyncRepository(settingsB, SyncApi(), DesktopSyncLocalStore(secondDb),
+                assetFiles = WorkflowAssetFiles(File(tmp, "other/assets")))
+            clientA.saveMemory(content = "测试偏好", category = "preference")
+            assertTrue(repository.syncNow() is SyncResult.Success)
+            assertTrue(b.syncNow() is SyncResult.Success)
+            clientB.reload()
+            assertEquals(clientA.memories.value, clientB.memories.value)
+            assertEquals(0, (b.syncNow() as SyncResult.Success).pushed)
+            clientB.deleteMemory(clientB.memories.value.single().id)
+            assertTrue(b.syncNow() is SyncResult.Success)
+            assertTrue(repository.syncNow() is SyncResult.Success)
+            clientA.reload()
+            assertTrue(clientA.memories.value.isEmpty())
+        } finally {
+            secondDb.close()
+        }
     }
 
     @AfterEach
@@ -215,7 +241,7 @@ class DesktopSyncIntegrationTest {
 
         val pushA = repository.syncNow()
         assertTrue(pushA is SyncResult.Success, "A push: $pushA")
-        assertEquals(6, pushA.serverSchemaVersion)
+        assertEquals(7, pushA.serverSchemaVersion)
         assertTrue(pushA.pushed >= 3, "应上传工作流、节点和图片元数据: $pushA")
 
         // B 有独立数据库与磁盘目录；编辑器和同步层共用 B 的 dataDir/workflow_assets。
@@ -243,7 +269,7 @@ class DesktopSyncIntegrationTest {
 
             val pullB = syncB.restoreFromCloud(mergeLocal = false)
             assertTrue(pullB is SyncResult.Success, "B full pull: $pullB")
-            assertEquals(6, pullB.serverSchemaVersion)
+            assertEquals(7, pullB.serverSchemaVersion)
             assertEquals(0, pullB.pushed)
             assertTrue(pullB.pulled >= 3, "应拉取工作流、节点及图片: $pullB")
             val restoredWorkflow = assertNotNull(workflowsB.byId(workflowId))

@@ -168,7 +168,6 @@ fun LingentPage(
     isLoading: Boolean,
     conversations: List<HomeConversationEntity>,
     currentConversationId: String?,
-    fragmentCount: Int,
     errorMessage: String?,
     supportsVision: Boolean,
     /** 输入附带的图片 data URI；由父级持有，避免 pager 销毁页面时丢失。 */
@@ -211,7 +210,6 @@ fun LingentPage(
 
     var showHistory by remember { mutableStateOf(false) }
     var pendingDeleteConversation by remember { mutableStateOf<HomeConversationEntity?>(null) }
-    var showNewConversationConfirm by remember { mutableStateOf(false) }
     // 消息操作：编辑 / 删除 / 重试（含工具副作用确认）
     var editingMessage by remember { mutableStateOf<HomeChatMessage?>(null) }
     var pendingDeleteMessageId by remember { mutableStateOf<String?>(null) }
@@ -386,11 +384,7 @@ fun LingentPage(
                     DropdownMenuItem(
                         text = { Text(stringResource(R.string.home_chat_new_conversation)) },
                         onClick = {
-                            if (fragmentCount == 0) {
-                                onNewConversation()
-                            } else {
-                                showNewConversationConfirm = true
-                            }
+                            onNewConversation()
                             showHistory = false
                         },
                         leadingIcon = { Icon(Icons.Filled.Add, contentDescription = null) }
@@ -1008,19 +1002,6 @@ fun LingentPage(
                 pendingDeleteConversation = null
             },
             onDismiss = { pendingDeleteConversation = null }
-        )
-    }
-
-    if (showNewConversationConfirm) {
-        DeleteConfirmDialog(
-            title = stringResource(R.string.home_chat_new_conversation),
-            text = stringResource(R.string.new_conversation_clear_confirm, fragmentCount),
-            confirmText = stringResource(R.string.clear_and_start),
-            onConfirm = {
-                onNewConversation()
-                showNewConversationConfirm = false
-            },
-            onDismiss = { showNewConversationConfirm = false }
         )
     }
 

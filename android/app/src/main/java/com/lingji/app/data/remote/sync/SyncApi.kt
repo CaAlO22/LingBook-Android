@@ -12,6 +12,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
 import java.io.FileOutputStream
+import java.net.Proxy
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
@@ -44,6 +45,7 @@ class SyncApi @Inject constructor() {
         .readTimeout(800, TimeUnit.MILLISECONDS)
         .callTimeout(1500, TimeUnit.MILLISECONDS)
         .retryOnConnectionFailure(false)
+        .proxy(Proxy.NO_PROXY)
         .dispatcher(Dispatcher().apply {
             maxRequests = SCAN_MAX_REQUESTS
             maxRequestsPerHost = SCAN_MAX_REQUESTS
@@ -104,6 +106,20 @@ class SyncApi @Inject constructor() {
                 JsonParser.parseString(body).asJsonObject.get("serverTime")?.asLong
             }
         }.getOrNull()
+    }
+
+    private val agentClient = client.newBuilder().callTimeout(5, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(false).build()
+
+    /** 短时执行权检查与提交；提交响应丢失时靠下轮拉取恢复，不在 HTTP 层重试。 */
+    fun agent(baseUrl: String, token: String, payload: JsonObject): JsonObject {
+        val request = buildRequest("$baseUrl/api/sync", token)
+            .post(payload.toString().toRequestBody(jsonMediaType)).build()
+        agentClient.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) throw SyncApiException(response.code, "HTTP ${response.code}")
+            return JsonParser.parseString(response.body?.string().orEmpty()).asJsonObject
+                .getAsJsonObject("agent") ?: error("服务端未返回主动执行权")
+        }
     }
 
     /** 执行一轮增量同步，返回服务端响应 JSON（含 rev/changes/tombstones）。 */

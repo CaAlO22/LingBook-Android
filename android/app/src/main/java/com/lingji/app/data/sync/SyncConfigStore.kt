@@ -43,6 +43,14 @@ class SyncConfigStore @Inject constructor(@ApplicationContext private val contex
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    var agentMigrated: Boolean
+        get() = prefs.getBoolean("agent_v7", false)
+        set(value) = prefs.edit().putBoolean("agent_v7", value).apply()
+
+    var allowAgent: Boolean
+        get() = prefs.getBoolean("allow_agent", true)
+        set(value) = prefs.edit().putBoolean("allow_agent", value).apply()
+
     /** 旧版总开关，只用于升级时给各分类开关提供默认值。 */
     private val legacyEnabled: Boolean
         get() = prefs.getBoolean(KEY_ENABLED_LEGACY, false)

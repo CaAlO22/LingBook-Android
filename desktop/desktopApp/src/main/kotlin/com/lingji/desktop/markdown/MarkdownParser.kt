@@ -71,7 +71,12 @@ object MarkdownParser {
 
     private fun toBlocks(node: Node): List<MdBlock> = when (node) {
         is Heading -> listOf(MdBlock.Heading(node.level, inlineText(node)))
-        is Paragraph -> listOf(MdBlock.Paragraph(inlineText(node)))
+        is Paragraph -> {
+            val image = node.firstChild as? Image
+            if (image != null && image.next == null && image.destination.startsWith("data:image/"))
+                listOf(MdBlock.Picture(image.destination))
+            else listOf(MdBlock.Paragraph(inlineText(node)))
+        }
         is FencedCodeBlock -> listOf(
             MdBlock.CodeBlock(node.info.orEmpty().trim().substringBefore(' '), node.literal.orEmpty().trimEnd())
         )
@@ -263,7 +268,11 @@ object MarkdownParser {
             is Link -> withStyle(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline)) {
                 appendInlineChildren(node)
             }
-            is Image -> append(node.title.ifBlank { node.destination })
+            is Image -> {
+                append("[图片")
+                if (node.firstChild != null) { append(" · "); appendInlineChildren(node) }
+                append("]")
+            }
             is SoftLineBreak -> append(" ")
             is HardLineBreak -> append("\n")
             is HtmlInline -> appendHtmlInline(node.literal.orEmpty())

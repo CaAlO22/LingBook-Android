@@ -47,7 +47,7 @@ private val Outline = Color(0xFFE7E5E4)
 private val Paper = Color(0xFFFDFBF7)
 private val CodeBg = Color(0xFFF5F2EC)
 private val HeaderBg = Color(0xFFF5F3EF)
-private val Accent = Color(0xFF9333EA)
+private val Accent = Color(0xFF10796C)
 
 /** Markdown 预览：块级 Compose 渲染 + 复杂 HTML 块 JavaFX WebView 兜底。 */
 @Composable
@@ -66,6 +66,7 @@ fun MarkdownView(markdown: String, modifier: Modifier = Modifier, scrollable: Bo
 @Composable
 private fun MdBlockView(block: MdBlock) {
     when (block) {
+        is MdBlock.Picture -> com.lingji.desktop.ui.ChatImage(block.uri, page = true)
         is MdBlock.Heading -> Text(
             text = block.text,
             color = Ink,
@@ -218,22 +219,6 @@ private fun androidx.compose.foundation.layout.RowScope.TableCell(
 @Composable
 private fun HtmlFallbackBlock(html: String) {
     Column(Modifier.fillMaxWidth()) {
-        Row(
-            Modifier.fillMaxWidth().padding(bottom = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Text(
-                "HTML 块",
-                fontSize = 11.sp,
-                color = Accent,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(Color(0xFFF3E8FF))
-                    .padding(horizontal = 8.dp, vertical = 2.dp),
-            )
-            Text("JavaFX WebView 兜底渲染", fontSize = 11.sp, color = InkSoft)
-        }
         Box(
             Modifier
                 .fillMaxWidth()
@@ -242,7 +227,7 @@ private fun HtmlFallbackBlock(html: String) {
                 .border(1.dp, Outline, RoundedCornerShape(8.dp))
                 .background(Color.White),
         ) {
-            HtmlWebView(html, Modifier.fillMaxSize())
+            androidx.compose.runtime.key(html) { HtmlWebView(html, Modifier.fillMaxSize()) }
         }
     }
 }

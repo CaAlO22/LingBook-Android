@@ -8,6 +8,15 @@ import com.lingji.app.data.db.entities.ProfileClueEntity
 
 @Dao
 interface ProfileClueDao {
+    @Query("SELECT * FROM profile_clues WHERE updatedAt > :since")
+    suspend fun updatedSince(since: Long): List<ProfileClueEntity>
+
+    @Query("DELETE FROM profile_clues WHERE id = :id")
+    suspend fun removeSynced(id: String)
+
+    @Query("DELETE FROM profile_clues")
+    suspend fun clearSynced()
+
     @Query("SELECT * FROM profile_clues WHERE status = 'PENDING' ORDER BY createdAt DESC")
     suspend fun getPending(): List<ProfileClueEntity>
 

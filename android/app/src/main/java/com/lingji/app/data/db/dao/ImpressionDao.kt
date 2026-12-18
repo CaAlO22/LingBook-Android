@@ -8,6 +8,18 @@ import com.lingji.app.data.db.entities.ImpressionEntity
 
 @Dao
 interface ImpressionDao {
+    @Query("SELECT * FROM impressions WHERE updatedAt > :since")
+    suspend fun updatedSince(since: Long): List<ImpressionEntity>
+
+    @Query("DELETE FROM impressions WHERE id = :id")
+    suspend fun removeSynced(id: String)
+
+    @Query("DELETE FROM impressions")
+    suspend fun clearSynced()
+
+    @Query("SELECT * FROM impressions WHERE id = :id")
+    suspend fun getById(id: String): ImpressionEntity?
+
     @Query("SELECT * FROM impressions WHERE dismissed = 0 ORDER BY createdAt DESC LIMIT 1")
     suspend fun getLatestActive(): ImpressionEntity?
 

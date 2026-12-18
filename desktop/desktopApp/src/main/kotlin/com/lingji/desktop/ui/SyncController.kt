@@ -24,8 +24,6 @@ class SyncController(
     private val repository: SyncRepository,
     private val store: LibraryStore,
     private val scope: CoroutineScope,
-    /** 内嵌同步服务的启动结果说明；null 表示本次未启动（如自动化模式）。 */
-    private val embeddedStatus: String? = null,
     private val afterSync: () -> Unit = {},
 ) {
 
@@ -38,7 +36,6 @@ class SyncController(
         val lastResult: SyncResult? = null,
         val lastRev: Long,
         val lastSyncAt: Long,
-        val serverStatus: String? = null,
     )
 
     private val _state = MutableStateFlow(
@@ -47,7 +44,6 @@ class SyncController(
             deviceId = configStore.deviceId,
             lastRev = configStore.lastRev,
             lastSyncAt = configStore.lastSyncAt,
-            serverStatus = embeddedStatus,
         )
     )
     val state: StateFlow<UiState> = _state.asStateFlow()

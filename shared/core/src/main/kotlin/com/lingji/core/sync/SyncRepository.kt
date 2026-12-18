@@ -19,7 +19,8 @@ sealed interface SyncResult {
         val pulled: Int,
         val deleted: Int,
         /** 服务端协议版本（正常同步时必然 >= 本端版本）。 */
-        val serverSchemaVersion: Int = SyncProtocol.SCHEMA_VERSION
+        val serverSchemaVersion: Int = SyncProtocol.SCHEMA_VERSION,
+        val agentOwner: String? = null
     ) : SyncResult
 
     /**
@@ -163,6 +164,7 @@ class SyncRepository(
                 pulled += applyTable(changes, TBL_FOLDERS, mergeLocal)
                 pulled += applyTable(changes, TBL_SUBJECTS, mergeLocal)
                 pulled += applyTable(changes, TBL_DIARY, mergeLocal)
+                AGENT_TABLES.forEach { pulled += applyTable(changes, it, mergeLocal) }
                 pulled += applyTable(changes, TBL_FRAGMENTS, mergeLocal)
                 pulled += applyTable(changes, TBL_PAGES, mergeLocal)
                 pulled += applyTable(changes, TBL_SUMMARIES, mergeLocal)
@@ -211,6 +213,7 @@ class SyncRepository(
                         pulled += applyTable(pushedChanges, TBL_FOLDERS, onlyIfNewer = true)
                         pulled += applyTable(pushedChanges, TBL_SUBJECTS, onlyIfNewer = true)
                         pulled += applyTable(pushedChanges, TBL_DIARY, onlyIfNewer = true)
+                        AGENT_TABLES.forEach { pulled += applyTable(pushedChanges, it, onlyIfNewer = true) }
                         pulled += applyTable(pushedChanges, TBL_FRAGMENTS, onlyIfNewer = true)
                         pulled += applyTable(pushedChanges, TBL_PAGES, onlyIfNewer = true)
                         pulled += applyTable(pushedChanges, TBL_SUMMARIES, onlyIfNewer = true)
@@ -422,6 +425,11 @@ class SyncRepository(
                 addProperty("deviceId", configStore.deviceId)
                 addProperty("schemaVersion", SyncProtocol.SCHEMA_VERSION)
                 addProperty("lastRev", configStore.lastRev)
+                // 桌面没有 Dream 调度器，只读取执行者，不申请也不续期。
+                if (notesOn || chatOn || workflowsOn) add("agent", JsonObject().apply {
+                    addProperty("instance", "desktop-observer")
+                    addProperty("op", "observe")
+                })
                 add("changes", JsonObject().apply {
                     noteRows.forEach { (table, rows) -> addRowArray(table, rows) }
                     addRowArray(TBL_CONVERSATIONS, conversations)
@@ -507,6 +515,7 @@ class SyncRepository(
                 pulled += applyTable(changes, TBL_FOLDERS)
                 pulled += applyTable(changes, TBL_SUBJECTS)
                 pulled += applyTable(changes, TBL_DIARY)
+                AGENT_TABLES.forEach { pulled += applyTable(changes, it) }
                 pulled += applyTable(changes, TBL_FRAGMENTS)
                 pulled += applyTable(changes, TBL_PAGES)
                 pulled += applyTable(changes, TBL_SUMMARIES)
@@ -571,7 +580,11 @@ class SyncRepository(
                 pushed = pushed,
                 pulled = pulled,
                 deleted = deleted,
-                serverSchemaVersion = serverInfo.schemaVersion
+                serverSchemaVersion = serverInfo.schemaVersion,
+                agentOwner = response.getAsJsonObject("agent")?.let {
+                    val id = it["owner"]?.asString.orEmpty()
+                    (it["label"]?.asString.orEmpty() + " " + id.take(6)).trim()
+                }
             )
         } catch (e: SyncApiException) {
             if (e.statusCode == 409) {
@@ -1041,9 +1054,10 @@ class SyncRepository(
         const val APP_SETTINGS_ID = "singleton"
 
         /** 笔记类表集合：用于按类别汇总水位线与最大时间戳。 */
-        val NOTES_TABLES = setOf(
+        val AGENT_TABLES = setOf("agent_memories", "habits", "impressions", "profile_clues")
+        val NOTES_TABLES = AGENT_TABLES + setOf(
             TBL_SUBJECTS, TBL_FRAGMENTS, TBL_PAGES, TBL_FOLDERS,
-            TBL_CONVERSATIONS, TBL_MESSAGES, TBL_DIARY, TBL_SUMMARIES, TBL_TODOS
+            TBL_DIARY, TBL_SUMMARIES, TBL_TODOS
         )
         val MODEL_TABLES = setOf(TBL_MODEL_CONFIGS)
         val TOKEN_TABLES = setOf(TBL_APP_SETTINGS)
@@ -1053,6 +1067,10 @@ class SyncRepository(
 
         /** 主键字段：摘要表用 subjectId，其余用 id（与 Room 实体一致）。 */
         fun idFieldFor(table: String): String =
-            if (table == TBL_SUMMARIES) "subjectId" else "id"
+            when (table) {
+                TBL_SUMMARIES -> "subjectId"
+                "habits" -> "key"
+                else -> "id"
+            }
     }
 }

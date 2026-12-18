@@ -7,7 +7,8 @@ data class DreamInputItem(
     val type: String,
     val id: String,
     val updatedAt: Long,
-    val text: String
+    val text: String,
+    val table: String = ""
 )
 
 object DreamInputBuilder {

@@ -51,9 +51,9 @@ fun SettingsScreen(
     val assistant = aiState.models.find { it.id == settings.assistantModelId }?.displayName ?: "不使用辅助模型"
     val logs = remember { ChangelogRepository.load() }
 
-    Column(Modifier.fillMaxSize().background(Paper).padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(Modifier.fillMaxSize().background(Paper).wrapContentWidth(Alignment.CenterHorizontally).widthIn(max = 980.dp).fillMaxWidth().padding(28.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            ToolButton("返回") {
+            DeskButton("返回", Mark.Back) {
                 if (draft != null) discard = true
                 else if (page != "root") { ai.cancelSettingsRequest(); page = "root" }
                 else onClose()
@@ -84,33 +84,21 @@ fun SettingsScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 when (page) {
                     "root" -> {
+                        item { Section("智能助手") }
+                        item { SettingsLink(Mark.Spark, "模型配置", "主模型 · $primary      辅助模型 · $assistant") { page = "models" } }
+                        item { SettingsLink(Mark.Book, "长期记忆", "查看和管理保存在本机的助手记忆", onMemory) }
+                        item { SettingsLink(Mark.Flow, "MCP 服务器", "配置助手可以调用的外部工具", onMcp) }
+                        item { Section("数据与应用") }
+                        item {
+                            val last = if (syncState.lastSyncAt > 0)
+                                "上次同步 " + SimpleDateFormat("MM-dd HH:mm").format(Date(syncState.lastSyncAt)) else "尚未同步"
+                            SettingsLink(Mark.Sync, "云同步", syncState.result ?: "$last    ·    选择同步内容和服务器", onSync)
+                        }
+                        item { SettingsLink(Mark.List, "更新日志", "查看 Android 版本历史") { page = "changelog" } }
                         item { SettingsCard {
-                            Text("模型配置", color = Ink, fontWeight = FontWeight.SemiBold)
-                            Text("主模型：$primary\n辅助模型：$assistant", color = InkSoft, fontSize = 13.sp)
-                            ToolButton("管理模型 · ${aiState.models.size}") { page = "models" }
-                        } }
-                        item { SettingsCard {
-                            Text("云同步", color = Ink, fontWeight = FontWeight.SemiBold)
-                            val config = syncState.config
-                            Text(listOf("笔记" to config.syncNotes, "工作流" to config.syncWorkflows,
-                                "对话" to config.syncChat, "模型" to config.syncModels)
-                                .joinToString(" · ") { "${it.first}${if (it.second) "开" else "关"}" }, color = InkSoft, fontSize = 12.sp)
-                            Text(syncState.serverStatus ?: "使用已配置的同步服务", color = InkSoft, fontSize = 12.sp)
-                            Text(syncState.result ?: if (syncState.lastSyncAt > 0) "上次同步 ${SimpleDateFormat("MM-dd HH:mm:ss").format(Date(syncState.lastSyncAt))}"
-                                else "尚未同步", color = InkSoft, fontSize = 12.sp)
-                            ToolButton("同步开关与状态", onClick = onSync)
-                        } }
-                        item { SettingsCard {
-                            Text("记忆与工具", color = Ink, fontWeight = FontWeight.SemiBold)
-                            Text("本机长期记忆与 MCP 服务器；不参与云同步。", color = InkSoft, fontSize = 12.sp)
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                ToolButton("长期记忆", onClick = onMemory)
-                                ToolButton("MCP 服务器", onClick = onMcp)
-                            }
-                        } }
-                        item { SettingsCard {
-                            Text("应用", color = Ink, fontWeight = FontWeight.SemiBold)
-                            ToolButton("更新日志") { page = "changelog" }
+                            Text("键盘快捷键", fontWeight = FontWeight.SemiBold, color = Ink)
+                            Text("Ctrl + N    新建笔记本或页面       Ctrl + F    搜索笔记       Ctrl + S    保存", color = InkSoft, fontSize = 13.sp)
+                            Text("Ctrl + B    加粗       F11    专注模式       Esc    返回或退出专注", color = InkSoft, fontSize = 13.sp)
                         } }
                     }
                     "models" -> {
@@ -242,8 +230,8 @@ private fun ModelPicker(label: String, models: List<ModelConfig>, selectedId: St
 @Composable
 private fun ToolButton(text: String, primary: Boolean = false, enabled: Boolean = true, onClick: () -> Unit) {
     Button(onClick = onClick, enabled = enabled, shape = RoundedCornerShape(10.dp),
-        border = androidx.compose.foundation.BorderStroke(1.dp, if (primary) Ink else Outline),
-        colors = ButtonDefaults.buttonColors(containerColor = if (primary) Ink else CardWhite,
+        border = androidx.compose.foundation.BorderStroke(1.dp, if (primary) Accent else Outline),
+        colors = ButtonDefaults.buttonColors(containerColor = if (primary) Accent else CardWhite,
             contentColor = if (primary) androidx.compose.ui.graphics.Color.White else Ink)) {
         Text(text, fontSize = 12.sp)
     }
@@ -254,4 +242,24 @@ private fun SettingsCard(content: @Composable ColumnScope.() -> Unit) {
     Column(Modifier.fillMaxWidth().background(CardWhite, RoundedCornerShape(12.dp))
         .border(1.dp, Outline, RoundedCornerShape(12.dp)).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp), content = content)
+}
+
+@Composable
+private fun Section(title: String) {
+    Text(title, Modifier.padding(top = 8.dp, start = 4.dp), color = InkSoft, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+}
+
+@Composable
+private fun SettingsLink(icon: Mark, label: String, info: String, open: () -> Unit) {
+    Surface(onClick = open, shape = RoundedCornerShape(14.dp), border = androidx.compose.foundation.BorderStroke(1.dp, Outline), color = CardWhite) {
+        Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(15.dp)) {
+            Box(Modifier.size(38.dp).background(AccentSoft, RoundedCornerShape(11.dp)), Alignment.Center) { Glyph(icon, Accent, 21) }
+            Column(Modifier.weight(1f)) {
+                Text(label, color = Ink, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                Text(info, color = InkSoft, fontSize = 13.sp, maxLines = 2)
+            }
+            Glyph(Mark.Next)
+        }
+    }
 }

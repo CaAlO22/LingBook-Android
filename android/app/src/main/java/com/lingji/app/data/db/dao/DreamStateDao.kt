@@ -17,7 +17,7 @@ interface DreamStateDao {
     @Query("UPDATE dream_state SET watermark = :watermark, lastDreamAt = :finishedAt WHERE id = 1")
     suspend fun complete(watermark: Long, finishedAt: Long)
 
-    @Query("UPDATE dream_state SET watermark = :watermark, lastDreamAt = :finishedAt, lastDailyAt = :dailyAt WHERE id = 1")
+    @Query("UPDATE dream_state SET watermark = MAX(watermark, :watermark), lastDreamAt = :finishedAt, lastDailyAt = :dailyAt WHERE id = 1")
     suspend fun completeDaily(watermark: Long, finishedAt: Long, dailyAt: Long)
 
     /** 只在日期切换时初始化额度，避免覆盖并发投递刚消耗的 chatUsed。 */
