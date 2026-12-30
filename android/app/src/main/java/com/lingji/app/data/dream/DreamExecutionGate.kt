@@ -41,17 +41,15 @@ class DreamExecutionGate @Inject constructor(
         withContext(Dispatchers.IO) {
             mutex.withLock {
                 val target = config.loadConfig()
-                if (!target.coordinatesAgent) return@withLock try {
-                    action(Ticket(target, null, 0))
-                } catch (_: Lost) {
-                    skipped("同步设置已变化，等待下轮处理")
-                }
+                if (!target.coordinatesAgent) return@withLock runLocal(target, skipped, action)
                 if (!target.isValid || !client.eligible()) return@withLock skipped("本机未参与主动任务")
                 val start = client.elapsedNow()
                 val result = sync.syncNow(client.request("begin"))
                 val reply = (result as? SyncResult.Success)?.agent
                 client.received(reply)
-                if (reply == null) return@withLock skipped("等待同步服务器确认执行权")
+                // 同步未建立、被拒或服务端没有返回租约时，回退到本机整理；
+                // 只有服务端明确告知其他设备持有执行权时，才跳过以免重复整理。
+                if (reply == null) return@withLock runLocal(target, skipped, action, fallback = true)
                 if (!reply["active"].asBoolean) return@withLock skipped("其他设备正在负责主动任务")
                 val ticket = Ticket(target, reply, start + reply["until"].asLong - reply["serverTime"].asLong)
                 try {
@@ -65,10 +63,22 @@ class DreamExecutionGate @Inject constructor(
             }
         }
 
+    private suspend fun <T> runLocal(
+        target: SyncConfig,
+        skipped: (String) -> T,
+        action: suspend (Ticket) -> T,
+        fallback: Boolean = false
+    ): T = try {
+        action(Ticket(target, null, 0, fallback))
+    } catch (_: Lost) {
+        skipped("同步设置已变化，等待下轮处理")
+    }
+
     inner class Ticket internal constructor(
         private val target: SyncConfig,
         private val lease: JsonObject?,
-        private val deadline: Long
+        private val deadline: Long,
+        private val fallback: Boolean = false
     ) {
         private val checkpoint = lease?.getAsJsonObject("checkpoint") ?: JsonObject()
         private val rev = lease?.get("rev")?.asLong ?: 0
@@ -77,6 +87,7 @@ class DreamExecutionGate @Inject constructor(
         private val startedAt = System.currentTimeMillis()
 
         fun ensureCurrent() {
+            if (fallback) return
             val current = config.loadConfig()
             if (current.coordinatesAgent != shared) throw Lost()
             if (shared && (current != target || !config.allowAgent || client.elapsedNow() >= deadline)) throw Lost()
@@ -111,20 +122,33 @@ class DreamExecutionGate @Inject constructor(
             checkpoint["state"]?.let {
                 val state = gson.fromJson(it, DreamStateEntity::class.java)
                 val local = db.dreamStateDao().getOnce()
-                db.dreamStateDao().upsert(state.copy(
-                    lastImportanceAt = maxOf(state.lastImportanceAt, local?.lastImportanceAt ?: 0L)
-                ))
+                db.dreamStateDao().upsert(mergeState(state, local))
             }
             if (target.syncNotes && checkpoint.has("candidates")) {
+                val localActive = db.sayCandidateDao().getAllOnce().filter { it.status in ACTIVE_STATUSES }
+                val merged = linkedMapOf<String, SayCandidateEntity>()
+                checkpoint.getAsJsonArray("candidates").forEach {
+                    val candidate = gson.fromJson(it, SayCandidateEntity::class.java)
+                    merged[candidate.id] = candidate
+                }
+                localActive.forEach { local ->
+                    val remote = merged[local.id]
+                    if (remote == null || local.updatedAt > remote.updatedAt) merged[local.id] = local
+                }
                 db.sayCandidateDao().clearActive()
-                db.sayCandidateDao().restore(checkpoint.getAsJsonArray("candidates").map {
-                    gson.fromJson(it, SayCandidateEntity::class.java)
-                })
-                db.agentNoticeDao().clearPendingSay()
+                db.sayCandidateDao().restore(merged.values.toList())
+                val pendingLocal = db.agentNoticeDao().getPendingOnce().filter { it.isSay() }
+                val pendingMerged = linkedMapOf<String, AgentNoticeEntity>()
                 checkpoint.getAsJsonArray("notices")?.forEach {
                     val n = gson.fromJson(it, AgentNoticeEntity::class.java)
-                    if (n.isSay() && n.target == "user" && n.status == "pending") db.agentNoticeDao().insert(n)
+                    if (n.isSay() && n.target == "user" && n.status == "pending") pendingMerged[n.id] = n
                 }
+                pendingLocal.filter { it.target == "user" }.forEach { local ->
+                    val remote = pendingMerged[local.id]
+                    if (remote == null || local.updatedAt > remote.updatedAt) pendingMerged[local.id] = local
+                }
+                db.agentNoticeDao().clearPendingSay()
+                pendingMerged.values.forEach { db.agentNoticeDao().insert(it) }
             }
         }
 
@@ -149,6 +173,7 @@ class DreamExecutionGate @Inject constructor(
          */
         suspend fun <T> commit(block: suspend () -> T): T {
             if (lease == null) {
+                if (fallback) return sync.exclusive { db.withTransaction { block() } }
                 if (config.loadConfig().coordinatesAgent) throw Lost()
                 return db.withTransaction { block() }
             }
@@ -197,4 +222,31 @@ class DreamExecutionGate @Inject constructor(
     }
 
     private fun AgentNoticeEntity.isSay() = id.startsWith("say:") || id.startsWith("urgent:")
+
+    companion object {
+        private val ACTIVE_STATUSES = setOf("POOL", "SCHEDULED", "BLOCKED", "RETRY_WAIT")
+
+        /** 共享执行恢复时合并本机在失联期间完成的整理进度，不让旧进度回退或重做。 */
+        internal fun mergeState(server: DreamStateEntity, local: DreamStateEntity?): DreamStateEntity {
+            if (local == null) return server
+            val quota = when {
+                local.quotaDate > server.quotaDate -> local
+                local.quotaDate < server.quotaDate -> server
+                else -> server.copy(
+                    chatQuota = maxOf(server.chatQuota, local.chatQuota),
+                    chatUsed = maxOf(server.chatUsed, local.chatUsed)
+                )
+            }
+            return server.copy(
+                watermark = maxOf(server.watermark, local.watermark),
+                lastDreamAt = maxOf(server.lastDreamAt, local.lastDreamAt),
+                lastImportanceAt = maxOf(server.lastImportanceAt, local.lastImportanceAt),
+                lastDailyAt = maxOf(server.lastDailyAt, local.lastDailyAt),
+                lastDeepSleepAt = maxOf(server.lastDeepSleepAt, local.lastDeepSleepAt),
+                quotaDate = quota.quotaDate,
+                chatQuota = quota.chatQuota,
+                chatUsed = quota.chatUsed
+            )
+        }
+    }
 }

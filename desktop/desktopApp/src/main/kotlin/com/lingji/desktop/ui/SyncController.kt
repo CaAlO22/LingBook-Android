@@ -1,15 +1,18 @@
 package com.lingji.desktop.ui
 
+import com.lingji.core.sync.AgentInfo
 import com.lingji.core.sync.SyncConfig
 import com.lingji.core.sync.SyncRepository
 import com.lingji.core.sync.SyncResult
 import com.lingji.desktop.data.sync.DesktopSyncConfigStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -25,7 +28,9 @@ class SyncController(
     private val store: LibraryStore,
     private val scope: CoroutineScope,
     private val afterSync: () -> Unit = {},
+    private val autoSync: Boolean = true,
 ) {
+    private var autoStarted = false
 
     data class UiState(
         val open: Boolean = false,
@@ -34,6 +39,7 @@ class SyncController(
         val syncing: Boolean = false,
         val result: String? = null,
         val lastResult: SyncResult? = null,
+        val agent: AgentInfo? = null,
         val lastRev: Long,
         val lastSyncAt: Long,
     )
@@ -91,13 +97,29 @@ class SyncController(
         _state.update { it.copy(config = config) }
     }
 
-    fun syncNow() = runAction {
-        repository.syncNow()
+    fun syncNow() {
+        if (!_state.value.syncing) runAction { repository.syncNow() }
     }
 
     /** 从云端合并恢复：保留本机数据，仅用云端较新的记录覆盖。 */
-    fun restoreMerge() = runAction {
-        repository.restoreFromCloud(mergeLocal = true)
+    fun restoreMerge() {
+        if (!_state.value.syncing) runAction {
+            repository.restoreFromCloud(mergeLocal = true)
+        }
+    }
+
+    /** 应用启动后自动同步一次，之后每 3 分钟拉取一次；未配置同步时静默跳过。 */
+    fun startAutoSync() {
+        if (!autoSync || autoStarted) return
+        autoStarted = true
+        scope.launch {
+            delay(AUTO_SYNC_STARTUP_DELAY_MS)
+            while (isActive) {
+                val config = configStore.loadConfig()
+                if (config.enabled && config.isValid && !_state.value.syncing) syncNow()
+                delay(AUTO_SYNC_INTERVAL_MS)
+            }
+        }
     }
 
     private fun runAction(block: suspend () -> SyncResult) {
@@ -114,6 +136,7 @@ class SyncController(
                     syncing = false,
                     result = describe(result),
                     lastResult = result,
+                    agent = (result as? SyncResult.Success)?.agentInfo ?: it.agent,
                     lastRev = configStore.lastRev,
                     lastSyncAt = configStore.lastSyncAt,
                     config = configStore.loadConfig(),
@@ -123,6 +146,9 @@ class SyncController(
     }
 
     companion object {
+        private const val AUTO_SYNC_STARTUP_DELAY_MS = 1_500L
+        private const val AUTO_SYNC_INTERVAL_MS = 3L * 60 * 1000
+
         fun describe(result: SyncResult): String = when (result) {
             SyncResult.Disabled -> "未启用同步：请至少开启一类同步并填写服务器地址"
             is SyncResult.Success ->

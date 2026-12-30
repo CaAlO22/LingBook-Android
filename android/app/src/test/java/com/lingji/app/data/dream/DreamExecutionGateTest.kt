@@ -1,6 +1,7 @@
 package com.lingji.app.data.dream
 
 import com.google.gson.JsonObject
+import com.lingji.app.data.db.entities.DreamStateEntity
 import com.lingji.app.data.sync.AgentLeaseClient
 import com.lingji.app.data.sync.SyncConfig
 import com.lingji.app.data.sync.SyncConfigStore
@@ -44,13 +45,47 @@ class DreamExecutionGateTest {
         true
     }
 
-    @Test fun offlineOutdatedMissingAndPassiveCannotStartAModel() = runBlocking {
+    @Test fun offlineOutdatedOrMissingLeaseFallsBackToLocalButOtherOwnerStillSkips() = runBlocking {
         coEvery { sync.syncNow(any()) } returnsMany listOf(
             SyncResult.Error("offline"), SyncResult.ServerOutdated(6),
             SyncResult.Success(0, 0, 0), SyncResult.Success(0, 0, 0, agent = lease(false))
         )
-        repeat(4) { assertEquals(false, runModel()) }
-        assertEquals(0, calls)
+        repeat(3) { assertEquals(true, runModel()) }
+        assertEquals(false, runModel())
+        assertEquals(3, calls)
+        coVerify(exactly = 0) { api.command(any(), any(), any(), any()) }
+    }
+
+    @Test fun fallbackTicketAllowsLocalWriteWhileSharedSyncConfigured() = runBlocking {
+        coEvery { sync.syncNow(any()) } returns SyncResult.Error("offline")
+        var fallback = false
+        val result = gate.execute({ false }) { ticket ->
+            fallback = ticket.shared
+            ticket.ensureCurrent()
+            true
+        }
+        assertEquals(true, result)
+        assertEquals(false, fallback)
+    }
+
+    @Test fun restoringCheckpointKeepsNewerLocalProgress() {
+        val remote = DreamStateEntity(
+            watermark = 100, lastDreamAt = 100, quotaDate = "2026-12-18", chatQuota = 2,
+            chatUsed = 1, lastImportanceAt = 100, lastDailyAt = 100, lastDeepSleepAt = 0
+        )
+        val local = remote.copy(
+            watermark = 300, lastDreamAt = 300, quotaDate = "2026-12-30", chatQuota = 2,
+            chatUsed = 1, lastImportanceAt = 250, lastDailyAt = 300, lastDeepSleepAt = 200
+        )
+        assertEquals(
+            DreamStateEntity(
+                id = 1, watermark = 300, lastDreamAt = 300, quotaDate = "2026-12-30",
+                chatQuota = 2, chatUsed = 1, lastImportanceAt = 250, lastDailyAt = 300,
+                lastDeepSleepAt = 200
+            ),
+            DreamExecutionGate.mergeState(remote, local)
+        )
+        assertEquals(remote, DreamExecutionGate.mergeState(remote, null))
     }
 
     @Test fun localOrModelsOnlyKeepsWorkingWithoutServer() = runBlocking {

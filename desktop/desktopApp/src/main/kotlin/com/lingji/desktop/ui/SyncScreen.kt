@@ -142,12 +142,37 @@ fun SyncScreen(
                 .border(1.dp, Outline, RoundedCornerShape(10.dp))
                 .padding(14.dp)
         ) {
-            Text("同步结果", fontSize = 12.sp, color = InkSoft)
-            (syncState.lastResult as? com.lingji.core.sync.SyncResult.Success)?.agentOwner?.let { owner ->
-                Spacer(Modifier.height(6.dp))
-                val name = owner.ifBlank { "暂无" }
-                Text("本次同步时的主动任务执行设备为 $name。桌面端只同步结果。", fontSize = 12.sp, color = InkSoft)
+            Text("主动任务", fontSize = 12.sp, color = InkSoft)
+            Spacer(Modifier.height(6.dp))
+            val contentSync = config.syncNotes || config.syncChat || config.syncWorkflows
+            val agent = syncState.agent
+            if (!contentSync) {
+                Text("未开启笔记、对话或工作流同步，手机各自在单机模式整理记忆。", fontSize = 12.sp, color = InkSoft)
+            } else if (agent == null) {
+                Text("尚未获取执行设备；完成一次同步后显示当前由哪台设备负责自动整理。", fontSize = 12.sp, color = InkSoft)
+            } else {
+                val owner = listOf(agent.label, agent.owner.take(6)).filter { it.isNotBlank() }.joinToString(" ")
+                val minutes = ((agent.remainingMs + 59_999) / 60_000).coerceAtLeast(1)
+                Text(
+                    when {
+                        agent.owner.isBlank() -> "当前没有设备持有主动执行权；设备下次同步时会重新确认。"
+                        agent.remainingMs > 0 -> "当前由 $owner 执行，租约剩余约 $minutes 分钟。"
+                        else -> "上次同步时执行设备为 $owner，租约已到期，等待下次同步确认。"
+                    },
+                    fontSize = 12.sp,
+                    color = Ink,
+                )
+                if (agent.preferred.isNotBlank()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text("已设置优先设备：${agent.preferred.take(6)}（设备 ID 片段）", fontSize = 12.sp, color = InkSoft)
+                }
             }
+            if (contentSync) {
+                Spacer(Modifier.height(4.dp))
+                Text("桌面端只同步结果，不会自动整理记忆或主动发言。", fontSize = 12.sp, color = InkSoft)
+            }
+            Spacer(Modifier.height(10.dp))
+            Text("同步结果", fontSize = 12.sp, color = InkSoft)
             Spacer(Modifier.height(6.dp))
             val result = syncState.result ?: "尚未执行同步。"
             Text(

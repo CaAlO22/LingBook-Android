@@ -140,7 +140,10 @@ fun SyncSettingsContent(
         }
         SyncCategoryRow(
             title = stringResource(R.string.sync_agent_allow),
-            hint = stringResource(R.string.sync_agent_status, owner),
+            hint = stringResource(
+                if (allow) R.string.sync_agent_status_fallback else R.string.sync_agent_status,
+                owner
+            ),
             checked = allow,
             onCheckedChange = viewModel::setAllowAgent
         )

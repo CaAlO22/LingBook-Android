@@ -534,9 +534,10 @@
     <string name="sync_enable_notes">云同步笔记</string>
     <string name="sync_enable_notes_hint">同步笔记、笔记内碎片、页面、摘要、待办、日记及助理记忆（含档案、习惯、印象与主动消息候选）。首页未收录碎片仅保存在本机。</string>
     <string name="sync_agent_allow">允许本机接管主动任务</string>
-    <string name="sync_agent_status">%1$s。每次仅一台设备自动整理记忆和主动发言，不影响手动对话。</string>
+    <string name="sync_agent_status">%1$s。同步正常时每次仅一台设备自动整理记忆和主动发言，不影响手动对话。</string>
+    <string name="sync_agent_status_fallback">%1$s。同步正常时每次仅一台设备自动整理；同步未建立或失联时，本机也会独立整理记忆，不影响手动对话。</string>
     <string name="sync_agent_wait">待同步确认</string>
-    <string name="sync_agent_unavailable">暂不可用，请检查同步服务、模型与灵记想说设置</string>
+    <string name="sync_agent_unavailable">暂不可用，请检查同步服务、模型与灵记想说设置；同步未建立时本机会继续独立整理</string>
     <string name="sync_agent_local">当前由本机执行</string>
     <string name="sync_agent_remote">当前由 %1$s 执行</string>
     <string name="sync_agent_take">转移至本机</string>

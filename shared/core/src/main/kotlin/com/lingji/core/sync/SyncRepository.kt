@@ -9,6 +9,19 @@ import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.util.Base64
 
+/** 服务端当前持有的主动执行租约；桌面端只读取用于展示。 */
+data class AgentInfo(
+    val owner: String = "",
+    val label: String = "",
+    val preferred: String = "",
+    val active: Boolean = false,
+    val until: Long = 0,
+    val serverTime: Long = 0
+) {
+    /** 以服务端时钟计算的剩余租期，客户端时钟偏差不影响判断。 */
+    val remainingMs: Long get() = (until - serverTime).coerceAtLeast(0)
+}
+
 /** 一轮同步的结果。 */
 sealed interface SyncResult {
     /** 未启用或配置不完整，本轮未执行。 */
@@ -20,7 +33,8 @@ sealed interface SyncResult {
         val deleted: Int,
         /** 服务端协议版本（正常同步时必然 >= 本端版本）。 */
         val serverSchemaVersion: Int = SyncProtocol.SCHEMA_VERSION,
-        val agentOwner: String? = null
+        val agentOwner: String? = null,
+        val agentInfo: AgentInfo? = null
     ) : SyncResult
 
     /**
@@ -576,14 +590,25 @@ class SyncRepository(
             val pushed = noteRows.values.sumOf { it.size } + conversations.size + messages.size +
                 modelConfigs.size + workflows.size + workflowNodes.size + workflowAssets.size +
                 tombstones.size + derivedWorkflowTombstones.size + if (pushTokens) 1 else 0
+            val agentJson = response.getAsJsonObject("agent")
             return SyncResult.Success(
                 pushed = pushed,
                 pulled = pulled,
                 deleted = deleted,
                 serverSchemaVersion = serverInfo.schemaVersion,
-                agentOwner = response.getAsJsonObject("agent")?.let {
+                agentOwner = agentJson?.let {
                     val id = it["owner"]?.asString.orEmpty()
                     (it["label"]?.asString.orEmpty() + " " + id.take(6)).trim()
+                },
+                agentInfo = agentJson?.let {
+                    AgentInfo(
+                        owner = it["owner"]?.takeIf { v -> v.isJsonPrimitive }?.asString.orEmpty(),
+                        label = it["label"]?.takeIf { v -> v.isJsonPrimitive }?.asString.orEmpty(),
+                        preferred = it["preferred"]?.takeIf { v -> v.isJsonPrimitive }?.asString.orEmpty(),
+                        active = it["active"]?.takeIf { v -> v.isJsonPrimitive }?.asBoolean == true,
+                        until = it["until"]?.takeIf { v -> v.isJsonPrimitive }?.asLong ?: 0L,
+                        serverTime = it["serverTime"]?.takeIf { v -> v.isJsonPrimitive }?.asLong ?: 0L
+                    )
                 }
             )
         } catch (e: SyncApiException) {

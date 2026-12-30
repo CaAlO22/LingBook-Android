@@ -164,11 +164,16 @@ fun main(args: Array<String>) {
             )
         }
         val sync = remember {
-            SyncController(syncConfigStore, syncRepository, store, scope) {
-                ai.refreshModels()
-                extras.repository.reload()
-            }
+            SyncController(
+                syncConfigStore, syncRepository, store, scope,
+                afterSync = {
+                    ai.refreshModels()
+                    extras.repository.reload()
+                },
+                autoSync = syncDir == null && syncCheckDir == null,
+            )
         }
+        LaunchedEffect(sync) { sync.startAutoSync() }
         // agent 发起的工作流结束后，把回执写回 Lingent 会话（共享层已按 origin 过滤与去重）。
         LaunchedEffect(workflows, lingent) {
             workflows.onAgentRunFinished = { report -> lingent.appendWorkflowReport(report) }
